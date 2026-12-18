@@ -318,6 +318,231 @@ class TestStartupStop(unittest.TestCase):
         self.assertEqual(events[-1][0], "stopped")
 
 
+class TestPreviewLoop(unittest.TestCase):
+    class Target:
+        def __init__(self, frame_seq=0, frame=None):
+            self.frame_seq, self.frame = frame_seq, frame
+            self.stop_evt, self.done = threading.Event(), threading.Event()
+            self.waits = []
+
+        @property
+        def running(self):
+            return not self.done.is_set()
+
+        def wait_frame(self, last_wake, timeout=0.1):
+            self.waits.append(last_wake)
+            if self.frame_seq != last_wake:
+                return self.frame_seq
+            self.stop_evt.wait(timeout)
+            return self.frame_seq
+
+        def snapshot(self):
+            return self.frame, 0, 0.0, None
+
+    class Img:
+        width, height = 16, 9
+
+        def save(self, buf, fmt, **kw):
+            buf.write(b"jpg")
+
+    def test_idle_preview_does_not_busy_spin_before_the_first_frame(self):
+        target = self.Target(frame_seq=0, frame=None)
+        buf, wire = io.StringIO(), web_engine.Wire(io.StringIO())
+        th = threading.Thread(target=web_engine._preview_loop, args=(target, wire, core),
+                              kwargs={"interval": 1})
+        th.start()
+        time.sleep(0.25)
+        target.done.set()
+        target.stop_evt.set()
+        th.join(1.0)
+        self.assertFalse(th.is_alive())
+        self.assertLess(len(target.waits), 10)
+        self.assertGreaterEqual(len(target.waits), 1)
+
+    def test_repeated_source_frame_does_not_busy_spin_when_frame_seq_differs(self):
+        target = self.Target(frame_seq=100, frame=frame(seq=5))
+        out = io.StringIO()
+        wire = web_engine.Wire(out)
+        with mock.patch.object(core, "preview_image", return_value=self.Img()):
+            th = threading.Thread(target=web_engine._preview_loop, args=(target, wire, core),
+                                  kwargs={"interval": 0})
+            th.start()
+            time.sleep(0.25)
+            target.done.set()
+            target.stop_evt.set()
+            th.join(1.0)
+        self.assertFalse(th.is_alive())
+        self.assertLess(len(target.waits), 20)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual([m["t"] for m in msgs], ["frame"])
+        self.assertIn("jpg", msgs[0])
+        self.assertGreater(len(msgs[0]["jpg"]), 0)
+
+
+class TestEngineBadResolution(unittest.TestCase):
+    def test_malformed_resolution_emits_error_and_stopped(self):
+        ev = queue.Queue()
+        eng = core.Engine("not-a-size", test=True, plan=core.OutputPlan(None, http=False), events=ev)
+        eng.start()
+        self.assertTrue(eng.stop(5.0))
+        events = drain(ev)
+        kinds = [k for k, _ in events]
+        self.assertIn("error", kinds)
+        self.assertEqual(kinds[-1], "stopped")
+        self.assertTrue(any(k == "error" and p.text for k, p in events if k == "error"))
+
+
+class TestCommandFiltering(unittest.TestCase):
+    def test_null_and_non_object_commands_do_not_quit_or_crash(self):
+        out = io.StringIO()
+        cmds = io.StringIO('null\n[]\n"str"\n42\n{"t":"help"}\n')
+        with mock.patch.object(web_engine, "environment", return_value={}), \
+                mock.patch.object(web_engine, "help_message", return_value={"title": "t", "text": "x", "actions": []}):
+            code = web_engine.run(argv_in=cmds, out=out)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        kinds = [m["t"] for m in msgs]
+        self.assertEqual(code, 0)
+        self.assertIn("help", kinds)
+        self.assertEqual(kinds[-1], "done")
+
+
+class TestUsbClose(unittest.TestCase):
+    def make_source(self, alive):
+        class FakeThread:
+            def __init__(self, alive):
+                self.alive, self.joins = alive, []
+
+            def join(self, timeout=None):
+                self.joins.append(timeout)
+
+            def is_alive(self):
+                return self.alive
+
+        class FakeRing:
+            def __init__(self):
+                self.stop = threading.Event()
+                self.hdr_calls, self.commands = 0, []
+
+            def hdr(self):
+                self.hdr_calls += 1
+                return types.SimpleNamespace(diag=lambda: "diag", diag2=lambda: "diag2")
+
+            def command(self, n):
+                self.commands.append(n)
+
+        class FakeU:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.ring, src.th, src.u = FakeRing(), FakeThread(alive), FakeU()
+        src.pool = src.ppool = None
+        src.started, src.stop_on_exit = False, False
+        return src
+
+    def test_close_leaves_usb_untouched_when_reader_does_not_stop(self):
+        src = self.make_source(alive=True)
+        src.close()
+        self.assertEqual(src.th.joins, [6])
+        self.assertFalse(src.u.closed)
+        self.assertEqual(src.ring.hdr_calls, 0)
+        self.assertEqual(src.ring.commands, [])
+        self.assertTrue(src.ring.stop.is_set())
+        src.th.alive = False
+        src.close()
+        self.assertTrue(src.u.closed)
+        self.assertEqual(src.ring.hdr_calls, 1)
+
+    def test_close_finishes_when_reader_already_exited(self):
+        src = self.make_source(alive=False)
+        src.close()
+        self.assertEqual(src.th.joins, [6])
+        self.assertTrue(src.u.closed)
+        self.assertEqual(src.ring.hdr_calls, 1)
+
+
+class TestHudPoolBounds(unittest.TestCase):
+    class Future:
+        def __init__(self):
+            self.callbacks = []
+
+        def add_done_callback(self, cb):
+            self.callbacks.append(cb)
+
+        def finish(self):
+            for cb in list(self.callbacks):
+                cb(self)
+
+    class Pool:
+        def __init__(self):
+            self.submitted = []
+
+        def submit(self, fn, *args):
+            fut = TestHudPoolBounds.Future()
+            self.submitted.append((fn, args, fut))
+            return fut
+
+    def make_source(self):
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.hud, src.pool, src.stats = object(), self.Pool(), {}
+        src._hud_ensure_state()
+        return src
+
+    def test_hud_frame_submissions_are_capped(self):
+        src = self.make_source()
+        limit = src.HUD_FRAME_LIMIT
+        futs = [src._hud_frame_submit(frame(i)) for i in range(limit + 2)]
+        self.assertEqual(len(src.pool.submitted), limit)
+        self.assertTrue(all(f is not None for f in futs[:limit]))
+        self.assertTrue(all(f is None for f in futs[limit:]))
+        self.assertEqual(src.stats.get("hud_dropped"), 2)
+        src.pool.submitted[0][2].finish()
+        self.assertIsNotNone(src._hud_frame_submit(frame(99)))
+        self.assertEqual(len(src.pool.submitted), limit + 1)
+
+    def test_osd_updates_are_coalesced_to_latest_pending(self):
+        src = self.make_source()
+        calls = []
+        self.assertTrue(src._hud_osd_submit(lambda: calls.append(1)))
+        self.assertTrue(src._hud_osd_submit(lambda: calls.append(2)))
+        self.assertTrue(src._hud_osd_submit(lambda: calls.append(3)))
+        self.assertEqual(len(src.pool.submitted), 1)
+        fn, args, _ = src.pool.submitted[0]
+        fn(*args)
+        self.assertEqual(calls, [1, 3])
+        self.assertFalse(src._hud_osd_running)
+        self.assertIsNone(src._hud_osd_next)
+
+
+class TestCliSinkCleanup(unittest.TestCase):
+    def test_sink_creation_failure_closes_the_source(self):
+        class FakeSrc:
+            def __init__(self):
+                self.closed = False
+
+            def __next__(self):
+                return frame(1, b"\xff\xd8\xff\xd9")
+
+            def close(self):
+                self.closed = True
+
+        src = FakeSrc()
+        with mock.patch.object(gx80cam, "make_source", return_value=src), \
+                mock.patch.object(gx80cam, "make_sink", side_effect=OSError("sink failed")):
+            code = gx80cam.main(["--source", "test", "--sink", "null"])
+        self.assertEqual(code, 2)
+        self.assertTrue(src.closed)
+
+    def test_selftest_missing_module_gives_a_clean_error(self):
+        with mock.patch.object(gx80cam, "log") as lg:
+            code = gx80cam.main(["--selftest"])
+        self.assertEqual(code, 2)
+        self.assertTrue(any("gx80cam_selftest" in str(c) for c in lg.call_args_list))
+
+
 class TestWireAndPreviewWakeup(unittest.TestCase):
     def test_try_send_skips_when_the_wire_is_busy(self):
         buf = io.StringIO()

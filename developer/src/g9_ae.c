@@ -19,6 +19,8 @@ static const u8 n_ofs76[4]  = {0x00,0x25,0x00,0xbf};   /* movs r5,#0 ; nop */
 static const u8 o_ecapp[4]  = {0x70,0xb5,0x05,0x46};
 
 static int g_ok, g_on, g_hook;
+static u8 g_ec_patch[4], g_movhi_patch[4], g_entry_patch[6], g_flash1_patch[6], g_flash2_patch[6];
+static int g_have_entry, g_have_flash, g_have_ofs76, g_have_movhi;
 static i16 g_bias[3];                      /* indexed by firmware metering code out+0: 0 spot, 1 centre, 2 multi; EV*256 */
 static u16 g_tramp[4];                     /* displaced push/mov + b.w 0x130908 (executed from NOVA RAM) */
 
@@ -90,14 +92,16 @@ int g9_ae_init(void)
 
 void g9_ae_remove(void)
 {
-    if (g_hook) { p_code_patch(C_ECAPP, o_ecapp, 4); g_hook = 0; }   /* unhook first; tramp stays valid for a racing caller */
+    if (g_hook) { if (same(C_ECAPP, g_ec_patch, 4)) p_code_patch(C_ECAPP, o_ecapp, 4); g_hook = 0; }   /* unhook first: only our hook */
     g_bias[0] = g_bias[1] = g_bias[2] = 0;
-    if (!g_on) return;
-    p_code_patch(T_ENTRY, o_entry, 6);
-    p_code_patch(T_FLASH1, o_flash1, 6);
-    p_code_patch(T_FLASH2, o_flash2, 6);
-    p_code_patch(C_OFS76, o_ofs76, 4);
-    p_code_patch(C_MOVHI, o_movhi, 4);
+    if (g_have_entry) { if (same(T_ENTRY, g_entry_patch, 6)) p_code_patch(T_ENTRY, o_entry, 6); g_have_entry = 0; }
+    if (g_have_flash) {
+        if (same(T_FLASH1, g_flash1_patch, 6)) p_code_patch(T_FLASH1, o_flash1, 6);
+        if (same(T_FLASH2, g_flash2_patch, 6)) p_code_patch(T_FLASH2, o_flash2, 6);
+        g_have_flash = 0;
+    }
+    if (g_have_ofs76) { if (same(C_OFS76, n_ofs76, 4)) p_code_patch(C_OFS76, o_ofs76, 4); g_have_ofs76 = 0; }
+    if (g_have_movhi) { if (same(C_MOVHI, g_movhi_patch, 4)) p_code_patch(C_MOVHI, o_movhi, 4); g_have_movhi = 0; }
     g_on = 0;
 }
 
@@ -122,14 +126,23 @@ int g9_ae_apply(const g9_ae_cfg *c)
         g_bias[0] = (i16)(((i32)c->expo_ofs[2] * 128) / 3);
         if (enc_b(C_ECAPP, (u32)&g9_ae_ec_hook, 0, b)) { g_bias[0] = g_bias[1] = g_bias[2] = 0; return G9P_ERR_STATE; }
         p_code_patch(C_ECAPP, b, 4);
+        for (i = 0; i < 4; i++) g_ec_patch[i] = b[i];
         g_hook = 1;
     }
     if (!c->minss_photo && !c->iso_lo_photo && !c->iso_hi_photo && !c->iso_hi_video) return 0;
     tv = c->minss_photo ? g9_ae_minss_tv(c->minss_photo) : 0x600;
     put16(T_ENTRY, (u16)tv); put16(T_ENTRY + 2, (u16)lo); put16(T_ENTRY + 4, (u16)hi);   /* data: no cache flush needed */
-    if (c->minss_photo && c->minss_flash) { put16(T_FLASH1, (u16)tv); put16(T_FLASH2, (u16)tv); }
-    if (c->minss_photo) p_code_patch(C_OFS76, n_ofs76, 4);              /* fixed user value: ignore 1/f offset */
-    if (vhi != 0x500) { enc_movw(b, 8, (u32)(u16)vhi); p_code_patch(C_MOVHI, b, 4); }
+    g_entry_patch[0] = (u8)tv; g_entry_patch[1] = (u8)((u16)tv >> 8); g_entry_patch[2] = (u8)lo; g_entry_patch[3] = (u8)(lo >> 8);
+    g_entry_patch[4] = (u8)hi; g_entry_patch[5] = (u8)(hi >> 8); g_have_entry = 1;
+    if (c->minss_photo && c->minss_flash) {
+        put16(T_FLASH1, (u16)tv); put16(T_FLASH2, (u16)tv);
+        for (i = 0; i < 6; i++) { g_flash1_patch[i] = o_flash1[i]; g_flash2_patch[i] = o_flash2[i]; }
+        g_flash1_patch[0] = (u8)tv; g_flash1_patch[1] = (u8)((u16)tv >> 8);
+        g_flash2_patch[0] = (u8)tv; g_flash2_patch[1] = (u8)((u16)tv >> 8);
+        g_have_flash = 1;
+    }
+    if (c->minss_photo) { p_code_patch(C_OFS76, n_ofs76, 4); g_have_ofs76 = 1; }   /* fixed user value: ignore 1/f offset */
+    if (vhi != 0x500) { enc_movw(b, 8, (u32)(u16)vhi); p_code_patch(C_MOVHI, b, 4); for (i = 0; i < 4; i++) g_movhi_patch[i] = b[i]; g_have_movhi = 1; }
     g_on = 1;
     return 0;
 }

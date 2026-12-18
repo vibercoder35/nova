@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path, PureWindowsPath
 from unittest import mock
 
-from helpers import P12, P13, REPO, T, fake_profile, fresh, isolate_state, paths, quiet_ui, tree
+from helpers import P12, P13, REPO, T, fake_profile, fresh, isolate_state, nova_release_zip, paths, quiet_ui, tree
 from gx80inst import EXIT_ABORTED, EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError, usbshim
 from gx80inst import card as cardmod
 
@@ -234,22 +234,18 @@ if __name__ == "__main__":
 
 
 class TestNovaReleaseVersion(unittest.TestCase):
-    def make_zip(self, manifest):
-        import json
-        z = fresh("novazip") / "NOVA-x.zip"
-        with zipfile.ZipFile(z, "w") as f:
-            f.writestr("NOVA-MANIFEST.json", json.dumps(manifest))
-        return z
+    def make_zip(self, name="NOVA-x.zip", **kw):
+        return nova_release_zip(fresh("novazip") / name, **kw)
 
     def test_untagged_release_is_v12_only(self):
-        z = self.make_zip({"version": "0.9.0"})
+        z = self.make_zip(version="0.9.0")
         cardmod.nova_release_matches(P12, z)
         with self.assertRaises(InstallerError) as cm:
             cardmod.nova_release_matches(P13, z)
         self.assertIn("firmware 1.3", str(cm.exception))
 
     def test_dispatcher_release_both_firmwares(self):
-        z = self.make_zip({"version": "1.0.0-rc.1", "firmware": ["1.2", "1.3"]})
+        z = self.make_zip(version="1.0.0-rc.1", firmware=["1.2", "1.3"])
         cardmod.nova_release_matches(P12, z)
         cardmod.nova_release_matches(P13, z)
 
@@ -267,10 +263,57 @@ class TestNovaReleaseVersion(unittest.TestCase):
         cardmod.nova_release_matches(P13, z)
 
     def test_tagged_v13_release(self):
-        z = self.make_zip({"version": "1.0.0", "firmware": "1.3"})
+        z = self.make_zip(version="1.0.0", firmware="1.3")
         cardmod.nova_release_matches(P13, z)
         with self.assertRaises(InstallerError):
             cardmod.nova_release_matches(P12, z)
+
+    def test_malformed_manifest_is_a_clean_release_error(self):
+        work = fresh("novazip_bad")
+        for content in ("[]", "null", '{"name": "NOVA"}', '{"name": "NOVA", "format": 1, "version": "1.0.0"}'):
+            z = work / ("bad-" + str(abs(hash(content))) + ".zip")
+            with zipfile.ZipFile(z, "w") as f:
+                f.writestr("NOVA-MANIFEST.json", content)
+            with self.assertRaises(InstallerError) as cm:
+                cardmod.nova_release_matches(P12, z)
+            self.assertEqual(cm.exception.code, EXIT_START, content)
+            self.assertIn("not a NOVA release", str(cm.exception), content)
+
+    def test_bad_firmware_field_is_rejected(self):
+        for fw in ([], ["1.2", 3], {"1.2": True}, "", 12):
+            z = self.make_zip(version="1.0.0", firmware=fw)
+            with self.assertRaises(InstallerError) as cm:
+                cardmod.nova_release_matches(P12, z)
+            self.assertIn("invalid firmware", str(cm.exception))
+
+    def test_corrupt_or_unsafe_release_archive_is_rejected_early(self):
+        z = self.make_zip(version="1.0.0", firmware="1.2")
+        with zipfile.ZipFile(z) as f:
+            names = f.namelist()
+            data = {n: f.read(n) for n in names}
+        bad = fresh("novazip_corrupt") / "NOVA-bad.zip"
+        with zipfile.ZipFile(bad, "w") as f:
+            for n, d in data.items():
+                f.writestr(n, d[:-1] if n == "GX80LDR.BIN" else d)
+        with self.assertRaises(InstallerError):
+            cardmod.nova_release_matches(P12, bad)
+        dup = fresh("novazip_dup") / "NOVA-dup.zip"
+        with zipfile.ZipFile(dup, "w") as f:
+            for n, d in data.items():
+                f.writestr(n, d)
+            f.writestr("GX80LDR.BIN", b"other")
+        with self.assertRaises(InstallerError):
+            cardmod.nova_release_matches(P12, dup)
+
+    def test_reserved_and_nova_created_names_are_rejected(self):
+        work = fresh("novazip_reserved")
+        for name in ("GX80HOLD", "LUTS", "NOVA.RUN", "LOOK00.GXL"):
+            z = nova_release_zip(work / ("NOVA-" + name.replace(".", "_") + ".zip"), firmware="1.2",
+                                 extra_files={name: b"x"})
+            with self.assertRaises(InstallerError) as cm:
+                cardmod.nova_release_matches(P12, z)
+            self.assertEqual(cm.exception.code, EXIT_START, name)
+            self.assertIn("not a NOVA release", str(cm.exception), name)
 
 
 class TestMountRemovables(unittest.TestCase):
@@ -352,6 +395,25 @@ class TestCardChoice(unittest.TestCase):
         card = self.make_card("MY CARD")
         text = f"/dev/sda1 {str(card).replace(' ', chr(92) + '040')} vfat rw 0 0\n"
         self.assertEqual(cardmod.filesystem_of(card, "Linux", text), "vfat")
+
+    def test_darwin_diskutil_detects_disk_filesystems(self):
+        import subprocess
+        sd, disk = self.make_card("LUMIX"), self.make_card("DATA")
+
+        def fake_run(cmd, **kw):
+            self.assertEqual(cmd[:2], ["diskutil", "info"])
+            body = ("   Device Node:               /dev/disk4s1\n"
+                    "   File System Personality:   " + ("APFS" if cmd[2] == str(disk) else "ExFAT") + "\n"
+                    "   Type (Bundle):             " + ("apfs" if cmd[2] == str(disk) else "exfat") + "\n")
+            return subprocess.CompletedProcess(cmd, 0, body, "")
+
+        with mock.patch.object(cardmod.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(cardmod.filesystem_of(sd, "Darwin"), "exfat")
+            self.assertEqual(cardmod.filesystem_of(disk, "Darwin"), "apfs")
+            got = cardmod.candidate_cards(lambda: [sd, disk], system="Darwin")
+            self.assertEqual([i["path"] for i in got], [str(sd)], "a macOS disk volume must not be offered")
+        with mock.patch.object(cardmod.subprocess, "run", side_effect=OSError("diskutil missing")):
+            self.assertIsNone(cardmod.filesystem_of(sd, "Darwin"))
 
 
 class TestSettleCard(unittest.TestCase):
@@ -436,6 +498,44 @@ class TestSettleCard(unittest.TestCase):
         run, calls = self.runner(post, card, unmount_rc=1)
         self.assertEqual(self.settle(card, expected, run), "synced")
         self.assertFalse([c for c in calls if c[:2] == ["udisksctl", "power-off"]])
+
+    def test_linux_final_unmount_failure_is_retried_and_reported(self):
+        card, post, expected = self.setup_card()
+        base_run, calls = self.runner(post, card)
+        counts = {"unmount": 0}
+
+        def run(cmd, **kw):
+            if cmd[:2] == ["udisksctl", "unmount"]:
+                counts["unmount"] += 1
+                calls.append(cmd)
+                return self.R("The device is busy", 1 if counts["unmount"] >= 2 else 0)
+            return base_run(cmd, **kw)
+
+        ui = quiet_ui([])
+        got = cardmod.settle_card(card, expected, ui, run=run, which=lambda n: "/usr/bin/" + n, system="Linux")
+        self.assertEqual(got, "synced")
+        self.assertEqual(counts["unmount"], 3, "initial unmount plus one retry after verified remount")
+        self.assertIn("could not be unmounted", ui.out.getvalue())
+        self.assertIn("busy", ui.out.getvalue())
+        self.assertFalse([c for c in calls if c[:2] == ["udisksctl", "power-off"]],
+                         "a mounted card must not be powered off")
+
+    def test_linux_final_unmount_retry_can_succeed(self):
+        card, post, expected = self.setup_card()
+        base_run, calls = self.runner(post, card)
+        counts = {"unmount": 0}
+
+        def run(cmd, **kw):
+            if cmd[:2] == ["udisksctl", "unmount"]:
+                counts["unmount"] += 1
+                calls.append(cmd)
+                return self.R("", 1 if counts["unmount"] == 2 else 0)
+            return base_run(cmd, **kw)
+
+        got = cardmod.settle_card(card, expected, quiet_ui([]), run=run, which=lambda n: "/usr/bin/" + n,
+                                  system="Linux")
+        self.assertEqual(got, "ejected")
+        self.assertIn(["udisksctl", "power-off", "-b", "/dev/sdz", "--no-user-interaction"], calls)
 
     def test_a_card_that_cannot_be_mounted_again_is_not_claimed_as_checked(self):
         card, post, expected = self.setup_card()
@@ -547,9 +647,7 @@ class TestNovaReleaseCheckedBeforeCardChanges(unittest.TestCase):
         card = make_card(work)
         (card / "OLD.BIN").write_bytes(b"old")
         prof = fake_profile(work, P12)
-        z = work / "NOVA-1.3.zip"
-        with zipfile.ZipFile(z, "w") as f:
-            f.writestr("NOVA-MANIFEST.json", json.dumps({"version": "1.3.0", "firmware": "1.3"}))
+        z = nova_release_zip(work / "NOVA-1.3.zip", firmware="1.3", version="1.3.0")
         before = tree(card)
         with mock.patch.object(cardmod, "verify_package", lambda t, p, n: {"ok": True}):
             with self.assertRaises(InstallerError) as cm:
@@ -577,3 +675,14 @@ class TestLoaderTestCard(unittest.TestCase):
         hold = list((card / "GX80HOLD").iterdir())
         self.assertEqual(len(hold), 1)
         self.assertEqual([p.name for p in hold[0].iterdir()], ["GX80LDR.BIN.novatmp"])
+
+    def test_existing_loader_file_is_preserved_in_hold(self):
+        card = fresh("loadertest_existing") / "CARD"
+        (card / "DCIM").mkdir(parents=True)
+        (card / "GX80LDR.BIN").write_bytes(b"existing loader file")
+        with mock.patch.object(cardmod, "settle_card", lambda *a, **k: "synced"):
+            cardmod.prepare(T, P12, card, "loader-test", quiet_ui([]), confirm=False)
+        self.assertEqual((card / "GX80LDR.BIN").read_bytes(), cardmod.test_payload(P12))
+        saved = list((card / "GX80HOLD").rglob("GX80LDR.BIN"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), b"existing loader file")

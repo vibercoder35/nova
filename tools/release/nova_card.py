@@ -43,6 +43,8 @@ README_NAME = "README.txt"
 SUPPORTED_FORMAT = 1
 MAX_MANIFEST_BYTES = 1 << 20            # a release manifest is a few KB
 MAX_MEMBER_BYTES = 64 << 20             # releases are a few MB; refuse absurd declared sizes before reading
+MAX_ARCHIVE_MEMBERS = 256               # releases have a handful of files; refuse huge entry lists
+MAX_ARCHIVE_BYTES = 128 << 20           # cap the total declared uncompressed size too
 ZIP_READ_ERRORS = (zipfile.BadZipFile, OSError, zlib.error, RuntimeError, NotImplementedError, EOFError, ValueError)
 PAYLOAD = "GX80LDR.BIN"
 SETTINGS = "NOVA.CFG"
@@ -52,7 +54,11 @@ LUTS_DIR = "LUTS"
 # Names NOVA uses on the card root (besides what a manifest lists).
 KNOWN_NOVA_FILES = [PAYLOAD, "NOVA12.BIN", "NOVA13.BIN", "NOVALUTS.BIN", "THEME2UI.BIN", "THEMEDCW.BIN", "NOVALANG.BIN", SETTINGS,
                     MANIFEST_NAME]
-NOVA_CREATED_RE = re.compile(r"^(NOVA\.CFG|NOVACS\d\d\.BIN)$", re.IGNORECASE)
+# Files that NOVA or its camera modes create on the card. A release must never contain them.
+NOVA_CREATED_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|NOVA\d{4}\.BMP|"
+                             r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)$", re.IGNORECASE)
+# Root names that collide with folders the installer or NOVA uses on the card.
+RESERVED_ROOT_NAMES = frozenset({LUTS_DIR.upper(), "GX80HOLD", BACKUP_DIR.upper(), REMOVED_DIR.upper()})
 NAME_83_RE = re.compile(r"^[A-Z0-9_~!#$%&'()@^{}-]{1,8}(\.[A-Z0-9_~!#$%&'()@^{}-]{1,3})?$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -108,6 +114,8 @@ def check_member_path(path) -> str:
     if len(parts) == 2 and parts[0] != LUTS_DIR:
         raise NovaError(f"manifest: only the LUTS folder may contain files, not {path!r}")
     base = parts[-1]
+    if len(parts) == 1 and base.upper() in RESERVED_ROOT_NAMES:
+        raise NovaError(f"manifest: {path!r} collides with a folder NOVA uses on the card")
     if path != README_NAME and not NAME_83_RE.match(base):
         raise NovaError(f"manifest: {path!r} is not an 8.3 name the camera can read")
     if NOVA_CREATED_RE.match(base):
@@ -160,7 +168,18 @@ class Release:
             raise NovaError(f"archive not found: {self.path}", EXIT_USAGE)
         try:
             with zipfile.ZipFile(self.path) as zf:
-                names = [n for n in zf.namelist() if not n.endswith("/")]
+                infos = zf.infolist()
+                if len(infos) > MAX_ARCHIVE_MEMBERS:
+                    raise NovaError(f"archive has {len(infos)} entries - too many for a NOVA release "
+                                    f"(limit {MAX_ARCHIVE_MEMBERS})")
+                all_names = [i.filename for i in infos]
+                if len({n.upper() for n in all_names}) != len(all_names):
+                    raise NovaError("archive has duplicate entry names")
+                total = sum(i.file_size for i in infos)
+                if total > MAX_ARCHIVE_BYTES:
+                    raise NovaError(f"archive expands to {total} bytes - too big for a NOVA release "
+                                    f"(limit {MAX_ARCHIVE_BYTES})")
+                names = [n for n in all_names if not n.endswith("/")]
                 if MANIFEST_NAME not in names:
                     raise NovaError(f"{MANIFEST_NAME} is missing - not a NOVA release archive")
                 minfo = zf.getinfo(MANIFEST_NAME)
@@ -341,8 +360,20 @@ def cmd_install(a) -> int:
     # Payload last, so an interrupted copy never leaves a new payload with old data files.
     plan.sort(key=lambda t: (t[0] == PAYLOAD, t[0]))
 
-    backups = [x for x in (card_path_of(card, n) for n in (PAYLOAD, "NOVA12.BIN", "NOVA13.BIN", SETTINGS, MANIFEST_NAME))
-               if x is not None and x.is_file()]
+    # Back up every existing file the install will overwrite, plus the settings file and old manifest.
+    backups = []
+    seen_backups = set()
+    for _, dst, _ in plan:
+        if dst.is_file():
+            key = str(dst).upper()
+            if key not in seen_backups:
+                seen_backups.add(key)
+                backups.append(dst)
+    for n in (SETTINGS, MANIFEST_NAME):
+        x = card_path_of(card, n)
+        if x is not None and x.is_file() and str(x).upper() not in seen_backups:
+            seen_backups.add(str(x).upper())
+            backups.append(x)
     need = sum(len(d) for _, _, d in plan) + len(rel.manifest_bytes) + sum(b.stat().st_size for b in backups)
     free = shutil.disk_usage(card).free
     if free < need + 64 * 1024:
@@ -359,11 +390,13 @@ def cmd_install(a) -> int:
         return EXIT_OK
 
     written = []
+    bdir = None
     try:
         if backups:
-            bdir = unique_dir(card / BACKUP_DIR, stamp())
+            dest = unique_dir(card / BACKUP_DIR, stamp())
             for b in backups:
-                copy_verified(b, bdir / b.name)
+                copy_verified(b, dest / b.name)
+            bdir = dest
             say(f"Backed up {', '.join(b.name for b in backups)} to {bdir}")
         for p, dst, data in plan:
             write_file(dst, data)
@@ -379,9 +412,11 @@ def cmd_install(a) -> int:
         if sha256_file(mdst) != sha256_bytes(rel.manifest_bytes):
             raise NovaError(f"{MANIFEST_NAME} on the card does not match after copying", EXIT_WRITE)
     except OSError as e:
+        note = (f"your previous files are in {bdir}." if bdir is not None
+                else "no backup was made (nothing was overwritten before the failure)." if not backups
+                else "the backup could not be made.")
         raise NovaError(f"writing to the card failed: {e}\n  The card may now be partly updated. Fix the problem "
-                        f"(card full? write-protect switch?) and run install again; your previous files are in "
-                        f"{BACKUP_DIR}/.", EXIT_WRITE) from None
+                        f"(card full? write-protect switch?) and run install again; {note}", EXIT_WRITE) from None
 
     for p in skipped:
         say(f"  kept your existing {p}")

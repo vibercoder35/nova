@@ -14,6 +14,7 @@
 #include "boot.h"
 #include "i18n.h"
 #include "cfgint.h"
+#include "bounded.h"
 #ifdef __arm__
 #define DMB_ISH() __asm volatile("dmb ish" ::: "memory")
 #else
@@ -68,7 +69,8 @@ static void user_looks_scan(void)
         look *L = &user_looks[n_user_looks]; char *nm = user_names[n_user_looks];
         for (int k = 0; k < 16; k++) nm[k] = (char)b[4 + k]; nm[16] = 0; if (!nm[0]) { nm[0] = 'L'; nm[1] = 'o'; nm[2] = 'o'; nm[3] = 'k'; nm[4] = 0; }
         L->name = nm; L->desc = "Look file from the card"; for (int k = 0; k < 42; k++) L->rec[k] = b[20 + k];
-        L->has_fam = 0; L->family_src = -1; L->group = 255; L->mono = 0; user_sat[n_user_looks] = (short)(b[62] | b[63] << 8); n_user_looks++;
+        int sat = (int)(short)(b[62] | b[63] << 8); if (!gxl_sat_ok(sat)) continue;
+        L->has_fam = 0; L->family_src = -1; L->group = 255; L->mono = 0; user_sat[n_user_looks] = (short)sat; n_user_looks++;
     }
 }
 int mixer_active(void) { const int *p = &cfg.cm_s0; for (int i = 0; i < 16; i++) if (p[i]) return 1; return 0; }
@@ -117,7 +119,8 @@ static void fam_from_look(u32 base, void *ctx)
     if (L->family_src >= 0 && L->family_src < PS_FAMILIES) { const u8 *src = pstyle_rom_family(L->family_src); for (int i = 0; i < FW_FAMILY_SIZE; i++) p_poke8(base + i, src[i]); }
     else if (idx > n_looks) { const u8 *src = pstyle_rom_family(0); int s = user_sat[idx - 1 - n_looks];
         for (int i = 0; i < FW_FAMILY_SIZE; i++) p_poke8(base + i, src[i]);
-        for (int i = 0; i < 8; i++) { u32 a2 = base + 0x10 + 2 * i; int v = (src[0x10 + 2 * i] | src[0x11 + 2 * i] << 8) * s / 100; if (v > 255) v = 255; p_poke16(a2, (u16)v); } }
+        if (s < 0) s = 0; else if (s > 300) s = 300;
+        for (int i = 0; i < 8; i++) { u32 a2 = base + 0x10 + 2 * i; int v = (src[0x10 + 2 * i] | src[0x11 + 2 * i] << 8) * s / 100; if (v < 0) v = 0; else if (v > 255) v = 255; p_poke16(a2, (u16)v); } }
     else if (L->has_fam) { const u8 *src = pstyle_rom_family(0); for (int i = 0; i < FW_FAMILY_SIZE; i++) p_poke8(base + i, src[i]);
         for (int i = 0; i < 16; i++) p_poke8(base + 0x10 + i, L->fam[i]); for (int i = 0; i < 128; i++) p_poke8(base + 0x40 + i, L->fam[16 + i]); }
 }
@@ -617,7 +620,7 @@ static void luts_scan(void)                       /* names and groups of every L
     if (p_fopen(LUT_PATH) == 0) {                                     /* b21: card LUTs are listed also without the pack */
     if (p_fread(hd, 8) == 8 && hd[0] == 'N' && hd[1] == 'L' && hd[2] == 'U' && hd[3] == 'T' && (hd[6] | hd[7] << 8) == LUT_REC) {
         int n = hd[4] | hd[5] << 8; if (n > MAXLUT) n = MAXLUT;
-        for (int i = 0; i < n; i++) { if (p_fread(rec, LUT_REC) != LUT_REC) break; for (int k = 0; k < 19; k++) lut_name[i][k] = (char)rec[k]; lut_name[i][19] = 0; lut_group[i] = rec[20]; n_luts++; }
+        for (int i = 0; i < n; i++) { if (p_fread(rec, LUT_REC) != LUT_REC) break; for (int k = 0; k < 19; k++) lut_name[i][k] = (char)rec[k]; lut_name[i][19] = 0; lut_group[i] = (unsigned char)lut_group_safe(rec[20], N_LUT_GROUPS); n_luts++; }
     }
     p_fclose(); }
     n_pack_luts = n_luts;
@@ -1226,6 +1229,7 @@ void feat_autosave_tick(u32 now, int open)
       if (was_open && !open) { as_force = 1; as_change_t = 0; } was_open = open; }   /* b23: menu closed -> save now if anything changed */
     if (!nova_running() || now - as_check_t < 500) return;
     as_check_t = now;
+    if (g9cs_scratch_busy()) return;             /* the UI restore job owns nova_scratch as its undo buffer */
     int n = cfg_serialize(nova_scratch); u32 h = fnv(nova_scratch, n);
     if (!as_init) { as_init = 1; as_seen = as_written = h; return; }      /* the state right after start-up counts as saved */
     if (h != as_seen) { as_seen = h; as_change_t = now; }
@@ -1239,7 +1243,7 @@ void feat_autosave_tick(u32 now, int open)
  * settings (firmware apply chain in the UI task, g9cs_restore). Save: when the settings differ from the file for 10 s,
  * at most once a minute, with the NOVA.CFG rules (no menu, no recording, shooting screen, 4 s after a shutter press) and
  * the file gate (nova_fs_ok). Never in the first 20 s after NOVA came up (a reload may still be running). */
-int g9cs_init(void); int g9cs_current_crc(int with_slots, u32 *crc); u32 g9cs_file_crc(int slot); int g9cs_save(int slot, int with_slots); int g9cs_restore(int slot, int with_slots);
+int g9cs_init(void); int g9cs_current_crc(int with_slots, u32 *crc); u32 g9cs_file_crc(int slot); int g9cs_save(int slot, int with_slots); int g9cs_restore(int slot, int with_slots); int g9cs_scratch_busy(void);
 volatile int cs_auto_dbg[4];                                            /* reloads, saves, last result, last crc */
 static u32 cs_file, cs_t0, cs_diff_t, cs_save_t; static int cs_ok = -1;
 void feat_cs_boot(void)
@@ -1326,7 +1330,9 @@ void feat_reset_all(void)
     feat_defaults(); s9_cfg_defaults();
     feat_apply_look(); feat_apply_rec_limit(); feat_apply_video(); feat_apply_sscan(); feat_apply_ecm(); feat_apply_assist(); feat_apply_native(); feat_apply_camui();
     feat_grain_changed(); og_uv_changed();
-    as_seen = as_written = fnv(nova_scratch, cfg_serialize(nova_scratch)); as_force = 0;
+    if (!g9cs_scratch_busy()) as_seen = as_written = fnv(nova_scratch, cfg_serialize(nova_scratch));
+    else as_init = 0;                                                   /* restore job owns scratch: re-baseline later */
+    as_force = 0;
     set_status("NOVA settings reset; NOVA.CFG removed");
 }
 /* Start-up: settings from NOVA.CFG are applied ONCE, in NOVA's task, after the camera is ready (fw.c), never in a start the
@@ -1357,12 +1363,13 @@ void feat_boot_apply(void)
     if (w_ss) feat_apply_sscan();
     { void feat_cs_boot(void); feat_cs_boot(); void feat_vq_boot_check(void); feat_vq_boot_check(); }                        /* b21 (F.43): camera settings reloaded if they differ from the file */
     if (og_uv && cfg.open_gate) og_uv_changed();
-    { char *p = boot_note; int n = 0;
-      if (w_og && !cfg.open_gate) { p = s_cat(p, tr("Open gate")); n++; }
-      if (w_c24 && !cfg.c24) { if (n++) p = s_cat(p, ", "); p = s_cat(p, tr("4K 24p")); }
-      if (w_vq && !cfg.vq) { if (n++) p = s_cat(p, ", "); p = s_cat(p, tr("Hidden quality")); }
-      if (w_ss && !cfg.sscan) { if (n++) p = s_cat(p, ", "); p = s_cat(p, tr("Synchro Scan")); }
-      if (n) { s_cat(p, tr(": not restored (camera not set for it)")); feat_note(boot_note, 5000); } }
+    { const char *miss[4];
+      miss[0] = (w_og && !cfg.open_gate) ? tr("Open gate") : 0;
+      miss[1] = (w_c24 && !cfg.c24) ? tr("4K 24p") : 0;
+      miss[2] = (w_vq && !cfg.vq) ? tr("Hidden quality") : 0;
+      miss[3] = (w_ss && !cfg.sscan) ? tr("Synchro Scan") : 0;
+      if (join_boot_note(boot_note, (int)sizeof boot_note, miss, 4, tr(": not restored (camera not set for it)")))
+          feat_note(boot_note, 5000); }
     if (cfg_load_result < 0) feat_note(tr("NOVA.CFG damaged: defaults used"), 4000);
 }
 void feat_init(void) { feat_defaults(); luts_scan(); user_looks_scan(); feat_load(); i18n_init(); ucam_init(); }

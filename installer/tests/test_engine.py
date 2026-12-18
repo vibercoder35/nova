@@ -116,6 +116,36 @@ class TestEngineProtocol(unittest.TestCase):
         self.assertTrue(facts)
         self.assertEqual(dict(map(tuple, facts[0]["items"]))["Firmware"], "1.2")
 
+    def test_demo_writes_no_state_or_backup_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, GX80_DATADIR=tmp, GX80_STATEDIR=str(Path(tmp) / "state"),
+                       GX80_BACKUPDIR=str(Path(tmp) / "backups"),
+                       GX80_WORKDIR=str(Path(tmp) / "work"), PYTHONDONTWRITEBYTECODE="1")
+            cmd = [sys.executable, "-W", "ignore", "-m", "gx80inst", "--log-dir", str(Path(tmp) / "logs"),
+                   "engine", "--demo"]
+            p = subprocess.Popen(cmd, cwd=str(INSTALLER), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            try:
+                for line in p.stdout:
+                    m = json.loads(line)
+                    if m["t"] == "prompt":
+                        p.stdin.write(json.dumps({"t": "reply", "id": m["id"], "value": user(m)}) + "\n")
+                        p.stdin.flush()
+                    if m["t"] == "done":
+                        break
+                p.stdin.close()
+                p.wait(timeout=120)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            self.assertEqual(p.returncode, 0, p.stderr.read())
+            self.assertFalse((Path(tmp) / "state").exists(), "demo created state files: " +
+                             str(list(Path(tmp).glob("state/**"))))
+            self.assertFalse((Path(tmp) / "backups").exists(), "demo created backup files")
+            self.assertFalse((Path(tmp) / "work").exists(), "demo created work files")
+            self.assertFalse((Path(tmp) / "logs").exists(), "demo created log files: " +
+                             str(list(Path(tmp).glob("logs/**"))))
+
 
 class TestEngineEncoding(unittest.TestCase):
     """The protocol must not depend on the console's code page (Windows: cp1252 would garble the ellipsis and

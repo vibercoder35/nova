@@ -353,13 +353,16 @@ python3 tools/release/build_installers.py --only linux-x64    # or win-x64, osx-
 
 Needs Python 3.12+ on the build machine, the **.NET 8 SDK** and the internet (NuGet runtime packs, python-build-standalone,
 the libusb wheels; cached in `tools/release/.cache`). It runs on Linux for all four targets; nothing is compiled
-natively except the .NET app. Put exactly one `NOVA-<version>.zip` (and its `.sha256`) in `installer/data/nova/` first.
+natively except the .NET app. Put exactly one `NOVA-<version>.zip` (and its `.sha256`) in `installer/data/nova/` first;
+the build refuses a damaged archive, a mismatched `.sha256`, or a version that differs from the installer version.
 
 What it does, per target:
 
-1. downloads **python-build-standalone** (CPython 3.12) and verifies it against the release's `SHA256SUMS`; downloads the
+1. downloads **python-build-standalone** (CPython 3.12.16, pinned release `20261201` with pinned per-file SHA-256 values
+   in `build_installers.py`; it does not follow `releases/latest` or trust a remote checksum file); downloads the
    **libusb-package** wheel and checks it against `installer/libusb-pins.txt` (a file that does not match is deleted and
-   the build stops);
+   the build stops); checks the bundled NOVA release zip with `nova_card.py` (archive integrity, version matches the
+   installer version, and the `.sha256` sidecar if present must match);
 2. assembles `engine/`: the trimmed Python runtime, `gx80inst/`, `data/` (with the NOVA zip), `project/`, `udev/`,
    `libusb/` (the library plus the wheel's licence), `docs/` (the guide and the licences), `nova_card.py`;
 3. `dotnet publish -r <rid> --self-contained` of `app/`;

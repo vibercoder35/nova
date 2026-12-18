@@ -354,10 +354,11 @@ After changing UI strings in `src/`, run `python3 gen/mkstrings.py` to refresh `
 The checklist is [tools/release/RELEASING.md](../tools/release/RELEASING.md); in short:
 
 ```sh
-cd developer && ./build.sh && python3 gen/mklang.py
-# collect GX80LDR_nova.BIN, NOVALUTS.BIN, NOVALANG.BIN, THEME2UI.BIN, THEMEDCW.BIN in one or more build folders
+cd developer && CARD=1 ./build.sh && python3 gen/mklang.py
+# build outputs: developer/out/ (GX80LDR_nova.BIN, NOVALUTS.BIN, NOVALANG.BIN, THEME2UI.BIN, THEMEDCW.BIN)
+# and developer/out/card/ (GX80LDR.BIN dispatcher, NOVA12.BIN, NOVA13.BIN)
 cd ../tools/release
-python3 make_release.py ../../developer/out <folder with the data files> \
+python3 make_release.py ../../developer/out ../../developer/out/card \
     --version X.Y.Z --api-level 1 --build-date YYYY-MM-DDTHH:MM:SSZ --out out
 python3 nova_card.py verify out/NOVA-X.Y.Z.zip
 ```

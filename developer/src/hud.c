@@ -5,8 +5,13 @@
 #include "disp.h"
 #include "gx80.h"
 
+#if defined(__arm__)
 #define DMB() __asm volatile("dmb ish" ::: "memory")
 #define DSB() __asm volatile("dsb sy" ::: "memory")
+#else
+#define DMB() ((void)0)
+#define DSB() ((void)0)
+#endif
 
 /* ---------------- firmware facts (v1.2), evidence in map/native-overlays.md ---------------- */
 /* night 4: the compositing point moved from the present 0x966d08 to the swap funnel 0x964408 (disp.c): every buffer
@@ -43,12 +48,17 @@ static int gui_got;                       /* the GUI task holds hlock between hu
 /* ---------------- helpers ---------------- */
 static int lock_try(void)
 {
+#ifdef __arm__
     u32 old, fail = 1;
     __asm volatile("ldrex %0, [%1]" : "=&r"(old) : "r"(&hlock) : "memory");
     if (old == 0) __asm volatile("strex %0, %2, [%1]" : "=&r"(fail) : "r"(&hlock), "r"(1u) : "memory");
     else __asm volatile("clrex" ::: "memory");
     if (fail) return 0;
     DMB(); return 1;
+#else
+    if (hlock) return 0;
+    hlock = 1; return 1;
+#endif
 }
 static void lock_rel(void) { DMB(); hlock = 0; DMB(); }
 
@@ -159,8 +169,8 @@ void hud_swap_begin(u32 fb)
     gui_got = 0;
     if (!installed) return;
     for (u32 i = 0; i < 200000u && !(gui_got = lock_try()); i++) ;     /* the task holds it only with IRQs off, < 0.2 ms */
-    if (!gui_got) ST.skipped_nolock++;
     hook_busy = 1; swaps++; DMB();
+    if (!gui_got) { ST.skipped_nolock++; return; }                    /* no lock: skip composition, do not write unlocked */
     if (!fb || (fb != OSD0 && fb != OSD1)) return;
     ST.swaps++;
     int b = bufidx(fb); ST.last_back = fb;

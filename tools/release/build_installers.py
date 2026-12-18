@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Builds the NOVA Installer app for Linux, Windows and macOS. Run it on Linux:
 
-    python3 dist/build_installers.py                  # all targets
-    python3 dist/build_installers.py --only linux-x64
-    python3 dist/build_installers.py --only win-x64,osx-arm64 --version 1.0.0
+    python3 tools/release/build_installers.py                  # all targets
+    python3 tools/release/build_installers.py --only linux-x64
+    python3 tools/release/build_installers.py --only win-x64,osx-arm64 --version 1.0.0
 
-Each package is self-contained: the native app (Avalonia, .NET), the installer engine (this repository's
-dist/installer, pure Python) with its own Python runtime (python-build-standalone) and libusb. The user installs
-nothing. Nothing here talks to a camera.
+Each package is self-contained: the native app (Avalonia, .NET), the installer engine (installer/gx80inst,
+pure Python) with its own Python runtime (python-build-standalone) and libusb. The user installs nothing.
+Nothing here talks to a camera.
 
-Downloads are cached in dist/.cache and verified: python-build-standalone against the release's SHA256SUMS, the
-libusb wheels against the hashes pinned in installer/libusb-pins.txt.
+Downloads are cached in tools/release/.cache and verified: python-build-standalone against pinned per-file
+SHA-256 values, the libusb wheels against the hashes pinned in installer/libusb-pins.txt.
 
 Output (dist/release/):
     NOVA-Installer-<ver>-linux-x64.tar.gz
@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -60,7 +61,29 @@ else:
                    "REGION-UNLOCK.md": HERE / "REGION-UNLOCK.md"}
 
 PBS_REPO = "astral-sh/python-build-standalone"
-PYTHON_SERIES = "3.12"
+# Pinned python-build-standalone release and per-asset SHA-256 values (from the release's SHA256SUMS, checked
+# once when this pin was made). We never follow releases/latest or trust a remote checksum file at build time.
+PBS_RELEASE = "20261201"
+PBS_PYTHON = "3.12.16"
+PBS_ASSETS = {
+    "x86_64-unknown-linux-gnu": (
+        "cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "ed82eead6b80ced86c75b6c7ecaa204e2dc4cb5b780eea0475f68414595afe55"),
+    "x86_64-pc-windows-msvc": (
+        "cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "67d952ecde2c1e0b8d1ccc2912944e44399a7b6d67e5d23184d63c8ae6e8f4fa"),
+    "aarch64-apple-darwin": (
+        "cpython-3.12.16+20261201-aarch64-apple-darwin-install_only.tar.gz",
+        "0e261d16dc690890b864c7e4895dd353b2b90d53177822ad3c16c5949e1417c2"),
+    "x86_64-apple-darwin": (
+        "cpython-3.12.16+20261201-x86_64-apple-darwin-install_only.tar.gz",
+        "5f511089f588c511ed3c26bbbc1de5047dcbead229d2a715160f4dd159c0180e"),
+}
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
 LIBUSB_VERSION = "1.0.26.4"          # the version pinned (with hashes) in installer/libusb-pins.txt
 
 TARGETS = {
@@ -106,11 +129,19 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def merge_checksums(sums: Path, made: list[Path]) -> dict:
+def validate_version(version: str) -> str:
+    if not isinstance(version, str) or not SEMVER_RE.match(version):
+        raise SystemExit(f"version {version!r} is not a semantic version (e.g. 1.0.0 or 1.0.0-rc.1)")
+    return version
+
+
+def merge_checksums(sums: Path, made: list[Path], match_prefix: str | None = None) -> dict:
     """Update a SHA256SUMS-style file for the archives in `made` and write it atomically.
 
     Entries for other archives that still exist in the same folder are kept (so building one target does not drop
-    the checksums of the others); entries for files that no longer exist there are removed. Returns the mapping."""
+    the checksums of the others); entries for files that no longer exist there are removed. When `match_prefix`
+    is given, old entries that do not start with it are dropped too (for example entries from a previous version).
+    Returns the mapping."""
     sums = Path(sums)
     entries: dict[str, str] = {}
     if sums.is_file():
@@ -118,6 +149,8 @@ def merge_checksums(sums: Path, made: list[Path]) -> dict:
             parts = line.split(None, 1)
             if len(parts) == 2 and len(parts[0]) == 64:
                 entries[parts[1].strip()] = parts[0]
+    if match_prefix is not None:
+        entries = {n: h for n, h in entries.items() if n.startswith(match_prefix)}
     for f in made:
         entries[Path(f).name] = sha256(Path(f))
     entries = {n: h for n, h in entries.items() if (sums.parent / n).is_file()}
@@ -154,33 +187,45 @@ def getjson(url: str):
 
 # ------------------------------------------------------------------------------------------------ downloads
 
-_pbs = None
-
-
-def pbs_release():
-    global _pbs
-    if _pbs is None:
-        _pbs = getjson(f"https://api.github.com/repos/{PBS_REPO}/releases/latest")
-    return _pbs
-
-
 def python_runtime(triple: str) -> Path:
-    rel = pbs_release()
-    pat = re.compile(rf"^cpython-{re.escape(PYTHON_SERIES)}\.\d+\+\d+-{re.escape(triple)}-install_only\.tar\.gz$")
-    asset = next((a for a in rel["assets"] if pat.match(a["name"])), None)
+    asset = PBS_ASSETS.get(triple)
     if asset is None:
-        raise SystemExit(f"no python-build-standalone asset for {triple}")
-    sums = next((a for a in rel["assets"] if a["name"] == "SHA256SUMS"), None)
-    path = fetch(asset["browser_download_url"], CACHE / asset["name"])
-    if sums is None:
-        raise SystemExit("python-build-standalone release has no SHA256SUMS; refusing to use an unverified download")
-    text = fetch(sums["browser_download_url"], CACHE / f"SHA256SUMS-{rel['tag_name']}").read_text()
-    want = next((l.split()[0] for l in text.splitlines() if l.strip().endswith(asset["name"])), None)
-    if want is None or sha256(path) != want:
+        raise SystemExit(f"no pinned python-build-standalone asset for {triple}")
+    name, want = asset
+    url = f"https://github.com/{PBS_REPO}/releases/download/{PBS_RELEASE}/{urllib.parse.quote(name)}"
+    path = fetch(url, CACHE / name)
+    if sha256(path) != want:
         path.unlink(missing_ok=True)
-        raise SystemExit(f"SHA-256 of {asset['name']} does not match the release's SHA256SUMS")
-    log("python runtime", asset["name"], "verified")
+        raise SystemExit(f"SHA-256 of {name} does not match the pinned hash for python-build-standalone "
+                         f"{PBS_RELEASE}; the download was deleted")
+    log("python runtime", name, "verified (pinned)")
     return path
+
+
+def validate_nova_bundle(nova: Path, expected_version: str | None = None) -> None:
+    """Check the release zip bundled with the installer: archive integrity, version, and sidecar if present."""
+    nova = Path(nova)
+    sys.path.insert(0, str(HERE))
+    try:
+        import nova_card
+    finally:
+        try:
+            sys.path.remove(str(HERE))
+        except ValueError:
+            pass
+    try:
+        rel = nova_card.Release(nova)
+    except nova_card.NovaError as e:
+        raise SystemExit(f"bundled NOVA archive {nova.name} is invalid: {e}") from None
+    if expected_version is not None and rel.version != expected_version:
+        raise SystemExit(f"bundled NOVA archive {nova.name} is version {rel.version}, but this build is "
+                         f"version {expected_version}; put the matching release zip in installer/data/nova/")
+    side = Path(str(nova) + ".sha256")
+    if side.is_file():
+        parts = side.read_text(encoding="ascii", errors="replace").split()
+        want_name = parts[1].lstrip("*") if len(parts) > 1 else nova.name
+        if not parts or len(parts[0]) != 64 or parts[0].lower() != sha256(nova) or want_name != nova.name:
+            raise SystemExit(f"{side.name} does not match {nova.name}; refusing to bundle a mismatched release")
 
 
 def libusb_wrapper_licence(tag: str) -> bytes:
@@ -227,7 +272,7 @@ def copy_tree_clean(src: Path, dst: Path, ignore=("__pycache__", "*.pyc", "logs"
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*ignore))
 
 
-def build_engine(key: str, stage: Path) -> Path:
+def build_engine(key: str, stage: Path, ver: str | None = None) -> Path:
     """<stage>/engine with python/, gx80inst/, data/, project/, udev/, libusb/, docs/."""
     rid, triple, wheel_tag, libname, _ = TARGETS[key]
     eng = stage / "engine"
@@ -247,6 +292,7 @@ def build_engine(key: str, stage: Path) -> Path:
     nova = sorted((INSTALLER / "data" / "nova").glob("NOVA-*.zip"))
     if len(nova) != 1:
         raise SystemExit(f"installer/data/nova must hold exactly one NOVA release zip, found {len(nova)}")
+    validate_nova_bundle(nova[0], ver)
     (eng / "data" / "nova").mkdir()
     for f in (nova[0], Path(str(nova[0]) + ".sha256")):
         if f.exists():
@@ -442,7 +488,7 @@ def package(key: str, ver: str) -> Path:
         res.mkdir(parents=True, exist_ok=True)
         shutil.copy2(APP / "assets" / "icon.icns", res / "icon.icns")
         (app / "Contents" / "Info.plist").write_text(INFO_PLIST.format(ver=ver))
-        eng = build_engine(key, stage / "_engine")
+        eng = build_engine(key, stage / "_engine", ver)
         shutil.move(str(eng), str(res / "engine"))
         shutil.rmtree(stage / "_engine")
         (stage / "README.txt").write_text(text)
@@ -457,7 +503,7 @@ def package(key: str, ver: str) -> Path:
     else:
         top = stage / "NOVA-Installer"
         dotnet_publish(rid, top)
-        eng = build_engine(key, stage / "_engine")
+        eng = build_engine(key, stage / "_engine", ver)
         shutil.move(str(eng), str(top / "engine"))
         shutil.rmtree(stage / "_engine")
         shutil.copy2(APP / "assets" / "icon.png", top / "icon.png")
@@ -484,13 +530,19 @@ def main() -> int:
     ap.add_argument("--version", default=None, help="default: the one in gx80inst/__init__.py")
     ap.add_argument("--keep-stage", action="store_true", help="keep dist/.build (unpacked apps, for testing)")
     a = ap.parse_args()
-    ver = a.version or re.search(r'__version__ = "([^"]+)"', (INSTALLER / "gx80inst" / "__init__.py").read_text()).group(1)
-    keys = a.only.split(",") if a.only else list(TARGETS)
+    if a.version:
+        ver = validate_version(a.version)
+    else:
+        m = re.search(r'__version__ = "([^"]+)"', (INSTALLER / "gx80inst" / "__init__.py").read_text())
+        if not m:
+            raise SystemExit("cannot read __version__ from gx80inst/__init__.py")
+        ver = validate_version(m.group(1))
+    keys = [k.strip() for k in a.only.split(",")] if a.only else list(TARGETS)
     bad = [k for k in keys if k not in TARGETS]
     if bad:
         raise SystemExit("unknown target(s): " + ", ".join(bad))
     built = [package(k, ver) for k in keys]
-    merge_checksums(OUT / "SHA256SUMS", built)
+    merge_checksums(OUT / "SHA256SUMS", built, match_prefix=f"NOVA-Installer-{ver}-")
     if not a.keep_stage:
         shutil.rmtree(WORK, ignore_errors=True)
     log("done:", ", ".join(f.name for f in built))

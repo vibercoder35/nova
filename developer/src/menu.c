@@ -1050,7 +1050,7 @@ static void draw_home(void)
     if (!touch_mode) { hint h[] = { { "<>", "Move", K_RIGHT }, { "^v", "Move", K_DOWN }, { "SET", "Open", K_MENU }, { "Fn2", "Close", K_FN2 }, { "DISP", "Peek", K_DISP } }; ui_hints(h, 5); }
 }
 /* ---------------------------------------------------------------- Live LUT */
-static const char *lut_src(int i) { return lut_group[i] == N_LUT_GROUPS - 1 ? "Card" : LUT_GROUP[lut_group[i]]; }
+static const char *lut_src(int i) { return lut_group[i] == N_LUT_GROUPS - 1 ? "Card" : LUT_GROUP[lut_group[i] < N_LUT_GROUPS ? lut_group[i] : 0]; }
 static void lrow(int i, int y, int sel)
 {
     int h = L.h[i], rx = P_X + P_W - 18, lx = P_X + 20, cy = y + h / 2; char b[48], c[24];

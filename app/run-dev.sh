@@ -4,9 +4,15 @@
 #   ./run-dev.sh demo     simulated camera and card: nothing is read or written
 export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 HERE=$(cd "$(dirname "$0")" && pwd)
-dotnet build -c Release "$HERE" 2>&1 | grep -E "error|Build succeeded" || exit 1
-export GX80_ENGINE_DIR="$HERE/../installer"
-if [ -x "$HERE/../../.venv/bin/python" ]; then PY="$HERE/../../.venv/bin/python"; else PY=python3; fi
-export GX80_ENGINE_CMD="$PY -W ignore -m gx80inst"
+REPO=$(cd "$HERE/.." && pwd)
+if ! dotnet build -c Release "$HERE"; then
+    echo "dotnet build failed" >&2
+    exit 1
+fi
+export GX80_ENGINE_DIR="$REPO/installer"
+if [ -x "$REPO/.venv/bin/python" ]; then PY="$REPO/.venv/bin/python"; else PY=python3; fi
+# Quote the Python path so spaces stay inside the first argument (the app parses single and double quotes).
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+export GX80_ENGINE_CMD="$(shquote "$PY") -W ignore -m gx80inst"
 [ "$1" = demo ] && export GX80_AUTOSTART=demo
 exec "$HERE/bin/Release/net8.0/NOVA-Installer"

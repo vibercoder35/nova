@@ -275,8 +275,9 @@ def run_engine(t, a, fn, help_screen) -> int:
             pass
     wire = open(sys.__stdout__.fileno(), "w", encoding="utf-8", newline="\n", buffering=1, closefd=False)
     sys.stdout = sys.stderr            # anything printed by the project's USB code must not corrupt the protocol
+    demo = bool(getattr(a, "demo", False))
     log_dir = Path(a.log_dir) if getattr(a, "log_dir", None) else paths.log_dir()
-    ui = EngineUI(default_log_path(log_dir, "engine"), out=wire)
+    ui = EngineUI(None if demo else default_log_path(log_dir, "engine"), out=wire)
     ui.send({"t": "hello", "version": __version__, "protocol": PROTOCOL})
     ui.start_progress_watch()
 
@@ -311,6 +312,6 @@ def run_engine(t, a, fn, help_screen) -> int:
         result = ui.last_problem or ui.result or "NOT DONE: see the details."
     help_lines = [] if code == EXIT_OK else list(help_screen.get(code, help_screen[EXIT_START]))
     ui.send({"t": "done", "code": code, "result": result, "next": list(getattr(ui, "next_steps", []) or []),
-             "help": help_lines, "log": str(ui.log_path)})
+             "help": help_lines, "log": str(ui.log_path) if ui.log_path else ""})
     ui.close()
     return code

@@ -11,7 +11,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from helpers import (REPO, P12, P13, T, MemCamera, RecordingRunner, fresh, have, isolate_state, quiet_ui, tree)
+from helpers import (REPO, P12, P13, T, MemCamera, RecordingRunner, fresh, have, isolate_state, nova_release_zip,
+                     quiet_ui, tree)
 from gx80inst import (EXIT_ABORTED, EXIT_OK, EXIT_REFUSED, EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError)
 from gx80inst import camera as cammod
 from gx80inst.camera import FakeCamera
@@ -153,11 +154,60 @@ class TestRealFlowSimulated(FlowBase):
         cam = FakeCamera(T, "lowbatt")
         called = []
         flow, ui, _ = self.real_flow(cam, self.happy(cam), ram_key_fn=lambda prof: called.append(1) or 0)
+        flow.skip_backup = False
+        flow.backup = lambda prof: self.fail("backup must not run with a low battery")
+        flow.prepare_card = lambda prof, purpose: self.fail("card must not be prepared with a low battery")
         with self.assertRaises(InstallerError) as cm:
             flow.install()
         self.assertEqual(cm.exception.code, EXIT_REFUSED)
         self.assertIn("Charge it completely", ui.out.getvalue())
+        self.assertIn("Nothing was changed", ui.out.getvalue())
         self.assertEqual(called, [])
+
+    def test_battery_drop_after_card_is_prepared_reports_truthfully(self):
+        cam = FakeCamera(T, "stock")
+        flow, ui, _ = self.real_flow(cam, self.happy(cam), ram_key_fn=lambda prof: self.fail("RAM key"))
+        prepared = []
+        flow.prepare_card = lambda prof, purpose: (prepared.append(purpose), setattr(cam.f, "battery_code", 3))
+        with self.assertRaises(InstallerError) as cm:
+            flow.install()
+        self.assertEqual(cm.exception.code, EXIT_REFUSED)
+        self.assertEqual(prepared, ["flash:key"])
+        out = " ".join(ui.out.getvalue().split())
+        self.assertIn("SD card was prepared", out)
+        self.assertNotIn("Nothing was changed", out)
+
+    def test_low_battery_uninstall_stops_before_card(self):
+        cam = FakeCamera(T, "installed,lowbatt")
+        flow, ui, _ = self.real_flow(cam, lambda p: "y")
+        flow.prepare_card = lambda prof, purpose: self.fail("card must not be prepared with a low battery")
+        with self.assertRaises(InstallerError) as cm:
+            flow.uninstall()
+        self.assertEqual(cm.exception.code, EXIT_REFUSED)
+        out = " ".join(ui.out.getvalue().split())
+        self.assertIn("Charge it completely", out)
+        self.assertIn("Nothing was changed", out)
+
+    def test_uninstall_battery_drop_after_card_reports_truthfully(self):
+        from gx80inst import flow as flowmod
+        cam = FakeCamera(T, "installed")
+        flow, ui, _ = self.real_flow(cam, lambda p: "y")
+        prepared = []
+
+        def card(prof, purpose):
+            prepared.append(purpose)
+            cam.f.battery_code = 3
+        flow.prepare_card = card
+        with mock.patch.object(flowmod, "package_path", lambda prof, name: Path("unused-package")), \
+                mock.patch.object(flowmod, "verify_package", lambda *a: {"ok": True}), \
+                mock.patch.object(flow, "build_missing", lambda prof, name: None):
+            with self.assertRaises(InstallerError) as cm:
+                flow.uninstall()
+        self.assertEqual(cm.exception.code, EXIT_REFUSED)
+        self.assertEqual(prepared, ["restore"])
+        out = " ".join(ui.out.getvalue().split())
+        self.assertIn("SD card was prepared", out)
+        self.assertNotIn("Nothing was changed", out)
 
     def test_refused_camera_says_why_and_changes_nothing(self):
         for scen, word in (("version=0x0110", "official firmware 1.3"), ("badmodel", "DMC-GX9"),
@@ -331,15 +381,12 @@ class TestLock(unittest.TestCase):
 
 
 class TestNovaReleaseCheckedBeforeFlash(FlowBase):
-    def make_zip(self, manifest):
-        z = fresh("novazipflow") / "NOVA-x.zip"
-        with zipfile.ZipFile(z, "w") as f:
-            f.writestr("NOVA-MANIFEST.json", json.dumps(manifest))
-        return z
+    def make_zip(self, firmware, version="1.0.0"):
+        return nova_release_zip(fresh("novazipflow") / "NOVA-x.zip", firmware=firmware, version=version)
 
     def test_wrong_firmware_release_stops_before_backup_card_or_flash(self):
         cam = FakeCamera(T, "stock,fw=v1.3")
-        z = self.make_zip({"version": "1.0.0", "firmware": "1.2"})
+        z = self.make_zip("1.2")
         flow, ui, _ = self.real_flow(cam, self.happy(cam), nova_zip=str(z))
         flow.prepare_card = lambda prof, purpose: self.fail("the card must not be touched")
         with self.assertRaises(InstallerError) as cm:
@@ -349,6 +396,22 @@ class TestNovaReleaseCheckedBeforeFlash(FlowBase):
         self.assertNotIn("left without NOVA", str(cm.exception))
         self.assertEqual(cam.writes, [])
         self.assertNotIn("(test: card", ui.out.getvalue())
+        self.assertNotIn("UPDATE", ui.out.getvalue())
+
+    def test_corrupt_release_is_rejected_before_backup_card_or_flash(self):
+        cam = FakeCamera(T, "stock,fw=v1.3")
+        work = fresh("novazipflow")
+        z = work / "NOVA-bad.zip"
+        with zipfile.ZipFile(z, "w") as f:
+            f.writestr("NOVA-MANIFEST.json", "[]")
+        flow, ui, _ = self.real_flow(cam, self.happy(cam), nova_zip=str(z))
+        flow.skip_backup = False
+        flow.backup = lambda prof: self.fail("the backup must not run")
+        flow.prepare_card = lambda prof, purpose: self.fail("the card must not be touched")
+        with self.assertRaises(InstallerError) as cm:
+            flow.install()
+        self.assertEqual(cm.exception.code, EXIT_START)
+        self.assertEqual(cam.writes, [])
         self.assertNotIn("UPDATE", ui.out.getvalue())
 
 
@@ -908,8 +971,8 @@ class TestBackupValidation(unittest.TestCase):
         return bytes(data)
 
     class Cam:
-        def __init__(self, data):
-            self.data, self.opened, self.closed = data, 0, 0
+        def __init__(self, data, fail=False):
+            self.data, self.opened, self.closed, self.fail = data, 0, 0, fail
 
         def open(self):
             self.opened += 1
@@ -919,6 +982,8 @@ class TestBackupValidation(unittest.TestCase):
 
         def read(self, addr, n):
             assert addr == 0x49000, hex(addr)
+            if self.fail:
+                raise InstallerError("USB timeout", EXIT_START)
             return self.data[:n]
 
     def run_backup(self, cam, work):
@@ -976,3 +1041,96 @@ class TestBackupValidation(unittest.TestCase):
         self.assertEqual(cm.exception.code, EXIT_WRITE)
         self.assertIn("could not be saved", str(cm.exception))
         self.assertFalse((work / "TESTCAM" / "eep_area20.bin").exists())
+
+    def test_zero_full_size_copy_with_matching_sidecar_is_rebuilt(self):
+        work = fresh("backupval")
+        data = self.calibration()
+        cam = self.Cam(data)
+        bdir = work / "TESTCAM"
+        bdir.mkdir(parents=True)
+        zero = b"\0" * 49152
+        (bdir / "eep_area20.bin").write_bytes(zero)
+        (bdir / "eep_area20.bin.json").write_text(json.dumps({
+            "sha256": hashlib.sha256(zero).hexdigest(), "bytes": len(zero)}))
+        flow, ui = self.run_backup(cam, work)
+        self.assertEqual(cam.opened, 1)
+        self.assertEqual((bdir / "eep_area20.bin").read_bytes(), data)
+        self.assertEqual(json.loads((bdir / "eep_area20.bin.json").read_text())["sha256"],
+                         hashlib.sha256(data).hexdigest())
+        self.assertIn("incomplete or damaged", ui.out.getvalue())
+
+    def _slow_backup(self, work, write_result):
+        cam = self.Cam(self.calibration(), fail=True)   # no quick RAM copy: use the slow word-by-word path
+        ui = quiet_ui([])
+        seen = []
+
+        class SlowRunner(RecordingRunner):
+            def run(self, name, args, env_extra=None):
+                rc = super().run(name, args, env_extra)
+                if name == "backup":
+                    seen.append(args)
+                    write_result(Path(args[3]))
+                return rc
+
+        flow = Flow(T, ui, cam, SlowRunner(ui, dry_run=False), dry_run=False)
+        flow.serial = "TESTCAM"
+        return flow, ui, seen
+
+    def test_damaged_full_size_copy_is_removed_before_slow_resume(self):
+        work = fresh("backupval")
+        data = self.calibration()
+        bdir = work / "TESTCAM"
+        bdir.mkdir(parents=True)
+        (bdir / "eep_area20.bin").write_bytes(b"\0" * 49152)
+        (bdir / "eep_area20.bin.json").write_text('{"sha256": "' + "0" * 64 + '"}')
+        seen = []
+
+        def write_good(out):
+            self.assertFalse(out.exists(), "a damaged full-size copy must not be passed to --resume")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            out.with_suffix(".bin.json").write_text(json.dumps({
+                "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}))
+
+        flow, ui, seen = self._slow_backup(work, write_good)
+        with mock.patch.dict(os.environ, {"GX80_BACKUPDIR": str(work)}):
+            flow.backup(P12)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("--resume", seen[0])
+        self.assertEqual((bdir / "eep_area20.bin").read_bytes(), data)
+
+    def test_slow_backup_result_is_validated_before_acceptance(self):
+        data = self.calibration()
+        cases = {
+            "zero": lambda out: (out.write_bytes(b"\0" * 49152), out.with_suffix(".bin.json").write_text(
+                json.dumps({"sha256": hashlib.sha256(b"\0" * 49152).hexdigest(), "bytes": 49152}))),
+            "short": lambda out: (out.write_bytes(data[:100]), out.with_suffix(".bin.json").write_text(
+                json.dumps({"sha256": hashlib.sha256(data[:100]).hexdigest(), "bytes": 100}))),
+            "no-sidecar": lambda out: out.write_bytes(data),
+            "wrong-sidecar": lambda out: (out.write_bytes(data), out.with_suffix(".bin.json").write_text(
+                json.dumps({"sha256": "0" * 64, "bytes": 49152}))),
+        }
+        for name, write_result in cases.items():
+            with self.subTest(case=name):
+                work = fresh("backupval_" + name)
+                flow, ui, _ = self._slow_backup(work, write_result)
+                with mock.patch.dict(os.environ, {"GX80_BACKUPDIR": str(work)}):
+                    with self.assertRaises(InstallerError) as cm:
+                        flow.backup(P12)
+                self.assertEqual(cm.exception.code, EXIT_VERIFY, name)
+                if name == "no-sidecar":
+                    self.assertIn("could not be read back", str(cm.exception))
+                else:
+                    self.assertIn("not accepted", str(cm.exception))
+
+
+class TestDemoHasNoState(FlowBase):
+    def test_demo_flow_creates_no_progress_or_state(self):
+        isolate_state()
+        ui = quiet_ui([])
+        flow = Flow(T, ui, FakeCamera(T, "stock"), RecordingRunner(ui, True), demo=True)
+        self.assertIsNone(flow.progress)
+        flow._step("demo step")
+        flow._save("demo step done", done=True)
+        self.assertFalse((state_dir() / "progress.json").exists())
+        self.assertFalse((state_dir() / "installer.lock").exists())

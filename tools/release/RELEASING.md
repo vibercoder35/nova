@@ -5,29 +5,33 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
 (the integer `loader_api_level` in `NOVA-MANIFEST.json`), and mention it in the changelog.
 
 ## 1. Build
-- [ ] Clean build of the payload and data files (`mod/out/<build>/GX80LDR_nova.BIN`,
-      `mod/out/card_<build>/NOVALUTS.BIN`, `THEME2UI.BIN`, `THEMEDCW.BIN`, optional `NOVALANG.BIN`).
+- [ ] Clean build of the payload and data files (`cd developer && CARD=1 ./build.sh`):
+      `developer/out/GX80LDR_nova.BIN` plus `NOVALUTS.BIN`, `THEME2UI.BIN`, `THEMEDCW.BIN`, optional
+      `NOVALANG.BIN`; and `developer/out/card/GX80LDR.BIN` (dispatcher) + `NOVA12.BIN` + `NOVA13.BIN`.
 - [ ] Test the build on a real camera: cold start, hold-MENU NOVA menu, S9 menu, a LUT from `LUTS\`,
       4K 24.00p and open-gate recording on a V60 card, webcam mode, DISP-at-power-on skip,
       start with the card removed (stock).
 - [ ] Update with an existing `NOVA.CFG` from the previous release: settings still load.
 
 ## 2. Tests
-- [ ] `cd dist && python -m unittest -v` passes.
+- [ ] `cd tools/release && python3 -m unittest discover -s . -t .` passes.
 
 ## 3. Package
 - [ ] Update `CHANGELOG.md` (move items from Unreleased, set the date, api level).
 - [ ] Build the archive (fixed build date makes it reproducible):
       ```
-      cd dist
-      python make_release.py ../mod/out/<build> ../mod/out/card_<build> \
+      cd tools/release
+      python3 make_release.py ../../developer/out ../../developer/out/card \
           --version X.Y.Z --api-level N --build-date YYYY-MM-DDTHH:MM:SSZ --out out
       ```
-      Add `--include-luts` to ship sample LUTs, `--extra FILE` for per-language files.
+      `--include-luts` ships every `LUTS/*.CUB` file found in the build folders passed on the command line
+      (for example `developer/out/LUTS`); it does not select a sample subset. `--extra FILE` adds one card-root
+      file (repeatable); extra names must be 8.3 names and must not collide with reserved names such as `LUTS`
+      or `GX80HOLD`.
 - [ ] Note the printed SHA-256 (also in `out/NOVA-X.Y.Z.zip.sha256`).
 - [ ] Rebuild once more with the same arguments and confirm the identical SHA-256.
-- [ ] `python nova_card.py verify out/NOVA-X.Y.Z.zip`
-- [ ] `python nova_card.py install out/NOVA-X.Y.Z.zip <real card>`, then `status`, then boot the camera.
+- [ ] `python3 nova_card.py verify out/NOVA-X.Y.Z.zip`
+- [ ] `python3 nova_card.py install out/NOVA-X.Y.Z.zip <real card>`, then `status`, then boot the camera.
 - [ ] Unpack the zip by hand onto a second card and boot it (the manual path must work too).
 
 ## 4. Tag

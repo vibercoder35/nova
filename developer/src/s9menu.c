@@ -199,7 +199,7 @@ static int txt_fit(const font *f, int x, int base, const char *s, u32 c, int sx,
     char b[128]; s = tr(s); int w = txt_raw(f, 0, 0, s, 0, sx, sy, 0);
     if (w <= maxw) return txt_raw(f, x, base, s, c, sx, sy, 1);
     extern volatile u32 g_text_cut; g_text_cut++;
-    int k = 0; while (s[k] && k < 120) { b[k] = s[k]; k++; } while (k > 0 && ((u8)b[k] & 0xc0) == 0x80) k--;
+    int k = 0; while (s[k] && k < 120) { b[k] = s[k]; k++; } while (k > 0 && ((u8)s[k] & 0xc0) == 0x80) k--;
     for (;;) { while (k > 0 && b[k - 1] == ' ') k--; b[k] = (char)0xe2; b[k + 1] = (char)0x80; b[k + 2] = (char)0xa6; b[k + 3] = 0;
         if (k == 0 || txt_raw(f, 0, 0, b, 0, sx, sy, 0) <= maxw) break; do k--; while (k > 0 && ((u8)b[k] & 0xc0) == 0x80); }
     return txt_raw(f, x, base, b, c, sx, sy, 1);
@@ -506,7 +506,6 @@ void s9_open(void)
 /* build 3: My Menu (and the S9 options) persist in NOVA.CFG without "Save settings": on close, if anything changed, the
  * file is read back, its s9.* lines are dropped and the current ones appended; every other line stays as it was (nothing
  * else of NOVA's state is saved behind the user's back). Runs in NOVA's task (file API), like feat_save. */
-#define cfgbuf nova_scratch                             /* build 3: shared with feat.c (feat.h) */
 static int opt_sig(void) { return s9_enabled | s9_guide << 1 | s9_bar << 2; }
 int s9_persist(void) { return 0; }                     /* slim phase 2: NOVA.CFG is written automatically (feat.c), s9.* lines included */
 void s9_cfg_defaults(void) { s9_enabled = 0; s9_guide = 1; s9_bar = 0; my.count = 0; my.flags = 0; if (ntabs) build_mymenu(); }
@@ -609,12 +608,18 @@ static item *screen_item(const sscreen *s, int k) { for (int i = 0, n = 0; i < s
 static void my_label(int k, char *b, int n) { row_label(&myrows[k], b, n); }
 /* ------------------------------------------------------------------ activation */
 static void delegate(int what, const page *pg) { deleg = 1; ov = OV_NONE; menu_delegate(what, pg, s9_back_from_nova); }
+/* Find the nv[] entry for an item; side-less subpage items are added on first use so toggles and choices work there. */
+static int nova_ref(item *it, const page *pg)
+{
+    int i; for (i = 0; i < nnv && nv[i] != it; i++) {}
+    if (i == nnv) { if (!pg) return -1; i = nv_add(it, pg); }
+    return i;
+}
 static void nova_activate(item *it, int screen_row, const page *pg)
 {
-    (void)pg;
     if (it->flags & FL_RESEARCH) { msg(L2("Not available yet")); return; }
     switch (it->type) {
-    case IT_TOGGLE: case IT_CHOICE: { static row_t tmp; int i; for (i = 0; i < nnv && nv[i] != it; i++) {} if (i == nnv) return; tmp.kind = RK_NOVA; tmp.ref = (short)i; popup_open(&tmp, screen_row); } break;
+    case IT_TOGGLE: case IT_CHOICE: { static row_t tmp; int i = nova_ref(it, pg); if (i < 0 || i >= NV_MAX) return; tmp.kind = RK_NOVA; tmp.ref = (short)i; popup_open(&tmp, screen_row); } break;
     case IT_INT: if (it->val) num_open(it, screen_row); break;
     case IT_ACTION: if (it->flags & FL_DANGER || s_has(it->label, "restore") || s_has(it->label, "reset")) { char q[80]; s_cpy(q, it->label, 76); s_cat(q, "?"); confirm(CF_NOVA, 0, it, q); } else if (it->changed) { it->changed(it); cache_sub = -1; } break;
     case IT_SUB: if (!it->sub) break;

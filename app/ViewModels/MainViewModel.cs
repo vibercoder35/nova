@@ -182,6 +182,7 @@ public sealed class MainViewModel : Observable
     }
 
     private bool _demo;
+    private string _task = "install";
     private string _hint = "";
     private string _url = "";
     public bool HasUrl => _url.Length > 0 && _kind == "file";
@@ -192,6 +193,7 @@ public sealed class MainViewModel : Observable
         try
         {
             _demo = demo;
+            _task = demo ? "demo" : (mode ?? "install");
             ShowWorking("Starting…", "");
             var road = mode == "uninstall" ? new[] { "Connect", "Prepare card", "Remove", "Finish" }
                                            : new[] { "Connect", "Back up", "Update 1", "Update 2", "Finish" };
@@ -395,16 +397,37 @@ public sealed class MainViewModel : Observable
 
     private void Finish(bool ok, string result, IEnumerable<string> next, IEnumerable<string> help, string log)
     {
+        result = (result ?? "").Trim();
+        ok = ok && !ResultIsFailure(result);      // the engine result is the final word, even if the exit code says 0
         _promptId = null; _kind = "";
         foreach (var p in Phases) p.State = ok ? 2 : p.State;
         Success = ok; LogPath = log;
         Log("RESULT: " + result);
-        Result = ok ? (_demo ? "Demo finished. Nothing was changed." : "All done. Your camera is ready for NOVA.") : result;
+        Result = ResultText(ok, _demo, _task == "uninstall", result);
         NextSteps.Clear(); HelpLines.Clear();
         var i = 1;
         foreach (var x in next) if (x.Trim().Length > 0) NextSteps.Add(new ActionVM { Number = i++, Text = x });
         foreach (var h in help) if (h.Trim().Length > 0) HelpLines.Add(new ActionVM { Number = 0, Text = h });
         SetMode(Mode.Done);
+    }
+
+    internal static bool ResultIsFailure(string result)
+    {
+        var t = result.TrimStart();
+        return t.StartsWith("NOT ", StringComparison.OrdinalIgnoreCase)
+            || t.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase)
+            || t.StartsWith("UNEXPECTED", StringComparison.OrdinalIgnoreCase)
+            || t.StartsWith("STOP", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string ResultText(bool ok, bool demo, bool uninstall, string result)
+    {
+        result = (result ?? "").Trim();
+        if (!ok) return result.Length > 0 ? result : "The installer did not finish. See the details below.";
+        if (demo) return "Demo finished. Nothing was changed.";
+        if (result.Length > 0 && !string.Equals(result, "DONE.", StringComparison.OrdinalIgnoreCase)) return result;
+        return uninstall ? "All done. NOVA was removed and Panasonic's firmware is back on your camera."
+                         : "All done. Your camera is ready for NOVA.";
     }
 
     // ------------------------------------------------------------ misc
@@ -420,11 +443,17 @@ public sealed class MainViewModel : Observable
         {
             var dir = string.IsNullOrEmpty(LogPath) ? null : Path.GetDirectoryName(LogPath);
             if (dir == null || !Directory.Exists(dir)) return;
-            if (OperatingSystem.IsWindows()) Process.Start("explorer.exe", dir);
-            else if (OperatingSystem.IsMacOS()) Process.Start("open", dir);
-            else Process.Start("xdg-open", dir);
+            Process.Start(OpenPathInfo(dir));
         }
         catch { /* nothing to do */ }
+    }
+
+    internal static ProcessStartInfo OpenPathInfo(string dir)
+    {
+        var psi = new ProcessStartInfo { UseShellExecute = false };
+        psi.FileName = OperatingSystem.IsWindows() ? "explorer.exe" : OperatingSystem.IsMacOS() ? "open" : "xdg-open";
+        psi.ArgumentList.Add(dir);                     // keeps spaces and quotes in the folder path intact
+        return psi;
     }
 
     public void ChooseFileDropped(string path) { if (IsFile) Answer(path); }

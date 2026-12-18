@@ -35,6 +35,15 @@ STATE_TEXT = {"stock": "Panasonic firmware, nothing installed yet",
               "keyed": "first update done, second update still to do",
               "installed": "project firmware installed",
               "unknown": "changed in a way the installer does not know"}
+CALIBRATION_BYTES = 49152
+
+
+def _calibration_backup_ok(data: bytes) -> bool:
+    """A complete, non-empty settings-area copy with the camera's identity block."""
+    if len(data) != CALIBRATION_BYTES or len(set(data)) < 3:
+        return False
+    man, model = parse_identity(data[0xBD40:0xBD70])
+    return man == "Panasonic" and bool(model)
 
 
 def describe(ui, d: Decision, facts: Optional[CameraFacts]) -> None:
@@ -69,7 +78,7 @@ class Flow:
         self.card_finder = card_finder or cardmod.find_cards_mounting
         self.ram_key_fn = ram_key_fn
         self.last_facts: Optional[CameraFacts] = None
-        self.progress = Progress() if not dry_run else None
+        self.progress = Progress() if not (dry_run or demo) else None
         self.serial = "camera"
         self.step_no = 0
         self.steps_total = 0
@@ -288,7 +297,7 @@ class Flow:
                 find_official(prof, given)
                 return given
             except InstallerError as e:
-                self.ui.say(str(e))
+                self.ui.warn(str(e))
         raise first
 
     def run_wizard(self) -> int:
@@ -348,6 +357,10 @@ class Flow:
             self.ui.say(f"STOP: the camera is in a state the installer does not know ({STATE_TEXT.get(d.state, d.state)}). "
                         "Nothing was changed.")
             return self._stop(EXIT_VERIFY, "the camera is in an unknown state")
+        if not d.battery_ok:
+            self.ui.say("STOP: the battery is not full. Charge it completely (until the charger light goes out), "
+                        "then start the installer again. Nothing was changed.")
+            return self._stop(EXIT_REFUSED, "the battery was not full")
         # the restore package (official content, project-signed) is accepted because the project key is in flash
         name = prof["restore_package"]
         if not self.demo:
@@ -382,7 +395,9 @@ class Flow:
             self.ui.say(f"STOP: the camera is not in the expected state ({STATE_TEXT.get(d.state, d.state)}).")
             return self._stop(EXIT_VERIFY, "the camera changed unexpectedly")
         if not d.battery_ok:
-            self.ui.say("STOP: the battery is not full. Charge it completely, then start again. Nothing was changed.")
+            self.ui.say("STOP: the battery is not full. The SD card was prepared, but the camera was not changed "
+                        "in this step. Charge it completely (until the charger light goes out), then start the installer "
+                        "again.")
             return self._stop(EXIT_REFUSED, "the battery was not full")
         if self._modern():
             asked = self.ui.screen(
@@ -461,6 +476,10 @@ class Flow:
             self.result_line = "NOT DONE: this camera cannot be used (see PROBLEM above). Nothing was changed."
             return d.exit_code
         prof = d.profile
+        if not d.battery_ok:
+            self.ui.say("STOP: the battery is not full. Charge it completely (until the charger light goes out), "
+                        "then start the installer again. Nothing was changed.")
+            return self._stop(EXIT_REFUSED, "the battery was not full")
         if self.nova_zip:
             cardmod.nova_release_matches(prof, self.nova_zip)      # before the backup, the card or any flash
         installed_start = d.state == "installed"
@@ -596,21 +615,48 @@ class Flow:
 
     @staticmethod
     def _existing_backup_ok(out: Path) -> bool:
-        """True only when the saved copy and its sidecar exist and the copy still matches the recorded SHA-256."""
+        """True only when the saved copy is complete, looks like the camera's calibration, and matches its
+        sidecar SHA-256."""
         meta = out.with_suffix(".bin.json")
         if not (out.is_file() and meta.is_file()):
             return False
         try:
             info = json.loads(meta.read_text(encoding="utf-8"))
+            data = out.read_bytes()
         except (OSError, ValueError):
             return False
         want = info.get("sha256") if isinstance(info, dict) else None
-        if not isinstance(want, str) or len(want) != 64:
+        if not isinstance(want, str) or len(want) != 64 or not _calibration_backup_ok(data):
             return False
+        return hashlib.sha256(data).hexdigest() == want
+
+    @staticmethod
+    def _discard_unusable_backup(out: Path) -> None:
+        """Remove a sidecar, an odd-sized file, or a damaged full-size file before --resume runs. A valid partial
+        copy is kept so the slow word-by-word copy can continue where it stopped."""
+        meta = out.with_suffix(".bin.json")
         try:
-            return hashlib.sha256(out.read_bytes()).hexdigest() == want
+            meta.unlink(missing_ok=True)
         except OSError:
-            return False
+            pass
+        if not out.is_file():
+            return
+        drop = False
+        try:
+            size = out.stat().st_size
+            if size > CALIBRATION_BYTES or size % 2 or size == CALIBRATION_BYTES:
+                drop = True
+            elif size:
+                data = out.read_bytes()
+                if len(set(data)) < 2:
+                    drop = True
+        except OSError:
+            drop = True
+        if drop:
+            try:
+                out.unlink()
+            except OSError:
+                pass
 
     def backup(self, prof: Optional[dict] = None) -> None:
         bdir = paths.backup_dir() / self.serial
@@ -628,6 +674,7 @@ class Flow:
                 self.ui.say("A copy of this camera's calibration already exists.")
                 return
             self.ui.say("The saved copy of this camera's calibration is incomplete or damaged; it is copied again.")
+            self._discard_unusable_backup(out)
         self.ui.say("This reads (does not change) the camera's factory calibration and saves it on this computer. "
                     "It takes a few minutes. Keep the file private.")
         if not self.dry_run:
@@ -654,13 +701,19 @@ class Flow:
         if not self.dry_run:
             try:
                 data = out.read_bytes()
-            except OSError as e:
-                raise InstallerError(f"The safety copy could not be read back ({e}). Nothing was changed on the "
-                                     "camera.", EXIT_WRITE) from None
+                info = json.loads(out.with_suffix(".bin.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise InstallerError(f"The safety copy or its record file could not be read back ({e}). Nothing "
+                                     "was changed on the camera.", EXIT_VERIFY) from None
             man, model = parse_identity(data[0xBD40:0xBD70])
-            if len(data) != 49152 or man != "Panasonic":
-                raise InstallerError(f"The calibration copy looks wrong ({len(data)} bytes, {man} {model}).",
-                                     EXIT_VERIFY)
+            if not _calibration_backup_ok(data):
+                raise InstallerError(f"The calibration copy looks wrong ({len(data)} bytes, {man} {model}). It is "
+                                     "not accepted. Run the installer again to make a new copy.", EXIT_VERIFY)
+            meta_ok = (isinstance(info, dict) and info.get("sha256") == hashlib.sha256(data).hexdigest()
+                       and info.get("bytes") == len(data))
+            if not meta_ok:
+                raise InstallerError("The calibration copy does not match its record file. It is not accepted. "
+                                     "Run the installer again to make a new copy.", EXIT_VERIFY)
             self.ui.say(f"Saved: {out}")
 
     def _find_card(self) -> Path:
@@ -828,8 +881,9 @@ class Flow:
             self.ui.say(f"STOP: the camera is not in the expected state ({STATE_TEXT.get(d.state, d.state)}).")
             return self._stop(EXIT_VERIFY, "the camera changed unexpectedly")
         if not d.battery_ok:
-            self.ui.say("STOP: the battery is not full. Charge it completely (until the charger light goes out), "
-                        "then start the installer again. Nothing was changed.")
+            self.ui.say("STOP: the battery is not full. The SD card was prepared, but the camera was not changed "
+                        "in this update. Charge it completely (until the charger light goes out), then start the "
+                        "installer again.")
             return self._stop(EXIT_REFUSED, "the battery was not full")
 
         if self._modern():

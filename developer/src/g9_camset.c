@@ -82,6 +82,7 @@ static g9cs_cfg cfg = { 1, 0, 0, 0 };
 static int inited = -1;
 static u8 filebuf[G9CS_MAX_FILE] __attribute__((aligned(4)));   /* G9P: BSS, not FAR (FAR has ~2 KiB left in build 2) */
 static volatile int restore_busy;                       /* 1 while the queued UI job owns filebuf (g9cs_restore) */
+int g9cs_scratch_busy(void) { return restore_busy; }    /* also guards nova_scratch from other NOVA-task users */
 extern char nova_scratch[];                             /* feat.c (feat.h NOVA_SCRATCH = 6144) */
 #define undo ((u8 *)nova_scratch)                       /* build 3: shared file scratch (feat.h), saves 6 KiB of image */
 _Static_assert(6144 >= G9CS_MAX_FILE, "scratch too small");

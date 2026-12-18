@@ -110,9 +110,11 @@ def run(argv_in=None, out=None) -> int:
             if not line:
                 continue
             try:
-                cmds.put(json.loads(line))
+                msg = json.loads(line)
             except ValueError:
                 continue
+            if isinstance(msg, dict):
+                cmds.put(msg)                  # ignore non-objects (null, arrays, numbers): never quit or crash on them
         cmds.put(None)                         # stdin closed: the app is gone
 
     threading.Thread(target=read_stdin, name="stdin", daemon=True).start()
@@ -122,33 +124,8 @@ def run(argv_in=None, out=None) -> int:
     next_stats = 0.0
     quit_now = False
 
-    def send_preview(target):
-        last_seq = -1
-        next_t = 0.0
-        while target.running and not target.stop_evt.is_set():
-            waited = target.wait_frame(last_seq, 0.1)
-            if target.stop_evt.is_set():
-                break
-            if waited == last_seq:
-                continue
-            now = time.monotonic()
-            if now < next_t:
-                continue
-            fr, _, _, _ = target.snapshot()
-            if fr is None or fr.seq == last_seq:
-                continue
-            last_seq = fr.seq
-            next_t = now + PREVIEW_MS / 1000.0 * 0.85
-            try:
-                # always downscale (JPEG frames from the camera are 1080p): the app only shows a small preview, so
-                # sending 640x360 keeps the pipe free for control messages
-                im = core.preview_image(fr, *PREVIEW_MAX)
-                buf = io.BytesIO()
-                im.save(buf, "JPEG", quality=75)
-                wire.try_send(t="frame", w=im.width, h=im.height,
-                              jpg=base64.b64encode(buf.getvalue()).decode("ascii"))
-            except Exception:
-                pass
+    def preview_thread(target):
+        _preview_loop(target, wire, core)
 
     def handle_event(kind, payload):
         if kind == "started":
@@ -168,12 +145,14 @@ def run(argv_in=None, out=None) -> int:
         if cmd is None:
             quit_now = True
             cmd = {"t": "stop"}
+        elif not isinstance(cmd, dict):
+            continue
         t = cmd.get("t")
         if t == "start" and not (eng and eng.running):
             res = cmd.get("res") or core.default_resolution()
             eng = core.Engine(res, test=bool(cmd.get("test")), events=events, hud=bool(cmd.get("hud")))
             eng.start()
-            threading.Thread(target=send_preview, args=(eng,), name="gx80-preview", daemon=True).start()
+            threading.Thread(target=preview_thread, args=(eng,), name="gx80-preview", daemon=True).start()
         elif t == "stop" and eng and eng.running:
             eng.stop_evt.set()                 # the worker reports 'stopped'
             eng.frame_evt.set()
@@ -214,6 +193,43 @@ def run(argv_in=None, out=None) -> int:
             pass
     wire.send(t="done")
     return 0
+
+
+def _preview_loop(target, wire, core_mod, interval=PREVIEW_MS):
+    """Send downscaled preview frames until target stops. Wait on the engine's frame counter (frame_seq), but track
+    the source frame sequence separately: repeated source frames keep fr.seq, while frame_seq still changes. Mixing
+    the two woke immediately on every loop before the first frame and after dropped/repeated frames (busy spin)."""
+    c = core_mod
+    last_src_seq = -1
+    last_wake = -1
+    next_t = 0.0
+    while target.running and not target.stop_evt.is_set():
+        waited = target.wait_frame(last_wake, 0.1)
+        if target.stop_evt.is_set():
+            break
+        if waited == last_wake:
+            continue
+        last_wake = waited
+        now = time.monotonic()
+        if now < next_t:
+            if target.stop_evt.wait(min(next_t - now, 0.1)):
+                break
+            continue
+        fr, _, _, _ = target.snapshot()
+        if fr is None or fr.seq == last_src_seq:
+            continue
+        last_src_seq = fr.seq
+        next_t = now + interval / 1000.0 * 0.85
+        try:
+            # always downscale (JPEG frames from the camera are 1080p): the app only shows a small preview, so
+            # sending 640x360 keeps the pipe free for control messages
+            im = c.preview_image(fr, *PREVIEW_MAX)
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=75)
+            wire.try_send(t="frame", w=im.width, h=im.height,
+                          jpg=base64.b64encode(buf.getvalue()).decode("ascii"))
+        except Exception:
+            pass
 
 
 def self_check() -> int:

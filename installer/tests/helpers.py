@@ -8,6 +8,7 @@ import os
 import shutil
 import struct
 import sys
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -163,3 +164,24 @@ class MemCamera:
 
 def prof_addr(prof, key):
     return int(prof["settings"][key], 16)
+
+
+def nova_release_zip(path, firmware=None, version="1.0.0", payload=b"LDR", extra_files=None,
+                     manifest_overrides=None):
+    """A small valid NOVA release archive, for tests that do not need real payloads."""
+    path = Path(path)
+    files = {"GX80LDR.BIN": payload}
+    files.update(extra_files or {})
+    manifest = {
+        "name": "NOVA", "format": 1, "version": version, "loader_api_level": 1,
+        "files": [{"path": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()}
+                  for n, d in files.items()],
+    }
+    if firmware is not None:
+        manifest["firmware"] = firmware
+    manifest.update(manifest_overrides or {})
+    with zipfile.ZipFile(path, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+        z.writestr("NOVA-MANIFEST.json", json.dumps(manifest))
+    return path

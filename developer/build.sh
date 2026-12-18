@@ -24,7 +24,7 @@ if [ "$FW" = 13 ] && [ -z "$NOVA_GEN13" ]; then
   $PY tools/mksites.py . > out/v13/gen/unhook_tab.inc.new 2>/dev/null && mv out/v13/gen/unhook_tab.inc.new out/v13/gen/unhook_tab.inc || { echo "mksites refused"; rm -f out/v13/gen/unhook_tab.inc.new; exit 2; }
   $PY tools/port13/mkv13.py "$PWD" "$PWD/out/v13/tree" || { echo "FW=13: mkv13 refused (unverified address / literal): NO v1.3 BUILD"; exit 2; }
   mkdir -p out/v13/tree/out/gen && cp out/v13/gen/unhook_tab.inc out/v13/tree/out/gen/unhook_tab.inc
-  ( cd out/v13/tree && NOVA_GEN13=1 FW=13 SDK=sdk13 sh build.sh "$@" )
+  ( cd out/v13/tree && CARD= NOVA_GEN13=1 FW=13 SDK=sdk13 sh build.sh "$@" )
   for f in NOVA.BIN GX80LDR_nova.BIN nova.sym nova_payload.sym nova.elf novap.elf; do
     [ -f out/v13/tree/out/$f ] && cp out/v13/tree/out/$f out/v13/; [ -f out/v13/tree/out/test/$f ] && cp out/v13/tree/out/test/$f out/v13/test/; done
   cp out/v13/tree/V13_REWRITE.tsv out/v13/
@@ -50,6 +50,13 @@ CF="--target=armv7a-none-eabi -mthumb -mcpu=cortex-a7 -mfloat-abi=soft -O3 -ffre
 S9=${S9:-1}; LIST="fw gfx menu pages feat looks assets lut3d native theme2 opengate cube ui can filmdb pstyle hud disp ovl lutc grain g9grain monograin expo usbcam g9menu g9_ae g9_night g9_camset g9_afscope g9_fnx g9_rating g9_folder i18n"
 if [ "$S9" = 1 ]; then LIST="$LIST s9menu natmenu"; fi
 # emulator entry points (test flavour only): kept although nothing in NOVA calls them
+payload_ok() {   # $1 = file, $2 = label: checks the SD payload magic (GXLD), size limit and non-empty file
+  if [ ! -s "$1" ]; then echo "missing $2 payload: $1"; return 1; fi
+  SZ=$(stat -c %s "$1"); if [ "$SZ" -gt 1048576 ]; then echo "$2 payload too big: $SZ bytes (limit 1048576)"; return 1; fi
+  MAGIC=$(dd if="$1" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]')
+  if [ "$MAGIC" != 47584c44 ]; then echo "$2 payload has no GXLD header: $1"; return 1; fi
+  return 0
+}
 TESTSYMS="menu_test_screen menu_test_sel menu_test_select menu_test_row_y s9_test_find s9_test_find_nat s9_test_force_state s9_test_label s9_test_value s9_test_misc s9_state s9_goto menu_goto_tab hud_get_stats hud_set_sync hud_remove hud_rect_free cinelike_current_style hud_menu_frame_copies theme2_patched_words theme2_font_state hud_hidden_reason feat_sscan_text feat_webcam_text feat_film_table nova_look_size"
 one() {   # $1 = flavour (release|test), $2 = output dir
   T=$(mktemp -d -p .); FX=""; LU=""
@@ -66,13 +73,17 @@ one() {   # $1 = flavour (release|test), $2 = output dir
   clang $CF $FX -c src/tramp.S -o $T/tramp.o
   ld.lld -T nova.ld --defsym=NOVA_BASE=$BASE --gc-sections $LU $T/*.o -o $T/nova.elf
   llvm-objcopy -O binary $T/nova.elf $2/NOVA.BIN; llvm-nm $T/nova.elf | sort > $2/nova.sym
-  if llvm-nm -u $T/nova.elf | grep -q .; then echo "UNDEFINED SYMBOLS ($1):"; llvm-nm -u $T/nova.elf; exit 1; fi
+  if ! llvm-nm -u $T/nova.elf > $T/undef.txt; then echo "llvm-nm failed ($1)"; rm -rf "$T"; exit 1; fi
+  if [ -s $T/undef.txt ]; then echo "UNDEFINED SYMBOLS ($1):"; cat $T/undef.txt; rm -rf "$T"; exit 1; fi
   # standalone variant: NOVA as the loader payload itself (GXLD header, linked at 0x800000), with the USB mailbox built in
   FWX=""; if [ "$S9" != 1 ]; then FWX="-DNOVA_NO_S9"; fi   # S9:
   clang $CF $FX $FWX -DNOVA_PAYLOAD -c src/fw.c -o $T/fw.o
   ld.lld -T nova_payload.ld --gc-sections $LU $T/*.o -o $T/novap.elf
+  if ! llvm-nm -u $T/novap.elf > $T/undef.txt; then echo "llvm-nm failed ($1 payload)"; rm -rf "$T"; exit 1; fi
+  if [ -s $T/undef.txt ]; then echo "UNDEFINED SYMBOLS ($1 payload):"; cat $T/undef.txt; rm -rf "$T"; exit 1; fi
   llvm-objcopy -O binary $T/novap.elf $2/GX80LDR_nova.BIN; llvm-nm $T/novap.elf | sort > $2/nova_payload.sym
   [ -n "$KEEP" ] && cp $T/nova.elf $T/novap.elf $2/; rm -rf $T
+  payload_ok "$2/GX80LDR_nova.BIN" "$1" || exit 1
   echo "$1: $(stat -c %s $2/NOVA.BIN) B NOVA.BIN, $(stat -c %s $2/GX80LDR_nova.BIN) B payload; _end $(grep ' _end$' $2/nova.sym | cut -c1-8) / payload $(grep ' _end$' $2/nova_payload.sym | cut -c1-8) (limit 0090a800)"
 }
 FLAVOUR=${FLAVOUR:-both}
@@ -83,7 +94,10 @@ if [ -n "$CARD" ]; then
   T=$(mktemp -d -p .); mkdir -p out/card
   clang $CF -Oz -c src/fwdisp.c -o $T/fwdisp.o && ld.lld -T fwdisp.ld $T/fwdisp.o -o $T/fwdisp.elf
   llvm-objcopy -O binary $T/fwdisp.elf out/card/GX80LDR.BIN; llvm-nm $T/fwdisp.elf | sort > out/card/fwdisp.sym; rm -rf $T
-  [ -f out/v13/GX80LDR_nova.BIN ] || FW=13 sh build.sh "$@"
+  payload_ok out/card/GX80LDR.BIN "card dispatcher" || exit 1
+  CARD= FW=13 sh build.sh "$@"      # always rebuild v1.3: never pack a stale out/v13 payload
+  payload_ok out/GX80LDR_nova.BIN "card v1.2" || exit 1
+  payload_ok out/v13/GX80LDR_nova.BIN "card v1.3" || exit 1
   cp out/GX80LDR_nova.BIN out/card/NOVA12.BIN; cp out/v13/GX80LDR_nova.BIN out/card/NOVA13.BIN
   echo "card: out/card/GX80LDR.BIN ($(stat -c %s out/card/GX80LDR.BIN) B dispatcher) + NOVA12.BIN + NOVA13.BIN"
 fi

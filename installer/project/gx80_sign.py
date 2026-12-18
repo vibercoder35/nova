@@ -61,14 +61,33 @@ def main():
     ap.add_argument('--key',default=str(Path(__file__).resolve().parent / 'keys' / 'gx80_custom_p256.json'))
     ap.add_argument('--verify-with',help='hex LE X||Y public key: only verify')
     a_=ap.parse_args()
-    fw=bytearray(a_.firmware.read_bytes()); ext=extent(fw)
+    if not a_.verify_with and a_.output is None:
+        print('error: output file is required unless --verify-with is used', file=sys.stderr)
+        return 2
+    try:
+        fw=bytearray(a_.firmware.read_bytes()); ext=extent(fw)
+    except (OSError,struct.error) as e:
+        print(f'error: cannot read firmware {a_.firmware}: {e}', file=sys.stderr)
+        return 2
     if a_.verify_with:
-        print('valid' if verify(bytes.fromhex(a_.verify_with),ext,bytes(fw[0x220:0x260])) else 'INVALID'); return 0
-    d=keyfile(a_.key); pub=pub_le(d)
-    sig=sign(d,ext); assert verify(pub,ext,sig)
-    fw[0x220:0x260]=sig
-    struct.pack_into('<I',fw,0x40,zlib.crc32(bytes(fw[0x200:]))&0xffffffff)
-    a_.output.write_bytes(fw)
+        try:
+            pub_bytes=bytes.fromhex(a_.verify_with)
+            valid=len(pub_bytes)==64 and len(fw)>=0x260 and verify(pub_bytes,ext,bytes(fw[0x220:0x260]))
+        except ValueError as e:
+            print(f'error: invalid --verify-with public key: {e}', file=sys.stderr)
+            return 2
+        print('valid' if valid else 'INVALID')
+        return 0 if valid else 1
+    try:
+        d=keyfile(a_.key); pub=pub_le(d)
+        sig=sign(d,ext); assert verify(pub,ext,sig)
+        fw[0x220:0x260]=sig
+        struct.pack_into('<I',fw,0x40,zlib.crc32(bytes(fw[0x200:]))&0xffffffff)
+        a_.output.write_bytes(fw)
+    except (OSError,ValueError,KeyError,struct.error) as e:
+        print(f'error: cannot sign {a_.firmware}: {e}', file=sys.stderr)
+        return 2
     print(json.dumps({"output":str(a_.output),"sha256":hashlib.sha256(fw).hexdigest(),"public_key_le":pub.hex(),
         "extent_sha256":hashlib.sha256(ext).hexdigest(),"crc32":"%08x"%struct.unpack_from('<I',fw,0x40)[0]},indent=1))
+    return 0
 if __name__=='__main__': sys.exit(main())

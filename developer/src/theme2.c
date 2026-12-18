@@ -132,33 +132,42 @@ static int apply_blob(const char *path)
     if ((u32)n >= room) return -3;
     if (rd32(buf) != GXTH || (rd32(buf + 4) & 0xffff) != 1) return -2;
     u32 ne = rd32(buf + 8), nr = rd32(buf + 12), ds = rd32(buf + 16), crc = rd32(buf + 20);
-    u32 hdr = 24 + 24 * ne + 4 * nr;
-    if (hdr + ds != (u32)n) return -2;
+    u32 un = (u32)n, left = un - 24u;
+    if (ne > left / 24u) return -2;
+    left -= 24u * ne;
+    if (nr > left / 4u) return -2;
+    left -= 4u * nr;
+    if (ds != left) return -2;                   /* header + entries + relocs + data must fit exactly */
+    u32 hdr = 24u + 24u * ne + 4u * nr;
     u8 *data = buf + hdr;
     if (((u32)data & 3) || crc32(data, ds) != crc) return -2;
     u32 base = (u32)data;
-    for (u32 i = 0; i < nr; i++) {
-        u32 o = rd32(buf + 24 + 24 * ne + 4 * i);
-        if (o + 4 > ds || (o & 3)) return -2;
-        *(u32 *)(data + o) += base;
+    for (u32 i = 0; i < nr; i++) {                /* validate all relocations before touching the data */
+        u32 o = rd32(buf + 24u + 24u * ne + 4u * i);
+        if (o > ds || ds - o < 4u || (o & 3u)) return -2;
     }
-    pool_used = (pool_used + (u32)n + 15) & ~15u;
-    for (u32 pass = 0; pass < 2; pass++)
-        for (u32 i = 0; i < ne; i++) {
-            const u8 *e = buf + 24 + 24 * i;
-            u32 set = e[0] | e[1] << 8, code = e[2] | e[3] << 8;
-            u32 tab = set == 3 ? SET3_TAB : SET2_TAB, lim = set == 3 ? SET3_N : SET2_N;
-            if (code >= lim) return -2;
-            if (pass == 0) {   /* verify everything first: a mismatch changes nothing */
-                if (p_peek32(tab + 8 * code) != rd32(e + 12) || p_peek32(tab + 8 * code + 4) != rd32(e + 16)) return -1;
-                continue;
-            }
-            u32 st = base + rd32(e + 4), en = st + rd32(e + 8);
-            int rc = jpoke(tab + 8 * code, rd32(e + 12), st);        /* start first: lazy loader skips it */
-            if (rc < 0) return rc;
-            rc = jpoke(tab + 8 * code + 4, rd32(e + 16), en);
-            if (rc < 0) return rc;
-        }
+    for (u32 i = 0; i < nr; i++) *(u32 *)(data + rd32(buf + 24u + 24u * ne + 4u * i)) += base;
+    for (u32 i = 0; i < ne; i++) {               /* verify every entry before changing any table word */
+        const u8 *e = buf + 24 + 24 * i;
+        u32 set = e[0] | e[1] << 8, code = e[2] | e[3] << 8;
+        if (set != 2 && set != 3) return -2;
+        u32 tab = set == 3 ? SET3_TAB : SET2_TAB, lim = set == 3 ? SET3_N : SET2_N;
+        if (code >= lim) return -2;
+        u32 o = rd32(e + 4), m = rd32(e + 8);
+        if (o > ds || m > ds - o) return -2;     /* start and end pointers must stay inside the blob */
+        if (p_peek32(tab + 8 * code) != rd32(e + 12) || p_peek32(tab + 8 * code + 4) != rd32(e + 16)) return -1;
+    }
+    pool_used = (pool_used + un + 15u) & ~15u;
+    for (u32 i = 0; i < ne; i++) {
+        const u8 *e = buf + 24 + 24 * i;
+        u32 set = e[0] | e[1] << 8, code = e[2] | e[3] << 8;
+        u32 tab = set == 3 ? SET3_TAB : SET2_TAB;
+        u32 st = base + rd32(e + 4), en = st + rd32(e + 8);
+        int rc = jpoke(tab + 8 * code, rd32(e + 12), st);        /* start first: lazy loader skips it */
+        if (rc < 0) return rc;
+        rc = jpoke(tab + 8 * code + 4, rd32(e + 16), en);
+        if (rc < 0) return rc;
+    }
     return 0;
 }
 
@@ -189,10 +198,15 @@ static volatile int g_font_state;
 static i32 g_co[MAXC];
 static u8  g_seg[256];
 
+#ifdef T2_HOST
+static u32 orig_path(const u8 *a, const u16 *c, u32 *yo, u32 *vs) { (void)a; (void)c; (void)yo; (void)vs; return 0; }
+static int orig_measure(const u8 *a, const u16 *c, u32 n, i32 *w, i32 *h) { (void)a; (void)c; (void)n; (void)w; (void)h; return 0; }
+#else
 __attribute__((naked)) static u32 orig_path(const u8 *a, const u16 *c, u32 *yo, u32 *vs)
 { __asm volatile("push.w {r0-r11, lr}\n ldr.w pc, 1f\n .align 2\n1: .word 0x0095d149\n"); }
 __attribute__((naked)) static int orig_measure(const u8 *a, const u16 *c, u32 n, i32 *w, i32 *h)
 { __asm volatile("push.w {r4-r11, lr}\n ldr.w pc, 1f\n .align 2\n1: .word 0x0093d5c9\n"); }
+#endif
 
 static inline u16 r16a(const u8 *p) { return *(const u16 *)p; }
 static inline u32 r32a(const u8 *p) { return *(const u32 *)p; }
@@ -266,9 +280,17 @@ static u32 font_install_ui(u32 blob, u32 a1, u32 a2, u32 a3)
     (void)a1; (void)a2; (void)a3;
     if (r32a(b) != 0x46574344u || r16a(b + 4) != 1 || r16a(b + 0x10) > MAXC || r16a(b + 0x12) > sizeof g_seg) { g_font_state = -1; return 0; }
     if (p_peek32(ENTRY_PATH) != ORIG_PATH_W || p_peek32(ENTRY_MEASURE) != ORIG_MEAS_W) { g_font_state = -3; return 0; }
+    if (nj + 2 > T2_MAX_PATCH) { g_font_state = -4; return 0; }
+    u32 m1 = bw(ENTRY_PATH, (u32)t2_dcw_path), m2 = bw(ENTRY_MEASURE, (u32)t2_dcw_measure);
+    int r1 = jcode(ENTRY_PATH, ORIG_PATH_W, m1);
+    if (r1 < 0) { g_font_state = r1; return 0; }
+    int r2 = jcode(ENTRY_MEASURE, ORIG_MEAS_W, m2);
+    if (r2 < 0) {
+        if (p_peek32(ENTRY_PATH) == m1) { u32 o = ORIG_PATH_W; p_code_patch(ENTRY_PATH, (const u8 *)&o, 4); }
+        if (nj && J[nj - 1].addr == ENTRY_PATH) nj--;
+        g_font_state = r2; return 0;
+    }
     g_dcw = b;
-    jcode(ENTRY_PATH, ORIG_PATH_W, bw(ENTRY_PATH, (u32)t2_dcw_path));
-    jcode(ENTRY_MEASURE, ORIG_MEAS_W, bw(ENTRY_MEASURE, (u32)t2_dcw_measure));
     p_call(FW_TXT_CACHE_PURGE, 2, 0, 0, 0);
     p_call(FW_MEAS_CACHE_INIT, 0, 0, 0, 0);
     g_font_state = 2;

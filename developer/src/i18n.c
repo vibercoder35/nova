@@ -71,6 +71,27 @@ static u8 sim_arena[160 * 1024] __attribute__((aligned(64)));      /* PC simulat
 static u8 *arena(u32 *len) { *len = sizeof sim_arena; return sim_arena; }
 #endif
 static u32 rd32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
+/* Check one glyph pack against its declared blob size: code points sorted, every glyph at a valid offset,
+ * and the 4-bit RLE stream long enough to fill w*h pixels. The renderers read exactly that many pixels. */
+static int pack_glyphs_ok(const pack_t *p, u32 blob_len)
+{
+    if (!p->data || !p->g || !p->cp) return 0;
+    for (u32 i = 1; i < p->n; i++) if (p->cp[i - 1] >= p->cp[i]) return 0;
+    for (u32 i = 0; i < p->n; i++) {
+        const glyph *g = &p->g[i];
+        if (g->off > blob_len) return 0;
+        if (!g->w || !g->h) continue;
+        u32 need = (u32)g->w * (u32)g->h, got = 0;
+        const u8 *q = p->data + g->off, *end = p->data + blob_len;
+        while (got < need) {
+            if (q >= end) return 0;
+            u8 b = *q++;
+            u32 run = (b & 0x80) ? (u32)(b & 0x7f) + 1u : (u32)(b >> 4) + 1u;
+            got += run; if (got > need) got = need;
+        }
+    }
+    return 1;
+}
 static void unload(void) { nents = 0; ents = 0; pool = 0; for (int i = 0; i < I18N_NFONTS; i++) packs[i].n = 0; loaded = 1; gen_no++; }
 static int __attribute__((minsize)) load(int li)       /* 0 = ok; English needs nothing; minsize: the image is tight */
 {
@@ -115,6 +136,7 @@ static int __attribute__((minsize)) load(int li)       /* 0 = ok; English needs 
                     q += n * (u32)sizeof(glyph); rem -= n * (u32)sizeof(glyph);
                     if (blob > rem || (bl = (blob + 3u) & ~3u) > rem) { bad = 1; break; }
                     p->data = q; q += bl; rem -= bl;
+                    if (!pack_glyphs_ok(p, blob)) { bad = 1; break; }
                 }
             }
             if (!bad) {

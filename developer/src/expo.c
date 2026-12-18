@@ -189,6 +189,7 @@ int g9_rating_dcf_path(char *dst, u32 cap, int folder, const char *suffix5, int 
 u32 g9r_last_shot_id(void);
 int g9r_io_open_rw(const char *path); int g9r_io_seek(u32 off); int g9r_io_write(const void *src, u32 len); void g9r_io_close(void);
 extern char nova_scratch[];
+int g9cs_scratch_busy(void);              /* g9_camset.c: UI restore job owns nova_scratch */
 static int fix_wasrec; static u32 fix_t;
 char c24_fixed[40];                       /* last file actually fixed (for the toast) */
 char c24_fix_path[40];
@@ -395,6 +396,7 @@ int c24_fix_poll(void)
     if (!p_plain_shooting()) { settle_from = 0; if (now - fix_t > 30000u) pending = 0; return 0; }   /* playback / warning screen / mode change */
     if (!settle_from) { settle_from = now ? now : 1; next_try = now + FIX_SETTLE_MS; return 0; }
     if ((int)(next_try - now) > 0) return 0;
+    if (g9cs_scratch_busy()) return 0;          /* do not touch nova_scratch while the UI restore job uses it */
     int r = c24_fix_file(); c24_fix_dbg[6] = r; c24_fix_dbg[7]++; tries++;
     next_try = now + (r == 1 ? 1000u : 500u);
     open_fails = r == -2 ? open_fails + 1 : 0;
@@ -486,6 +488,7 @@ void c24_poll(void)
 #define SS_CAP 0x01f56a58u
 static int ss_submode_ok(void) { u8 m = p_peek8(SS_CAP); return (m == 0x11 || m == 0x12) && p_peek8(SS_CAP + 2) == 1; }
 static const u8 HOOK_ORIG[4] = { 0x10, 0xb5, 0x0c, 0x46 };
+static u8 ss_patch[4]; static int ss_patched;   /* the hook bytes we wrote: only restore if they are still there */
 static volatile u32 ss_hz;               /* hz*100, 0 = off */
 static volatile i32 ss_anchor = 0x7fffffff;
 
@@ -528,13 +531,23 @@ int sscan_set(u32 hz_x100)                /* e.g. 5030 = 1/50.30 s; valid 2400..
     if (!ss_submode_ok()) return -3;                         /* ... and its S or M exposure mode */
     ss_anchor = (i16)p_peek16(S_TV);                         /* the camera keeps showing this standard Tv */
     ss_hz = hz_x100;
-    if (same(HOOK_AT, HOOK_ORIG, 4)) { enc_bw(HOOK_AT, (u32)sscan_entry, b); p_code_patch(HOOK_AT, b, 4); }
+    if (ss_patched && same(HOOK_AT, ss_patch, 4)) return 0;  /* already our hook */
+    ss_patched = 0;
+    if (same(HOOK_AT, HOOK_ORIG, 4)) {
+        enc_bw(HOOK_AT, (u32)sscan_entry, b);
+        p_code_patch(HOOK_AT, b, 4);
+        for (int i = 0; i < 4; i++) ss_patch[i] = b[i];
+        ss_patched = 1;
+    }
     return 0;
 }
 void sscan_off(void)
 {
     ss_hz = 0;
-    if (!same(HOOK_AT, HOOK_ORIG, 4)) p_code_patch(HOOK_AT, HOOK_ORIG, 4);
+    if (ss_patched) {
+        if (same(HOOK_AT, ss_patch, 4)) p_code_patch(HOOK_AT, HOOK_ORIG, 4);   /* only our own patch */
+        ss_patched = 0;
+    }
 }
 /* re-anchor when the user turns the Tv dial while Synchro Scan is on (call from the slow loop) */
 void sscan_poll(void) { if (ss_hz && ss_submode_ok() && (i16)p_peek16(S_TV) != (i16)ss_anchor) ss_anchor = (i16)p_peek16(S_TV); }

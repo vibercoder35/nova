@@ -196,6 +196,7 @@ class TestOfficialFile(unittest.TestCase):
             p["card_name"] = f"{stem}.bin"
             p["official_package"].update(size=len(images[stem]), sha256=hashlib.sha256(images[stem]).hexdigest(),
                                          search=[str(fwdir / "GX80_V13.zip")])
+            p["official_package"].pop("zip_sha256", None)      # synthetic archive, not Panasonic's canonical one
             got = pkgmod.find_official(p)
             self.assertEqual(got.name, f"{stem}.bin")
             self.assertEqual(got.read_bytes(), images[stem])

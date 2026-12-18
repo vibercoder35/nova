@@ -1,12 +1,15 @@
 """Focused tests for firmware package handling: truncated files, atomic writes, the atomic package build and
 `package --build` replacing a damaged existing file."""
+import copy
 import hashlib
+import os
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from helpers import P12, T, RecordingRunner, fresh, isolate_state, pkgmod, quiet_ui
+from helpers import P12, P13, T, RecordingRunner, fresh, isolate_state, paths, pkgmod, quiet_ui
 from gx80inst import EXIT_OK, EXIT_START, EXIT_VERIFY, InstallerError, aes5, rebuild as rebuildmod
 from gx80inst import cli
 
@@ -136,6 +139,124 @@ class TestPackageBuildCli(unittest.TestCase):
         for n in files:
             self.assertEqual(files[n].read_bytes(), good[n])
         self.assertIn("failed its check", ui.out.getvalue())
+
+
+class TestOfficialZipSafety(unittest.TestCase):
+    """Official firmware zip unpacking: bounded, duplicate-safe, hash-checked and atomic."""
+
+    def profile(self, work, data, search, zip_sha=None):
+        prof = copy.deepcopy(P13)
+        prof["card_name"] = "GX80_V13.bin"
+        prof["official_package"].update(name="GX80_V13.bin", size=len(data),
+                                         sha256=hashlib.sha256(data).hexdigest(), search=[str(search)])
+        if zip_sha is None:
+            prof["official_package"].pop("zip_sha256", None)
+        else:
+            prof["official_package"]["zip_sha256"] = zip_sha
+        return prof
+
+    def test_valid_zip_is_unpacked_atomically_over_a_stale_partial(self):
+        work = fresh("officialzip_ok")
+        data = b"official image content" * 20
+        z = work / "GX80_V13.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("GX80_V13.bin", data)
+        wd = work / "work"
+        dst = wd / "official" / "GX80_V13.bin"
+        dst.parent.mkdir(parents=True)
+        dst.write_bytes(b"stale partial")
+        with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(wd)}):
+            got = pkgmod.find_official(self.profile(work, data, z))
+        self.assertEqual(got, dst)
+        self.assertEqual(dst.read_bytes(), data)
+        self.assertEqual(sorted(p.name for p in dst.parent.iterdir()), ["GX80_V13.bin"])
+
+    def test_corrupt_member_hash_is_rejected_and_leaves_no_file_or_temp(self):
+        work = fresh("officialzip_badhash")
+        data = b"official image content" * 20
+        bad = b"X" * len(data)
+        z = work / "GX80_V13.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("GX80_V13.bin", bad)
+        wd = work / "work"
+        with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(wd)}):
+            with self.assertRaises(InstallerError) as cm:
+                pkgmod.find_official(self.profile(work, data, z))
+        self.assertEqual(cm.exception.code, EXIT_VERIFY)
+        dst = wd / "official" / "GX80_V13.bin"
+        self.assertFalse(dst.exists())
+        self.assertEqual(list(dst.parent.iterdir()), [])
+
+    def test_member_larger_than_expected_is_rejected(self):
+        work = fresh("officialzip_big")
+        data = b"small"
+        z = work / "GX80_V13.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("GX80_V13.bin", b"x" * 5000)
+        wd = work / "work"
+        with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(wd)}):
+            with self.assertRaises(InstallerError) as cm:
+                pkgmod.find_official(self.profile(work, data, z))
+        self.assertEqual(cm.exception.code, EXIT_VERIFY)
+        self.assertFalse((wd / "official" / "GX80_V13.bin").exists())
+
+    def test_duplicate_entry_names_are_rejected(self):
+        work = fresh("officialzip_dup")
+        data = b"official image content" * 20
+        z = work / "GX80_V13.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("GX80_V13.bin", data)
+            zf.writestr("GX80_V13.bin", data)
+        with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(work / "work")}):
+            with self.assertRaises(InstallerError) as cm:
+                pkgmod.find_official(self.profile(work, data, z))
+        self.assertEqual(cm.exception.code, EXIT_VERIFY)
+        self.assertIn("duplicate", str(cm.exception))
+
+    def test_archive_member_count_limit_is_enforced(self):
+        work = fresh("officialzip_many")
+        data = b"official image content" * 20
+        z = work / "GX80_V13.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            for i in range(pkgmod.MAX_ZIP_MEMBERS + 1):
+                zf.writestr(f"EXTRA{i}.TXT", b"x")
+            zf.writestr("GX80_V13.bin", data)
+        with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(work / "work")}):
+            with self.assertRaises(InstallerError) as cm:
+                pkgmod.find_official(self.profile(work, data, z))
+        self.assertIn("too many archive entries", str(cm.exception))
+
+    def test_canonical_zip_hash_is_checked_and_other_body_zip_uses_inner_hash(self):
+        work = fresh("officialzip_sha")
+        data = b"official image content" * 20
+        for name, accept in (("GX80_V13.zip", False), ("GX85_V13.zip", True)):
+            sub = work / name.replace(".", "_")
+            sub.mkdir()
+            z = sub / name
+            with zipfile.ZipFile(z, "w") as zf:
+                zf.writestr("GX80_V13.bin", data)
+            with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(work / ("work_" + name))}):
+                if accept:
+                    self.assertEqual(pkgmod.find_official(self.profile(work, data, z, zip_sha="0" * 64)).read_bytes(), data)
+                else:
+                    with self.assertRaises(InstallerError) as cm:
+                        pkgmod.find_official(self.profile(work, data, z, zip_sha="0" * 64))
+                    self.assertEqual(cm.exception.code, EXIT_VERIFY)
+                    self.assertIn("archive SHA-256", str(cm.exception))
+
+    def test_corrupt_zip_and_missing_file_message(self):
+        work = fresh("officialzip_corrupt")
+        z = work / "GX80_V13.zip"
+        z.write_bytes(b"not a zip")
+        with mock.patch.dict(os.environ, {"GX80_WORKDIR": str(work / "work")}):
+            with self.assertRaises(InstallerError) as cm:
+                pkgmod.find_official(self.profile(work, b"x", z))
+        self.assertEqual(cm.exception.code, EXIT_VERIFY)
+        self.assertIn("not a valid zip archive", str(cm.exception))
+        msg = pkgmod.official_missing_text(P13)
+        self.assertIn("Downloads", msg)
+        self.assertIn("read-only", msg)
+        self.assertNotIn(str(paths.repo_root() / "firmware"), msg)
 
 
 if __name__ == "__main__":

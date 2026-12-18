@@ -53,7 +53,8 @@ public sealed class EngineClient : IDisposable
         var env = Environment.GetEnvironmentVariable("GX80_ENGINE_CMD");
         if (!string.IsNullOrWhiteSpace(env))
         {
-            var parts = env.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var parts = SplitCommandLine(env);
+            if (parts.Count == 0) throw new InvalidOperationException("GX80_ENGINE_CMD is empty.");
             var wd = Environment.GetEnvironmentVariable("GX80_ENGINE_DIR") ?? Directory.GetCurrentDirectory();
             var a = new List<string>(parts[1..]); a.AddRange(extra);
             return (parts[0], a, wd);
@@ -88,6 +89,41 @@ public sealed class EngineClient : IDisposable
             }
         }
         throw new FileNotFoundException("The installer engine was not found next to the application.");
+    }
+
+    /// <summary>Splits a command line into arguments. Single and double quotes keep spaces inside one argument
+    /// (for example a Python path under a folder whose name has spaces).</summary>
+    internal static List<string> SplitCommandLine(string command)
+    {
+        var parts = new List<string>();
+        var cur = new StringBuilder();
+        bool single = false, dbl = false, token = false;
+        for (var i = 0; i < command.Length; i++)
+        {
+            var c = command[i];
+            if (single)
+            {
+                if (c == '\'') single = false; else cur.Append(c);
+                token = true;
+            }
+            else if (dbl)
+            {
+                if (c == '"') dbl = false;
+                else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '"' || command[i + 1] == '\\')) cur.Append(command[++i]);
+                else cur.Append(c);
+                token = true;
+            }
+            else if (c == '\'') { single = true; token = true; }
+            else if (c == '"') { dbl = true; token = true; }
+            else if (char.IsWhiteSpace(c))
+            {
+                if (token) { parts.Add(cur.ToString()); cur.Clear(); token = false; }
+            }
+            else if (c == '\\' && i + 1 < command.Length) { cur.Append(command[++i]); token = true; }
+            else { cur.Append(c); token = true; }
+        }
+        if (token) parts.Add(cur.ToString());
+        return parts;
     }
 
     /// <summary>True when the engine folder is the packaged layout: it carries its own Python runtime next to

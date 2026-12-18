@@ -8,10 +8,13 @@ import http.client
 import io
 import os
 import queue
+import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -494,6 +497,163 @@ class TestOutputs(unittest.TestCase):
         self.assertEqual(core.preview_image(fr.data, 200, 200).size[0], 200)
         y = next(gx80cam.TestSource(64, 48, 1000, "yuyv"))
         self.assertEqual(core.preview_image(y, 32, 32).size, (32, 24))
+
+
+class TestHudCompositorTiles(unittest.TestCase):
+    def test_partial_right_and_bottom_tiles_are_covered(self):
+        import numpy as np
+        for w, h in ((1920, 1080), (641, 481), (33, 33), (1, 1)):
+            with self.subTest(size=(w, h)):
+                comp = gx80cam.HudCompositor()
+                src = np.zeros((h, w, 4), np.uint8)
+                src[h - 1, w - 1, 3] = 255
+                if w > 2 and h > 2:
+                    src[h - 2, w - 2, 3] = 64
+                comp.set_osd(src, (w, h))
+                tiles = comp.tiles
+                self.assertTrue(tiles)
+                covered = np.zeros((h, w), bool)
+                for y0, x0, x1, pre, inv in tiles:
+                    y1 = y0 + pre.shape[0]
+                    self.assertEqual(pre.shape, (y1 - y0, x1 - x0, 3))
+                    self.assertEqual(inv.shape, (y1 - y0, x1 - x0, 1))
+                    covered[y0:y1, x0:x1] = True
+                alpha = src[:, :, 3] > 0
+                self.assertTrue(covered[alpha].all())
+                self.assertTrue(covered[h - 1, w - 1])
+                self.assertTrue(any(y0 + pre.shape[0] == h for y0, x0, x1, pre, inv in tiles))
+                f = np.zeros((h, w, 3), np.uint8)
+                comp._blend_tiles(f, tiles)                    # must not raise on partial edge tiles
+
+
+class TestReadOsdBounds(unittest.TestCase):
+    def source(self, x, y, w, hh):
+        hdr = types.SimpleNamespace(
+            osd_flags=2, osd_addr=0x05000000,
+            osd_pic_xy=struct.unpack('<I', struct.pack('<hh', x, y))[0],
+            osd_pic_wh=(hh << 16) | w)
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.args = types.SimpleNamespace(hud='on')
+        src.ring = types.SimpleNamespace(hdr=lambda: hdr)
+        reads = []
+
+        class Tr:
+            def read(self, addr, length):
+                reads.append((addr, length))
+                return b'\0' * length
+        src.tr = Tr()
+        return src, reads
+
+    def test_valid_boundary_rectangle_is_used_as_is(self):
+        src, reads = self.source(x=560, y=10, w=720, hh=470)   # x+w == 1280, y+hh == 480
+        out = src._read_osd()
+        self.assertEqual(out.shape, (470, 720, 4))
+        self.assertEqual(reads, [(0x05000000 + 5120 * 10, 5120 * 470)])
+
+    def test_right_overflow_falls_back_to_full_rectangle(self):
+        src, reads = self.source(x=561, y=10, w=720, hh=470)   # x+w == 1281
+        out = src._read_osd()
+        self.assertEqual(out.shape, (480, 720, 4))
+        self.assertEqual(reads, [(0x05000000, 5120 * 480)])
+
+    def test_bottom_overflow_falls_back_to_full_rectangle(self):
+        src, reads = self.source(x=560, y=11, w=720, hh=470)   # y+hh == 481
+        out = src._read_osd()
+        self.assertEqual(out.shape, (480, 720, 4))
+        self.assertEqual(reads, [(0x05000000, 5120 * 480)])
+
+
+class TestHttpHardening(unittest.TestCase):
+    def test_idle_or_incomplete_request_times_out_before_handler(self):
+        sink = gx80cam.HttpMjpegSink(0, request_timeout=0.2)
+        try:
+            s = socket.create_connection(('127.0.0.1', sink.srv.server_address[1]), timeout=2)
+            s.sendall(b'GET / HTTP/1.1\r\n')               # stop before the blank line
+            s.settimeout(2.0)
+            t0, data = time.time(), b''
+            while True:
+                try:
+                    chunk = s.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            dt = time.time() - t0
+            s.close()
+            self.assertLess(dt, 1.5)
+            self.assertTrue(data == b'' or data.startswith(b'HTTP/'))
+        finally:
+            sink.close()
+
+    def test_non_loopback_requires_explicit_allow_and_token(self):
+        with self.assertRaises(ValueError):
+            gx80cam.HttpMjpegSink(0, '0.0.0.0')
+        with self.assertRaises(ValueError):
+            gx80cam.HttpMjpegSink(0, '0.0.0.0', allow_external=True)
+
+    def test_token_is_required_and_accepted_as_query_or_header(self):
+        sink = gx80cam.HttpMjpegSink(0, token='secret', request_timeout=2.0)
+        try:
+            port = sink.srv.server_address[1]
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            c.request('GET', '/')
+            self.assertEqual(c.getresponse().status, 403)
+            c.close()
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            c.request('GET', '/?token=bad')
+            self.assertEqual(c.getresponse().status, 403)
+            c.close()
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            c.request('GET', '/?token=%C3%A9')            # non-ASCII token must get 403, not disconnect
+            self.assertEqual(c.getresponse().status, 403)
+            c.close()
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            c.request('GET', '/?token=secret')
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertIn('multipart/x-mixed-replace', r.getheader('Content-Type'))
+            c.close()
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            c.request('GET', '/stream', headers={'X-Gx80-Token': 'secret'})
+            self.assertEqual(c.getresponse().status, 200)
+            c.close()
+        finally:
+            sink.close()
+
+
+class TestV4L2Constructor(unittest.TestCase):
+    def test_fd_is_closed_when_ioctl_fails(self):
+        if gx80cam.fcntl is None:
+            self.skipTest("fcntl not available")
+        with mock.patch.object(gx80cam.os, 'open', return_value=77), \
+                mock.patch.object(gx80cam.os, 'close') as close, \
+                mock.patch.object(gx80cam.fcntl, 'ioctl', side_effect=OSError('bad ioctl')):
+            with self.assertRaises(OSError):
+                gx80cam.V4L2Sink('/dev/video10', 640, 480)
+            close.assert_called_once_with(77)
+
+    def test_non_loopback_device_is_refused_unless_allowed(self):
+        if gx80cam.fcntl is None:
+            self.skipTest("fcntl not available")
+
+        def fake_ioctl(fd, req, buf):
+            if req == gx80cam.VIDIOC_QUERYCAP:
+                buf.driver, buf.card = b'uvcvideo', b'USB Camera'
+        with mock.patch.object(gx80cam.os, 'open', return_value=77), \
+                mock.patch.object(gx80cam.os, 'close') as close, \
+                mock.patch.object(gx80cam.fcntl, 'ioctl', side_effect=fake_ioctl):
+            with self.assertRaises(OSError) as cm:
+                gx80cam.V4L2Sink('/dev/video0', 640, 480)
+            self.assertIn('not v4l2loopback', str(cm.exception))
+            close.assert_called_once_with(77)
+        with mock.patch.object(gx80cam.os, 'open', return_value=77), \
+                mock.patch.object(gx80cam.os, 'close') as close, \
+                mock.patch.object(gx80cam.fcntl, 'ioctl', side_effect=fake_ioctl):
+            sink = gx80cam.V4L2Sink('/dev/video0', 640, 480, allow_non_loopback=True)
+            self.assertEqual(sink.fd, 77)
+            sink.close()
+            close.assert_called_once_with(77)
 
 
 if __name__ == "__main__":

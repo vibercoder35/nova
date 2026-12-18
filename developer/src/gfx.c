@@ -188,7 +188,7 @@ static const char *fit(const font *f, const char *s, int track, int maxw, char *
 {
     if (raw_w(f, s, track) <= maxw) return s;
     int k = 0; while (s[k] && k < n - 5) { buf[k] = s[k]; k++; }
-    while (k > 0 && ((u8)buf[k] & 0xc0) == 0x80) k--;                 /* never cut inside a UTF-8 sequence */
+    while (k > 0 && ((u8)s[k] & 0xc0) == 0x80) k--;                   /* never cut inside a UTF-8 sequence */
     for (;;) {
         while (k > 0 && buf[k - 1] == ' ') k--;
         buf[k] = (char)0xe2; buf[k + 1] = (char)0x80; buf[k + 2] = (char)0xa6; buf[k + 3] = 0;   /* ellipsis */

@@ -19,6 +19,8 @@
 
   <ItemGroup>
     <AvaloniaResource Include="assets/icon.png" />
+    <Compile Remove="tests/**/*.cs" />
+    <InternalsVisibleTo Include="Gx80Installer.Tests" />
   </ItemGroup>
 
   <ItemGroup>

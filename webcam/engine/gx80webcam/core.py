@@ -421,10 +421,10 @@ class Engine:
         self.events.put((kind, payload))
 
     def _run(self):
-        args = engine_args(self.res, self.test, self.fps, self.hud)
-        args.stop_evt = self.stop_evt            # lets UsbSource abort its start-up waits at once on stop/quit
-        self._emit("status", "Starting the camera stream (%s)..." % self.res)
         try:
+            args = engine_args(self.res, self.test, self.fps, self.hud)
+            args.stop_evt = self.stop_evt        # lets UsbSource abort its start-up waits at once on stop/quit
+            self._emit("status", "Starting the camera stream (%s)..." % self.res)
             src = self.opener(args)
         except (SystemExit, Exception) as e:
             if isinstance(e, getattr(gx80cam, "Stopped", ())) and self.stop_evt.is_set():

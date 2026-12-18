@@ -57,3 +57,15 @@ jobs:
       - name: Run host tests
         working-directory: developer
         run: python test/host/test_firmware_fixes.py
+
+  apps:
+    name: App tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run installer app tests
+        run: dotnet run --project app/tests/Gx80Installer.Tests.csproj -c Release
+      - name: Run webcam app tests
+        run: dotnet run --project webcam/app/tests/NovaWebcam.Tests.csproj -c Release
+      - name: Run development script tests
+        run: sh app/tests/test_dev_scripts.sh

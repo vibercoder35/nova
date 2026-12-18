@@ -263,23 +263,24 @@ static const u8 HPD_ORIG[4] = {0xf6, 0x48, 0x40, 0x78}, HPD_ON[4] = {0x01, 0x20,
  * cable is on. */
 static const u8 FMT_ORIG[4] = {0xf0, 0xb5, 0x45, 0x4c}, FMT_1080[4] = {0x08, 0x20, 0x70, 0x47};   /* movs r0,#8; bx lr */
 static u32 fmt_patched;
+static int site_is(u32 a, const u8 *b) { return p_peek8(a) == b[0] && p_peek8(a + 1) == b[1] && p_peek8(a + 2) == b[2] && p_peek8(a + 3) == b[3]; }
 static void fmt_force(int on)
 {
-    const volatile u8 *p = (const volatile u8 *)UCAM_FMT_SITE;
-    if (on && !fmt_patched && p[0] == FMT_ORIG[0] && p[1] == FMT_ORIG[1] && p[2] == FMT_ORIG[2] && p[3] == FMT_ORIG[3]) {
-        p_code_patch(UCAM_FMT_SITE, FMT_1080, 4); fmt_patched = 1;
-    } else if (!on && fmt_patched) {
-        if (p[0] == FMT_1080[0] && p[1] == FMT_1080[1] && p[2] == FMT_1080[2] && p[3] == FMT_1080[3]) p_code_patch(UCAM_FMT_SITE, FMT_ORIG, 4);
+    if (on) {
+        if (site_is(UCAM_FMT_SITE, FMT_ORIG)) { p_code_patch(UCAM_FMT_SITE, FMT_1080, 4); fmt_patched = 1; }
+        else if (site_is(UCAM_FMT_SITE, FMT_1080)) fmt_patched = 1;   /* already ours: keep ownership */
+    } else if (fmt_patched) {
+        if (site_is(UCAM_FMT_SITE, FMT_1080)) p_code_patch(UCAM_FMT_SITE, FMT_ORIG, 4);
         fmt_patched = 0;
     }
 }
 static void hpd_force(int on)
 {
-    const volatile u8 *p = (const volatile u8 *)UCAM_HPD_SITE;
-    if (on && !att_hpd_patched && p[0] == HPD_ORIG[0] && p[1] == HPD_ORIG[1] && p[2] == HPD_ORIG[2] && p[3] == HPD_ORIG[3]) {
-        p_code_patch(UCAM_HPD_SITE, HPD_ON, 4); att_hpd_patched = 1;
-    } else if (!on && att_hpd_patched) {
-        if (p[0] == HPD_ON[0] && p[1] == HPD_ON[1] && p[2] == HPD_ON[2] && p[3] == HPD_ON[3]) p_code_patch(UCAM_HPD_SITE, HPD_ORIG, 4);
+    if (on) {
+        if (site_is(UCAM_HPD_SITE, HPD_ORIG)) { p_code_patch(UCAM_HPD_SITE, HPD_ON, 4); att_hpd_patched = 1; }
+        else if (site_is(UCAM_HPD_SITE, HPD_ON)) att_hpd_patched = 1; /* already ours: keep ownership */
+    } else if (att_hpd_patched) {
+        if (site_is(UCAM_HPD_SITE, HPD_ON)) p_code_patch(UCAM_HPD_SITE, HPD_ORIG, 4);
         att_hpd_patched = 0;
     }
 }
@@ -591,7 +592,9 @@ static void raw_listener(void *arg, void *obj, int status, const u32 *ci)
     if (!inited || H->state != UCAM_ST_RUN || H->format != UCAM_FMT_NV16) return;
     H->fw_frames++;
     if (status != 0) { H->dropped++; return; }
-    for (u32 i = 0; i < H->nslots; i++)
+    if (!ci) { H->dropped++; return; }
+    u32 ns = H->nslots; if (ns > UCAM_NSLOT_MAX) ns = UCAM_NSLOT_MAX;
+    for (u32 i = 0; i < ns; i++)
         if (rbuf[i].handle == ci[2]) { publish(i, UCAM_RAW_BYTES); return; }
     H->dropped++;
 }
@@ -626,8 +629,8 @@ int ucam_start_raw(void)
 int ucam_stop(void)
 {
     if (!inited || H->state != UCAM_ST_RUN) return fail(UCAM_E_STATE);
-    if (pend) { pend = 0; H->state = UCAM_ST_STOPPING; stop_tick = p_ticks(); return 0; }   /* capture never started */
     tvc_clear();                                   /* experiment: camera-mode condition 2 back off */
+    if (pend) { pend = 0; H->state = UCAM_ST_STOPPING; stop_tick = p_ticks(); return 0; }   /* capture never started */
     if (lay_on) { lay_on = 0; p_call(UCAM_FW_ENC_ONOFF | 1u, 0, 0, 0, 0); }   /* v6: no WLV client was started */
     else if (H->format == UCAM_FMT_MJPEG) { p_call(UCAM_FW_LV_STOP | 1u, 0, 0, 0, 0); lwrap_off(); capwin_off(); }
     else { u32 obj = p_peek32(UCAM_FW_DISPOBJ_PTR); if (obj) p_call(vtfn(obj, 0x64), obj, 0, 0, 0); }
@@ -636,6 +639,7 @@ int ucam_stop(void)
 }
 static void finish_stop(void)
 {
+    tvc_clear();                                   /* always clear camera-mode condition 2, also after a pending start */
     vf_revert();                                   /* v4: TV output back to the saved configuration (no-op if unused) */
     a11_restore();                                 /* v6: JPEG output allocator back (retried by ucam_poll if busy) */
     if (H->format == UCAM_FMT_MJPEG) {
@@ -728,7 +732,7 @@ __attribute__((noinline, minsize)) static void heal_step(u32 t)                 
         heal_stage = 3; heal_t = t;
         if (att_on) {
             p_poke8(UCAM_FW_HDMI_HPD, 1);
-            att_hpd_patched = 0; hpd_force(1); fmt_patched = 0; fmt_force(1);   /* re-patch if a site was reverted */
+            hpd_force(1); fmt_force(1);   /* re-patch a reverted site; keep ownership if it is still ours */
         }
         if (tvc_on) tvc_raise();
         lay_synced = 0; lay_tick = t - 1000u;
@@ -756,7 +760,7 @@ void ucam_poll(void)
                 pend = 1; H->state = UCAM_ST_RUN;  /* att7: encoder still owned by a just-stopped classic stream: retry */
             } else if (r) { tvc_clear(); vf_revert(); H->state = UCAM_ST_OFF; H->last_err = (u32)r; }
         } else if (t - pend_tick >= (att_on ? 2u * UCAM_VFMT_TIMEOUT_MS : UCAM_VFMT_TIMEOUT_MS)) {
-            pend = 0; vf_revert(); H->state = UCAM_ST_OFF; H->last_err = (u32)UCAM_E_VFMT;
+            pend = 0; tvc_clear(); vf_revert(); H->state = UCAM_ST_OFF; H->last_err = (u32)UCAM_E_VFMT;
         }
     }
     else if (H->format == UCAM_FMT_MJPEG && H->state == UCAM_ST_RUN) {

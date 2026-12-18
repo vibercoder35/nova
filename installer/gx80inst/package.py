@@ -8,15 +8,18 @@ import os
 import struct
 import sys
 import tempfile
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Optional
 
-from . import EXIT_START, EXIT_VERIFY, InstallerError, paths
+from . import EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError, paths
 from .targets import Targets, body_file_names, h
 
 UPD_MAGIC = b"UPD\0"
 MODEL_CODE = b"MC262"     # package model field at file offset 0x0c (GX80 internal model code, research doc 01)
+MAX_ZIP_MEMBERS = 32
+MAX_ZIP_EXTRA_BYTES = 1 << 20
 
 
 def sha_file(p: Path) -> str:
@@ -149,6 +152,54 @@ def official_candidates(prof: dict, explicit: Optional[str] = None) -> list[Path
     return [Path(c) for c in cands if c]
 
 
+def _extract_zip_member(z: zipfile.ZipFile, info: zipfile.ZipInfo, archive: Path, dst: Path,
+                        expected_size: int, expected_sha: str, display_name: str) -> None:
+    """Stream one member to a temp file, check its exact size and SHA-256, then replace dst atomically."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + dst.name + ".", suffix=".tmp", dir=str(dst.parent))
+    try:
+        h = hashlib.sha256()
+        got = 0
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            with z.open(info) as src:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    if got > expected_size:
+                        raise InstallerError(f"{archive}: {display_name} is larger than expected "
+                                             f"({expected_size} bytes).", EXIT_VERIFY)
+                    h.update(chunk)
+                    f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        if got != expected_size or h.hexdigest() != expected_sha:
+            raise InstallerError(f"{archive}: {display_name} is not Panasonic's official {display_name} "
+                                 f"firmware (expected {expected_size} bytes, SHA-256 {expected_sha}).", EXIT_VERIFY)
+        os.replace(tmp, dst)
+        tmp = None
+    except InstallerError:
+        raise
+    except (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError, zlib.error) as e:
+        raise InstallerError(f"{archive}: cannot unpack {display_name} ({e}). Fix: download the archive again.",
+                             EXIT_VERIFY) from None
+    except OSError as e:
+        raise InstallerError(f"cannot unpack {archive} to {dst}: {e}", EXIT_WRITE) from None
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
     """The official Panasonic package (only needed to build or self-test project packages). When the model is known,
     its own file name is preferred; any body's .bin or the .zip that contains it is accepted (same image). The .zip
@@ -157,27 +208,54 @@ def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
     names = official_names(prof)
     ordered = _ordered_official_names(prof)
     cands = official_candidates(prof, explicit)
+    canonical_zip = Path(o["name"]).with_suffix(".zip").name
+    zip_sha = o.get("zip_sha256")
     for p in cands:
         if not p.is_file():
             continue
         if p.suffix.lower() == ".zip":
-            import zipfile
+            # The outer hash is known for Panasonic's canonical archive; other bodies ship the same image
+            # under their own archive name, so their inner file is checked by content hash instead.
+            if zip_sha and p.name.upper() == canonical_zip.upper() and sha_file(p) != zip_sha:
+                raise InstallerError(f"{p} is not Panasonic's official {prof['label']} archive (the archive SHA-256 "
+                                     f"does not match). Fix: download {canonical_zip} again from Panasonic.", EXIT_VERIFY)
             try:
                 with zipfile.ZipFile(p) as z:
-                    match = next(((n, want) for want in ordered for n in z.namelist()
-                                  if Path(n).name.upper() == want.upper()), None)
+                    infos = z.infolist()
+                    if len(infos) > MAX_ZIP_MEMBERS:
+                        raise InstallerError(f"{p} has too many archive entries ({len(infos)}; limit "
+                                             f"{MAX_ZIP_MEMBERS}). Fix: download the official archive again.", EXIT_VERIFY)
+                    all_names = [i.filename for i in infos]
+                    if len({n.upper() for n in all_names}) != len(all_names):
+                        raise InstallerError(f"{p} has duplicate archive entry names. Fix: download the official "
+                                             "archive again.", EXIT_VERIFY)
+                    if sum(i.file_size for i in infos) > o["size"] + MAX_ZIP_EXTRA_BYTES:
+                        raise InstallerError(f"{p} expands to more than expected for the official firmware. Fix: "
+                                             "download the official archive again.", EXIT_VERIFY)
+                    match = None
+                    for want in ordered:
+                        hits = [i for i in infos if not i.is_dir()
+                                and Path(i.filename).name.upper() == want.upper()]
+                        if len(hits) > 1:
+                            raise InstallerError(f"{p} has more than one {want} entry. Fix: download the official "
+                                                 "archive again.", EXIT_VERIFY)
+                        if hits:
+                            match = (hits[0], want)
+                            break
                     if match is None:
                         continue
-                    member, unpacked_name = match
+                    info, unpacked_name = match
+                    if info.flag_bits & 0x1:
+                        raise InstallerError(f"{p}: the {unpacked_name} entry is encrypted and cannot be read.",
+                                             EXIT_VERIFY)
                     dst = paths.work_dir() / "official" / unpacked_name
-                    if not (dst.is_file() and sha_file(dst) == o["sha256"]):
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        with z.open(member) as src, open(dst, "wb") as f:
-                            for chunk in iter(lambda: src.read(1 << 20), b""):
-                                f.write(chunk)
+                    if not (dst.is_file() and dst.stat().st_size == o["size"]
+                            and sha_file(dst) == o["sha256"]):
+                        _extract_zip_member(z, info, p, dst, o["size"], o["sha256"], unpacked_name)
                     p = dst
-            except zipfile.BadZipFile:
-                continue
+            except zipfile.BadZipFile as e:
+                raise InstallerError(f"{p} is not a valid zip archive ({e}). Fix: download the official archive "
+                                     "again.", EXIT_VERIFY) from None
         if p.stat().st_size == o["size"] and sha_file(p) == o["sha256"]:
             return p
         raise InstallerError(f"{p} is not Panasonic's official {prof['label']} firmware (Panasonic ships it as "
@@ -192,7 +270,9 @@ def official_missing_text(prof: dict) -> str:
             f"but was not found.\n"
             f"  Download: {o['download']}\n"
             f"  Panasonic support site: {o['download_site']}\n"
-            f"  Unpack it if needed and put it into the folder {paths.repo_root() / 'firmware'}.\n"
+            f"  Unpack it if needed and put it into your Downloads folder (for example ~/Downloads); in the "
+            f"graphical installer you can also choose the file when asked. (The installer's own folder may be "
+            f"read-only.)\n"
             f"  File names: {', '.join(names)} (the same image for DMC-GX80, DMC-GX85 and DMC-GX7 Mark II; "
             f"a .zip is read directly).\n"
             f"  The file must be exactly {o['size']} bytes with SHA-256 {o['sha256']}.")

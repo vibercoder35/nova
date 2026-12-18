@@ -40,8 +40,20 @@ static inline unsigned int uh_rd(unsigned int a)    /* halfword reads: sites may
 {
     return *(volatile const unsigned short *)a | (unsigned int)*(volatile const unsigned short *)(a + 2) << 16;
 }
+/* Journal entry range test: valid non-zero length up to 8 bytes, persistent RAM only, never into NOVA's image.
+ * Written without a + n overflow: a is bounded before the end address is formed. */
+static inline int uh_ent_range_ok(unsigned int a, unsigned int n)
+{
+    if (n == 0 || n > 8 || a < 0x20000u || a > 0x08000000u - n) return 0;
+    unsigned int ae = a + n;
+    if (ae > 0x7d0000u && a < 0x920000u) return 0;
+    return 1;
+}
 __attribute__((noinline)) static void uh_write(unsigned int a, const unsigned char *b, unsigned int n)
 {
+#ifdef UNHOOK_HOST
+    for (unsigned int i = 0; i < n; i++) ((volatile unsigned char *)a)[i] = b[i];
+#else
     unsigned int st = ((unsigned int (*)(void))0x31cccu)();
     if (n == 4 && !(a & 3)) *(volatile unsigned int *)a = b[0] | b[1] << 8 | b[2] << 16 | (unsigned int)b[3] << 24;
     else if (n == 4 && !(a & 1)) { ((volatile unsigned short *)a)[1] = (unsigned short)(b[2] | b[3] << 8); ((volatile unsigned short *)a)[0] = (unsigned short)(b[0] | b[1] << 8); }
@@ -49,6 +61,7 @@ __attribute__((noinline)) static void uh_write(unsigned int a, const unsigned ch
     ((void (*)(unsigned int))0x31d60u)(st);
     for (unsigned int p = a & ~63u; p < a + n; p += 64) __asm__ volatile("mcr p15, 0, %0, c7, c11, 1" :: "r"(p) : "memory");
     __asm__ volatile("dsb\n movs r0, #0\n mcr p15, 0, r0, c7, c1, 0\n mcr p15, 0, r0, c7, c1, 6\n dsb\n isb" ::: "r0", "memory");
+#endif
 }
 static inline int uh_nova(unsigned int w)            /* w points into NOVA (FAR .. image): a pointer, or a Thumb-2 B.W / BL there */
 {
@@ -80,7 +93,7 @@ __attribute__((noinline)) static int uh_replay(volatile nj_hdr *j, unsigned int 
     if (uh_journal_alive(j)) return -1;
     for (unsigned int i = j->n; i-- > 0; ) {
         volatile nj_ent *e = &j->e[i]; unsigned int a = e->addr, n = e->len, k; unsigned char o[8];
-        if (n == 0 || n > 8 || a < 0x20000u || a + n > 0x08000000u || (a + n > 0x7d0000u && a < 0x920000u)) continue;   /* never into NOVA */
+        if (!uh_ent_range_ok(a, n)) continue;                         /* never into NOVA, no a + n wrap */
         for (k = 0; k < n && ((volatile unsigned char *)a)[k] == e->mine[k]; k++) ;
         if (k < n) continue;                                          /* not NOVA's bytes any more: leave it */
         for (k = 0; k < n && e->orig[k] == e->mine[k]; k++) ;

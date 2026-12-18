@@ -75,4 +75,5 @@ int  g9cs_last_detail(void);               /* extra info for the last error (ran
 /* building blocks (exported for the emulator test) */
 int  g9cs_build(u8 *buf, u32 max, int with_slots);   /* file image from live RAM; length or <0 */
 int  g9cs_validate(const u8 *buf, u32 len);          /* 0 or G9CS_E_* */
-int  g9cs_commit_job(u32 buf, u32 len, u32 with_slots, u32 unused); /* UI-task job: write + reload; 0 or <0 */
+int g9cs_commit_job(u32 buf, u32 len, u32 with_slots, u32 unused); /* UI-task job: write + reload; 0 or <0 */
+int g9cs_scratch_busy(void);             /* 1 while the UI restore job uses nova_scratch as its undo buffer */

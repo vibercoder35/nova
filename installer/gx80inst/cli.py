@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import shlex
 import sys
 from pathlib import Path
 
@@ -145,14 +146,18 @@ def nova_zip_arg(a, ui=None):
     return z
 
 
+def _card_profile(t, a) -> dict:
+    return t.profile_by_id(getattr(a, "firmware", None) or "v1.2")
+
+
 def cmd_prepare(t, ui, a) -> int:
-    prof = t.profile_by_id("v1.2")
+    prof = _card_profile(t, a)
     return cardmod.prepare(t, prof, Path(a.card), a.purpose, ui, dry_run=a.dry_run, force=a.force,
                            nova_zip=nova_zip_arg(a, ui) if a.purpose == "final" else None)
 
 
 def cmd_check_card(t, ui, a) -> int:
-    prof = t.profile_by_id("v1.2")
+    prof = _card_profile(t, a)
     return cardmod.check_card(t, prof, Path(a.card), a.purpose, ui)
 
 
@@ -205,10 +210,11 @@ def offer_udev_rule(ui) -> None:
         return
     import shutil
     import subprocess
-    cmd = f"cp '{src}' '{UDEV_RULE_DST}' && udevadm control --reload-rules && udevadm trigger"
+    cmd = (f"cp -- {shlex.quote(str(src))} {shlex.quote(UDEV_RULE_DST)} "
+           "&& udevadm control --reload-rules && udevadm trigger")
     if not shutil.which("pkexec"):
         ui.say("PROBLEM: this system has no pkexec. Run this in a terminal, then start the installer again:\n"
-               f"  sudo sh -c \"{cmd}\"")
+               f"  sudo sh -c {shlex.quote(cmd)}")
         return
     rc = subprocess.run(["pkexec", "sh", "-c", cmd]).returncode
     ui.say("USB access allowed." if rc == 0 else
@@ -236,8 +242,11 @@ def cmd_wizard(t, ui, a) -> int:
         flow = Flow(t, ui, RealCamera(t, ui), ScriptRunner(ui, False), route=a.route,
                     nova_zip=str(nz) if nz else None, mode=getattr(a, "mode", None))
     try:
-        with Lock():
-            code = flow.run_wizard()
+        if demo:
+            code = flow.run_wizard()          # demo: do not create a lock or any state file
+        else:
+            with Lock():
+                code = flow.run_wizard()
     finally:
         ui.result = flow.result_line
         ui.next_steps = flow.next_steps
@@ -294,15 +303,16 @@ def selftest(t, ui, quiet: bool = False, demo: bool = False) -> int:
         d = decide(t, FakeCamera(t, scen).facts())
         if d.exit_code != want:
             probs.append(f"internal decision check failed for simulated camera '{scen}'")
-    for d in (paths.log_dir(), state_dir(), paths.backup_dir()):
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-            p = d / ".write-test"
-            p.write_text("x")
-            p.unlink()
-        except OSError:
-            probs.append(f"Cannot write to {d}. Fix: move the installer folder somewhere you can write "
-                         "(for example your Documents folder).")
+    if not demo:                             # demo writes no state, log-test or backup files
+        for d in (paths.log_dir(), state_dir(), paths.backup_dir()):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+                p = d / ".write-test"
+                p.write_text("x")
+                p.unlink()
+            except OSError:
+                probs.append(f"Cannot write to {d}. Fix: move the installer folder somewhere you can write "
+                             "(for example your Documents folder).")
     if not quiet:
         for n in notes:
             ui.say("  ok: " + n)
@@ -360,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("card")
         s.add_argument("--for", dest="purpose", required=True,
                        help="flash:key | flash:loader6 | flash:identical | final | restore")
+        s.add_argument("--firmware", help="firmware profile for the card files (v1.2 or v1.3; default v1.2)")
         if name == "prepare-card":
             s.add_argument("--nova", help="NOVA release .zip to install (with --for final)")
             s.add_argument("--dry-run", action="store_true")

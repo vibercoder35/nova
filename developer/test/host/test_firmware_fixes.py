@@ -193,6 +193,11 @@ def test_i18n(tmp):
         # name: (file bytes, want_err, want_tr, want_glyph)
         "valid": (lang_file(valid_block), "0", "Ciao", "123 171"),
         "valid_np2": (lang_file(make_block(packs=[good_pack, make_pack([], b"")])), "0", "Ciao", "123 171"),
+        "glyph_off_oob": (lang_file(make_block(packs=[make_pack([0x10D], b"\xAB\xCD", [struct.pack("<IbbBBHxx", 3, 0, 0, 1, 1, 123)])])), "-5", "Hello", "none"),
+        "glyph_off_end": (lang_file(make_block(packs=[make_pack([0x10D], b"\xAB\xCD", [struct.pack("<IbbBBHxx", 2, 0, 0, 1, 1, 123)])])), "-5", "Hello", "none"),
+        "glyph_rle_short": (lang_file(make_block(packs=[make_pack([0x10D], b"\x80", [struct.pack("<IbbBBHxx", 0, 0, 0, 2, 2, 123)])])), "-5", "Hello", "none"),
+        "glyph_valid_rle": (lang_file(make_block(packs=[make_pack([0x10D], b"\x20", [struct.pack("<IbbBBHxx", 0, 0, 0, 2, 1, 123)])])), "0", "Ciao", "123 32"),
+        "pack_cp_unsorted": (lang_file(make_block(packs=[make_pack([0x110, 0x10D], b"\xAB\xCD")])), "-5", "Hello", "none"),
         "ns_wrap": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0x20000000, np=0)), "-5", "Hello", "none"),
         "ns_huge": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0x40000000, np=0)), "-5", "Hello", "none"),
         "sb_huge": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0, np=0, sb=0xFFFFFFFD)), "-5", "Hello", "none"),
@@ -222,7 +227,8 @@ def test_i18n(tmp):
         got = (lines.get("err"), lines.get("tr"), lines.get("glyph"))
         ok(r.returncode == 0 and got == (werr, wtr, wglyph), "i18n %-19s -> %s" % (name, got))
         if san_ok and name in ("valid", "valid_np2", "ns_wrap", "entry_oob", "pack_glyph_trunc", "pack_blob_pad_cross",
-                               "pack_blob_over_glyph", "pack_blob_underflow_next"):
+                               "pack_blob_over_glyph", "pack_blob_underflow_next", "glyph_off_oob", "glyph_off_end",
+                               "glyph_rle_short", "glyph_valid_rle", "pack_cp_unsorted"):
             rs = run([str(san), str(p)], env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
             ok(rs.returncode == 0, "i18n %-19s no sanitizer error" % name)
     # directory entry larger than the file: short read, clean negative error
@@ -281,8 +287,44 @@ def test_source_checks(tmp):
        "build.sh generates the unhook table under out/gen (normal + FW=13)")
     ok('for p in $PIDS; do wait "$p" || BAD=1; done' in sh and 'if [ "$BAD" != 0 ]' in sh,
        "build.sh waits for every compile job and fails on a non-zero status")
+    ok('if ! llvm-nm -u $T/nova.elf' in sh and 'if ! llvm-nm -u $T/novap.elf' in sh,
+       "build.sh fails when llvm-nm itself fails (no pipeline fail-open)")
+    ok('payload_ok()' in sh and 'GXLD header' in sh and 'payload_ok "$2/GX80LDR_nova.BIN"' in sh,
+       "build.sh checks the SD payload magic and size")
+    ok('CARD= FW=13 sh build.sh' in sh and '[ -f out/v13/GX80LDR_nova.BIN ] ||' not in sh,
+       "CARD=1 always rebuilds v1.3 instead of reusing a stale payload")
     r = run(["sh", "-n", str(DEV / "build.sh")])
     ok(r.returncode == 0, "build.sh passes sh -n")
+    # bounded boot note and card value checks
+    boot_fn = feat[feat.find("void feat_boot_apply"):feat.find("void feat_init")]
+    ok('#include "bounded.h"' in feat and 'join_boot_note(boot_note, (int)sizeof boot_note' in boot_fn and 's_cat(p' not in boot_fn,
+       "feat.c boot_note uses the bounded join helper")
+    ok('gxl_sat_ok(sat)' in feat and 'lut_group_safe(rec[20], N_LUT_GROUPS)' in feat and 'if (v < 0) v = 0;' in feat,
+       "feat.c validates LOOKnn.GXL saturation and LUT group")
+    # scratch buffer ownership between the UI restore job and NOVA-task users
+    ok('int g9cs_scratch_busy(void)' in g9 and 'return restore_busy;' in g9, "g9_camset.c exports scratch ownership")
+    auto = feat[feat.find("void feat_autosave_tick"):feat.find("void feat_autosave_tick") + 1500]
+    ok('if (g9cs_scratch_busy()) return;' in auto and auto.find("g9cs_scratch_busy") < auto.find("cfg_serialize(nova_scratch)"),
+       "feat.c autosave skips nova_scratch while the UI restore job owns it")
+    reset = feat[feat.find("void feat_reset_all"):feat.find("/* Start-up: settings")]
+    ok('g9cs_scratch_busy()' in reset and reset.find("g9cs_scratch_busy") < reset.find("cfg_serialize(nova_scratch)")
+       and 'as_init = 0' in reset, "feat.c reset skips nova_scratch while the UI restore job owns it")
+    ex = (SRC / "expo.c").read_text()
+    i_poll = ex.find("int c24_fix_poll(void)")
+    poll = ex[i_poll:i_poll + 2000]
+    ok('g9cs_scratch_busy()' in poll and poll.find("g9cs_scratch_busy") < poll.find("c24_fix_file()"),
+       "expo.c c24_fix_poll skips nova_scratch while the UI restore job owns it")
+    # truncation helpers check the source byte, not unwritten buffer bytes
+    gfx = (SRC / "gfx.c").read_text()
+    s9 = (SRC / "s9menu.c").read_text()
+    ok('((u8)s[k] & 0xc0) == 0x80) k--;' in gfx and '((u8)buf[k] & 0xc0) == 0x80) k--;' not in gfx,
+       "gfx.c fit() checks s[k] for a UTF-8 continuation, not unwritten buf[k]")
+    ok('((u8)s[k] & 0xc0) == 0x80) k--;' in s9 and '((u8)b[k] & 0xc0) == 0x80) k--;' not in s9,
+       "s9menu.c txt_fit() checks s[k] for a UTF-8 continuation, not unwritten b[k]")
+    ok('uh_ent_range_ok(a, n)' in ub and 'a + n > 0x08000000u' not in ub, "unhook.h uses the overflow-safe range check")
+    i18 = (SRC / "i18n.c").read_text()
+    ok('pack_glyphs_ok(p, blob)' in i18 and 'g->off > blob_len' in i18 and 'q >= end' in i18,
+       "i18n.c validates glyph offsets, sorted code points and RLE stream bounds")
 
 
 def test_buildsh_failure(tmp):
@@ -316,13 +358,14 @@ exit 0
        (r.returncode, r.stdout.strip()[-80:]))
 
 
-def _stub_toolchain(fake: Path, clang_body: str) -> None:
+def _stub_toolchain(fake: Path, clang_body: str, nm_body: str = "#!/bin/sh\nexit 0\n",
+                    objcopy_body: str = '#!/bin/sh\nfor a in "$@"; do out="$a"; done\nprintf "GXLD\\0\\0\\0\\0" > "$out"\n') -> None:
     fake.mkdir(parents=True, exist_ok=True)
     files = {
         "clang": clang_body,
         "ld.lld": "#!/bin/sh\nexit 0\n",
-        "llvm-objcopy": '#!/bin/sh\nfor a in "$@"; do out="$a"; done\n: > "$out"\n',
-        "llvm-nm": "#!/bin/sh\nexit 0\n",
+        "llvm-objcopy": objcopy_body,
+        "llvm-nm": nm_body,
     }
     for name, body in files.items():
         p = fake / name
@@ -358,11 +401,70 @@ def test_buildsh_no_stale_generated_table(tmp):
     ok(not stale.exists(), "build.sh removes a stale out/gen/unhook_tab.inc when no firmware images are present")
 
 
+def _clang_ok_body():
+    return '#!/bin/sh\nprev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then : > "$a"; fi; prev="$a"; done\nexit 0\n'
+
+
+def test_buildsh_undefined_and_magic(tmp):
+    """A failing llvm-nm must not pass the undefined check, and a payload without the GXLD header must fail."""
+    # llvm-nm fails for -u (stderr only): the check must stop the build
+    work = _dev_copy(tmp, "devcopy_nm")
+    fake = tmp / "fakebin_nm"
+    _stub_toolchain(fake, _clang_ok_body(), nm_body='#!/bin/sh\nfor a in "$@"; do if [ "$a" = "-u" ]; then echo boom >&2; exit 2; fi; done\nexit 0\n')
+    env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""), FLAVOUR="release",
+               PY=sys.executable, GX80_ROOT=str(tmp / "no_firmware_workspace"))
+    r = run(["sh", str(work / "build.sh")], cwd=str(work), env=env)
+    ok(r.returncode != 0 and "llvm-nm failed" in r.stdout, "build.sh stops when llvm-nm fails (rc=%d, %r)" %
+       (r.returncode, (r.stdout + r.stderr).strip()[-100:]))
+    # llvm-nm -u prints a symbol: the undefined check must fail
+    work2 = _dev_copy(tmp, "devcopy_undef")
+    fake2 = tmp / "fakebin_undef"
+    _stub_toolchain(fake2, _clang_ok_body(), nm_body='#!/bin/sh\nfor a in "$@"; do if [ "$a" = "-u" ]; then echo "U missing_symbol"; fi; done\nexit 0\n')
+    env2 = dict(env, PATH=str(fake2) + os.pathsep + os.environ.get("PATH", ""))
+    r2 = run(["sh", str(work2 / "build.sh")], cwd=str(work2), env=env2)
+    ok(r2.returncode != 0 and "UNDEFINED SYMBOLS" in r2.stdout, "build.sh stops on undefined symbols (rc=%d)" % r2.returncode)
+    # payload with a bad GXLD magic must fail
+    work3 = _dev_copy(tmp, "devcopy_magic")
+    fake3 = tmp / "fakebin_magic"
+    _stub_toolchain(fake3, _clang_ok_body(), objcopy_body='#!/bin/sh\nfor a in "$@"; do out="$a"; done\nprintf "BAD!" > "$out"\n')
+    env3 = dict(env, PATH=str(fake3) + os.pathsep + os.environ.get("PATH", ""))
+    r3 = run(["sh", str(work3 / "build.sh")], cwd=str(work3), env=env3)
+    ok(r3.returncode != 0 and "no GXLD header" in (r3.stdout + r3.stderr), "build.sh rejects a payload without GXLD magic (rc=%d)" % r3.returncode)
+
+
+def test_host_bins(tmp):
+    """New focused host executables for theme2, bounded, hud, unhook, g9_ae, sscan, s9 ref lookup, gfx fit."""
+    inc = ["-I" + str(SRC)]
+    gc = ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+    bins = [
+        ("host_bounded", [HERE / "host_bounded.c"], inc, "PASS bounded"),
+        ("host_unhook", [HERE / "host_unhook.c"], inc, "PASS unhook"),
+        ("host_theme2", [HERE / "host_theme2.c"], inc + ["-no-pie", "-DT2_POOL_BYTES=4096"], "PASS theme2"),
+        ("host_hud", [HERE / "host_hud.c"], inc + ["-I" + str(DEV / "sdk")] + gc, "PASS hud"),
+        ("host_g9cam", [HERE / "host_g9cam.c"], inc + ["-I" + str(DEV / "sdk")] + gc, "PASS g9cam"),
+        ("host_g9ae", [HERE / "host_g9ae.c"], inc + ["-no-pie"] + gc, "PASS g9ae"),
+        ("host_sscan", [HERE / "host_sscan.c"], inc + ["-no-pie"] + gc, "PASS sscan"),
+        ("host_s9ref", [HERE / "host_s9ref.c"], inc + gc, "PASS s9ref"),
+        ("host_gfxfit", [HERE / "host_gfxfit.c"], inc + gc, "PASS gfxfit"),
+    ]
+    for name, sources, flags, want in bins:
+        try:
+            exe = tmp / name
+            r = run([CC, "-O2", "-w", *flags, "-o", str(exe), *[str(s) for s in sources]])
+            if r.returncode != 0:
+                ok(False, "%s compile failed: %s" % (name, r.stderr.strip()[:200]))
+                continue
+            rr = run([str(exe)])
+            ok(rr.returncode == 0 and want in rr.stdout, "%s: %s" % (name, (rr.stdout + rr.stderr).strip()[-160:]))
+        except Exception as e:  # noqa: BLE001
+            ok(False, "%s raised %r" % (name, e))
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="nova_fw_host_") as d:
         tmp = Path(d)
         for fn in (test_cfgint, test_cube, test_i18n, test_usbcam, test_source_checks, test_buildsh_failure,
-                   test_buildsh_no_stale_generated_table):
+                   test_buildsh_no_stale_generated_table, test_buildsh_undefined_and_magic, test_host_bins):
             try:
                 fn(tmp)
             except Exception as e:  # noqa: BLE001

@@ -11,6 +11,7 @@ import datetime as _dt
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
@@ -181,6 +182,25 @@ def filesystem_of(path, system: Optional[str] = None, mounts_text: Optional[str]
             parts = line.split()
             if len(parts) >= 3 and parts[1].replace("\\040", " ") == p:
                 return parts[2].lower()
+    if system == "Darwin":
+        try:
+            r = subprocess.run(["diskutil", "info", p], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if getattr(r, "returncode", 1) != 0:
+            return None
+        bundle = personality = None
+        for line in (getattr(r, "stdout", "") or "").splitlines():
+            key, sep, value = line.partition(":")
+            if not sep:
+                continue
+            key = key.strip()
+            value = value.strip().lower()
+            if key == "Type (Bundle)" and value:
+                bundle = value
+            elif key == "File System Personality" and value:
+                personality = value
+        return bundle or personality
     return None
 
 
@@ -335,7 +355,10 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
     def out(cmd, timeout=60):
         try:
             r = run(cmd, capture_output=True, text=True, timeout=timeout)
-            return r.returncode, (r.stdout or "").strip()
+            text = (r.stdout or "").strip()
+            if r.returncode != 0 and not text:
+                text = (getattr(r, "stderr", "") or "").strip()
+            return r.returncode, text
         except (OSError, subprocess.SubprocessError):
             return 1, ""
 
@@ -366,7 +389,14 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
                                              "step again (or try another card).", EXIT_WRITE)
                     ui.say("  checked again after unmounting and mounting the card: all files are on it")
                     verified = True
-                    out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])
+                    rc_um, msg_um = out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])
+                    if rc_um != 0:
+                        rc_um, msg_um = out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])
+                    if rc_um != 0:
+                        detail = msg_um or f"exit code {rc_um}"
+                        ui.warn("the card was checked again, but it could not be unmounted (" + detail + "). "
+                                "Eject it safely in the file manager before you take it out.")
+                        return "synced"
                 else:
                     ui.say("  (the card could not be mounted again to check it; it was flushed when unmounted)")
                 if parent:
@@ -442,7 +472,7 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
             elif up == LOADER_FILE and sha_file(f) == tp_sha:
                 holds.append(f)
         elif purpose == "loader-test":
-            if up.endswith(".NOVATMP"):        # a file whose rename never reached the card
+            if up.endswith(".NOVATMP") or up == LOADER_FILE:   # a leftover, or an existing loader file to keep
                 holds.append(f)
         else:
             holds.append(f)     # the owner flashed with nothing else in the card root
@@ -512,17 +542,23 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
 
 
 def nova_release_matches(prof: dict, nova_zip: Path) -> None:
-    """A NOVA build only works on the firmware version it was built for. Releases made by the current
-    make_release.py carry no firmware field and are v1.2 builds; a release for 1.3 must say "firmware": "1.3"."""
-    import json
-    import zipfile
+    """Check a NOVA release archive and that it works on the camera's firmware. Releases made by the current
+    make_release.py carry no firmware field and are v1.2 builds; a release for 1.3 must say "firmware": "1.3".
+    The whole archive is verified here, before any card file is moved or written."""
+    nc = _nova_card()
     try:
-        with zipfile.ZipFile(nova_zip) as z:
-            m = json.loads(z.read("NOVA-MANIFEST.json").decode("utf-8"))
-    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as e:
+        rel = nc.Release(nova_zip)
+    except (nc.NovaError, OSError, ValueError, KeyError) as e:
         raise InstallerError(f"{nova_zip} is not a NOVA release ({e}).", EXIT_START) from None
+    m = rel.manifest
     fw = m.get("firmware", "1.2")
-    fws = [str(x) for x in fw] if isinstance(fw, list) else [str(fw)]     # a list: card-dispatcher release (1.2 + 1.3)
+    if isinstance(fw, str) and fw:
+        fws = [fw]
+    elif isinstance(fw, list) and fw and all(isinstance(x, str) and x for x in fw):
+        fws = list(fw)                    # a list: card-dispatcher release (1.2 + 1.3)
+    else:
+        raise InstallerError(f"{nova_zip} has an invalid firmware value in NOVA-MANIFEST.json. Fix: download the "
+                             "NOVA release again.", EXIT_START)
     fw = " / ".join(fws)
     if prof["label"] not in fws:
         raise InstallerError(f"This NOVA release ({m.get('version', '?')}) is built for camera firmware {fw}, but "

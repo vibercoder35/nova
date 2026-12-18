@@ -71,7 +71,12 @@ CARD_FILES = [
 
 # Files that NOVA itself creates on the card. They must never be shipped in a release,
 # because unpacking the archive would overwrite the user's settings.
-USER_STATE_RE = re.compile(r"^(NOVA\.CFG|NOVACS\d\d\.BIN)$", re.IGNORECASE)
+# Files that NOVA itself creates on the card. A release must never contain them,
+# because unpacking the archive would overwrite the user's settings or state.
+USER_STATE_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|NOVA\d{4}\.BMP|"
+                           r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)$", re.IGNORECASE)
+# Root names that collide with folders NOVA or the installer use on the card.
+RESERVED_ROOT_NAMES = {"LUTS", "GX80HOLD", "NOVA-BACKUP", "NOVA-REMOVED"}
 
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -142,6 +147,9 @@ def collect(build_dirs: list[Path], include_luts: bool = False, extras: list[Pat
         key = extra.name.upper()
         if key in reserved:
             raise ReleaseError(f"extra file {extra} would replace the release's own {key}; pick another name")
+        if key in RESERVED_ROOT_NAMES:
+            raise ReleaseError(f"extra file {extra} has the reserved name {key}, which collides with a folder "
+                               f"NOVA or the installer uses on the card")
         if key in out:
             raise ReleaseError(f"extra file {extra} would replace {out[key]} (both are {key}); pass only one of them")
         out[key] = extra
@@ -160,6 +168,8 @@ def collect(build_dirs: list[Path], include_luts: bool = False, extras: list[Pat
                         out[key] = p
     for card_path in out:
         base = card_path.rsplit("/", 1)[-1]
+        if "/" not in card_path and base.upper() in RESERVED_ROOT_NAMES:
+            raise ReleaseError(f"{card_path} is a reserved folder name on the card; it must not be in a release")
         if USER_STATE_RE.match(base):
             raise ReleaseError(f"{card_path} is a file NOVA creates itself; it must not be in a release")
         if not is_83(base):
@@ -194,10 +204,15 @@ def check_build_date(s: str) -> str:
     return s
 
 
-def readme_text(version: str, build_date: str, api_level: int, dual_firmware: bool = True) -> str:
+def readme_text(version: str, build_date: str, api_level: int, dual_firmware: bool = True,
+                include_luts: bool = False) -> str:
     firmware_line = ("  Firmware 1.2 and 1.3: GX80LDR.BIN starts NOVA12.BIN or NOVA13.BIN to match."
                      if dual_firmware else
                      "  Built for camera firmware 1.2 (single-file layout: GX80LDR.BIN is NOVA itself).")
+    luts_line = ("     This archive includes sample LUTs in the LUTS folder. The helper never\r\n"
+                 "     overwrites your own LUTs; when unpacking by hand, do not replace them.\r\n"
+                 if include_luts else
+                 "     Your NOVA.CFG and LUTS folder are not part of this archive and stay untouched.\r\n")
     lines = [
         f"NOVA {version} for the Panasonic Lumix DMC-GX80",
         f"Build date: {build_date}    Required loader API level: {api_level}",
@@ -210,8 +225,9 @@ def readme_text(version: str, build_date: str, api_level: int, dual_firmware: bo
         firmware_line,
         "  1. Copy everything in this archive to the ROOT of the SD card",
         "     (GX80LDR.BIN must end up next to the DCIM folder, not inside a subfolder).",
-        "     Replace existing files when asked. Your NOVA.CFG and LUTS folder are not",
-        "     part of this archive and stay untouched.",
+        "     Replace existing NOVA files when asked. Your NOVA.CFG is never part of",
+        "     this archive and stays untouched.",
+        luts_line.rstrip("\r\n"),
         "  2. Eject the card safely, put it in the camera, switch on.",
         "  Or use the helper:  python nova_card.py install NOVA-" + version + ".zip <card>",
         "",
@@ -286,7 +302,7 @@ def make_release(build_dirs: list[Path], version: str, out_dir: Path, api_level:
     data = {p: src.read_bytes() for p, src in sources.items()}
     build_date = check_build_date(build_date) if build_date else default_build_date(list(sources.values()))
     dual = "NOVA12.BIN" in data and "NOVA13.BIN" in data
-    data[README_NAME] = readme_text(version, build_date, api_level, dual).encode("utf-8")
+    data[README_NAME] = readme_text(version, build_date, api_level, dual, include_luts).encode("utf-8")
     manifest = build_manifest(data, version, build_date, api_level)
     entries = dict(data)
     entries[MANIFEST_NAME] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")

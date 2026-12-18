@@ -25,7 +25,7 @@ Examples:
 Python: needs Pillow + numpy for the native v4l2 sink / raw frames / test source (the project venv has both);
 the ffmpeg sink works with neither for MJPEG sources.
 """
-import argparse, ctypes, ctypes.util, glob, io, os, select, socket, struct, subprocess, sys, threading, time
+import argparse, ctypes, ctypes.util, glob, hmac, io, os, select, socket, struct, subprocess, sys, threading, time
 import urllib.parse, urllib.request, uuid
 try:
     import fcntl                                   # Linux/macOS only: needed by the v4l2 sink alone
@@ -213,8 +213,11 @@ class HudCompositor:
         ycc = np.asarray(ov.convert('RGB') if self.rgb else ov.convert('RGB').convert('YCbCr')).astype(np.uint16)
         T, tiles = self.T, []
         h, w = a.shape
-        any_t = a[:h - h % T, :w - w % T].reshape(h // T, T, w // T, T).max(axis=(1, 3)) > 0
-        for ty in range(any_t.shape[0]):                # merge each tile row into runs: few, wide boxes
+        ty_n, tx_n = (h + T - 1) // T, (w + T - 1) // T
+        pad = np.zeros((ty_n * T, tx_n * T), np.uint16)   # include partial right/bottom tiles
+        pad[:h, :w] = a
+        any_t = pad.reshape(ty_n, T, tx_n, T).max(axis=(1, 3)) > 0
+        for ty in range(ty_n):                           # merge each tile row into runs: few, wide boxes
             row, tx = any_t[ty], 0
             while tx < row.size:
                 if not row[tx]:
@@ -223,9 +226,10 @@ class HudCompositor:
                 t1 = tx
                 while t1 < row.size and row[t1]:
                     t1 += 1
-                y0, x0, x1 = ty * T, tx * T, t1 * T
-                al = a[y0:y0 + T, x0:x1, None]
-                tiles.append((y0, x0, x1, ycc[y0:y0 + T, x0:x1] * al, 255 - al))
+                y0, y1 = ty * T, min((ty + 1) * T, h)
+                x0, x1 = tx * T, min(t1 * T, w)
+                al = a[y0:y1, x0:x1, None]
+                tiles.append((y0, x0, x1, ycc[y0:y1, x0:x1] * al, 255 - al))
                 tx = t1
         return (size, id(src)), tiles
 
@@ -931,6 +935,7 @@ class UsbSource(Source):
         self.it = self.ring.frames(stats=self.stats, timeout=None if self.layer else (getattr(args, 'frame_timeout', 5.0) or None),
                                    tick=self._tick if getattr(args, 'reader_thread', True) else None)
         self.q, self.th, self.last, self.hud, self.pool = None, None, None, None, None
+        self._hud_ensure_state()
         self._t_new_out = True
         if getattr(args, 'reader_thread', True):           # USB reading never waits for the sink (no skipped frames)
             import queue
@@ -977,6 +982,76 @@ class UsbSource(Source):
         if msg != getattr(self, '_hud_last_msg', None):    # validator decisions, logged when they change
             self._hud_last_msg = msg
             log('HUD: ' + msg)
+
+    HUD_FRAME_LIMIT = 6
+
+    def _hud_ensure_state(self):
+        if not hasattr(self, '_hud_lock'):
+            self._hud_lock = threading.Lock()
+            self._hud_osd_running = False
+            self._hud_osd_next = None
+            self._hud_frames = 0
+
+    def _hud_osd_submit(self, fn, *args):
+        """Queue an overlay update in the HUD pool. One job runs and one newer job waits (older waiters are
+        replaced), so HUD refreshes never pile up a backlog in the thread pool."""
+        self._hud_ensure_state()
+        pool = getattr(self, 'pool', None)
+        if pool is None:
+            return False
+        with self._hud_lock:
+            if self._hud_osd_running:
+                self._hud_osd_next = (fn, args)
+                return True
+            self._hud_osd_running = True
+        try:
+            pool.submit(self._hud_osd_worker, fn, args)
+        except Exception as e:
+            log('HUD update failed:', e)
+            with self._hud_lock:
+                self._hud_osd_running = False
+            return False
+        return True
+
+    def _hud_osd_worker(self, fn, args):
+        while True:
+            try:
+                fn(*args)
+            except Exception as e:
+                log('HUD update failed:', e)
+            with self._hud_lock:
+                nxt = self._hud_osd_next
+                self._hud_osd_next = None
+                if nxt is None:
+                    self._hud_osd_running = False
+                    return
+                fn, args = nxt
+
+    def _hud_frame_submit(self, fr):
+        """Submit one HUD frame blend without letting the pool queue grow beyond HUD_FRAME_LIMIT."""
+        self._hud_ensure_state()
+        pool = getattr(self, 'pool', None)
+        if pool is None:
+            return None
+        with self._hud_lock:
+            if self._hud_frames >= self.HUD_FRAME_LIMIT:
+                self.stats['hud_dropped'] = self.stats.get('hud_dropped', 0) + 1
+                return None
+            self._hud_frames += 1
+        try:
+            fut = pool.submit(_hud_thread_job, self.hud, fr)
+        except Exception as e:
+            log('HUD frame skipped:', e)
+            with self._hud_lock:
+                self._hud_frames -= 1
+            return None
+        fut.add_done_callback(self._hud_frame_done)
+        return fut
+
+    def _hud_frame_done(self, _fut):
+        with self._hud_lock:
+            if self._hud_frames > 0:
+                self._hud_frames -= 1
 
     def _read_osd_tv_chunk(self, h):
         """HDMI HUD = the TV OSD's +0x10 buffer (_tv_slot0), the only one that is safe to read (b38 hardware):
@@ -1073,7 +1148,7 @@ class UsbSource(Source):
             return None
         x, y = struct.unpack('<hh', struct.pack('<I', h.osd_pic_xy))
         w, hh = h.osd_pic_wh & 0xffff, h.osd_pic_wh >> 16
-        if not (0 < w <= 720 and 0 < hh <= 480 and 0 <= x and 0 <= y):
+        if not (0 < w <= 720 and 0 < hh <= 480 and 0 <= x and 0 <= y and x + w <= 1280 and y + hh <= 480):
             x, y, w, hh = 0, 0, 720, 480
         raw = self.tr.read(h.osd_addr + 5120 * y, 5120 * hh)
         a = np.frombuffer(raw, np.uint8).reshape(hh, 1280, 4)[:, x:x + w]
@@ -1141,16 +1216,17 @@ class UsbSource(Source):
                             self._hud_sig = None
                     elif r is not None:
                         _, buf, geo, base, rep_ = r
-                        self.pool.submit(self._tv_finish, buf, geo, base, rep_, (h.width, h.height))
+                        self._hud_osd_submit(self._tv_finish, buf, geo, base, rep_, (h.width, h.height))
                 elif now - getattr(self, '_t_lcd', 0.0) >= 1.0:
                     self._t_lcd = now
                     o = self._read_osd()
                     sig = hash(o.tobytes()) if o is not None else None
                     if sig != getattr(self, '_hud_sig', 0):
-                        self._hud_sig = sig
                         if o is not None and h.width and h.height:
-                            self.pool.submit(self.hud.set_osd, o, (h.width, h.height))
+                            if self._hud_osd_submit(self.hud.set_osd, o, (h.width, h.height)):
+                                self._hud_sig = sig
                         else:
+                            self._hud_sig = sig
                             self.hud.set_osd(o)
             except UsbError as e:
                 log('HUD read failed:', e)
@@ -1161,8 +1237,11 @@ class UsbSource(Source):
         self._ka, self._t_ka, self._t_osd = 0, 0.0, 0.0
         try:
             for fr in self.it:
-                if self.hud is not None and fr.fmt == 'jpeg':
-                    fr = self.pool.submit(_hud_thread_job, self.hud, fr)
+                if self.hud is not None and getattr(self, 'pool', None) is not None and fr.fmt == 'jpeg':
+                    fut = self._hud_frame_submit(fr)
+                    if fut is None:
+                        continue                         # HUD backlog: drop this frame instead of growing the pool queue
+                    fr = fut
                 # b38fmt: HUD frames are futures blended in parallel; up to 3 in flight keeps 30 fps (with a queue of
                 # one, each frame waited for the previous blend -> host_dropped); plain frames keep a queue of one
                 limit = 3 if not isinstance(fr, Frame) else 1
@@ -1357,9 +1436,13 @@ class UsbSource(Source):
         return x
 
     def close(self):
-        if getattr(self, 'th', None) is not None:          # no USB access from two threads: stop the reader first
+        th = getattr(self, 'th', None)
+        if th is not None:                                # no USB access from two threads: stop the reader first
             self.ring.stop.set()
-            self.th.join(6)
+            th.join(6)
+            if th.is_alive():
+                log('reader thread did not stop in 6 s: leaving the USB handle open')
+                return
         for pl in (getattr(self, 'pool', None), getattr(self, 'ppool', None)):
             if pl is not None:
                 pl.shutdown(wait=False, cancel_futures=True)
@@ -1492,22 +1575,33 @@ FOURCC = lambda s: struct.unpack('<I', s.encode())[0]
 class V4L2Sink:
     """Native v4l2loopback writer: S_FMT on the OUTPUT queue, then write() one frame per call."""
 
-    def __init__(self, dev, w, h, mjpeg=False, limited=True, swap_uv=False, raw_limited=False):
+    def __init__(self, dev, w, h, mjpeg=False, limited=True, swap_uv=False, raw_limited=False, allow_non_loopback=False):
         self.dev, self.w, self.h, self.mjpeg, self.limited, self.swap, self.raw_limited = dev, w, h, mjpeg, limited, swap_uv, raw_limited
-        self.fd = os.open(dev, os.O_RDWR)
-        cap = v4l2_capability()
-        fcntl.ioctl(self.fd, VIDIOC_QUERYCAP, cap)
-        if b'loopback' not in cap.driver.lower() and b'loopback' not in cap.card.lower():
-            log('warning: %s is %r/%r, not v4l2loopback' % (dev, cap.driver, cap.card))
-        f = v4l2_format()
-        f.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
-        p = f.fmt.pix
-        p.width, p.height, p.field = w, h, V4L2_FIELD_NONE
-        if mjpeg:
-            p.pixelformat, p.bytesperline, p.sizeimage, p.colorspace = FOURCC('MJPG'), 0, w * h * 2, 7  # JPEG
-        else:
-            p.pixelformat, p.bytesperline, p.sizeimage, p.colorspace = FOURCC('YUYV'), w * 2, w * h * 2, 8  # sRGB
-        fcntl.ioctl(self.fd, VIDIOC_S_FMT, f)
+        self.fd = None
+        fd = os.open(dev, os.O_RDWR)
+        try:
+            cap = v4l2_capability()
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+            if b'loopback' not in cap.driver.lower() and b'loopback' not in cap.card.lower():
+                if not allow_non_loopback:
+                    raise OSError('%s is %r/%r, not v4l2loopback' % (dev, cap.driver, cap.card))
+                log('warning: %s is %r/%r, not v4l2loopback' % (dev, cap.driver, cap.card))
+            f = v4l2_format()
+            f.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+            p = f.fmt.pix
+            p.width, p.height, p.field = w, h, V4L2_FIELD_NONE
+            if mjpeg:
+                p.pixelformat, p.bytesperline, p.sizeimage, p.colorspace = FOURCC('MJPG'), 0, w * h * 2, 7  # JPEG
+            else:
+                p.pixelformat, p.bytesperline, p.sizeimage, p.colorspace = FOURCC('YUYV'), w * 2, w * h * 2, 8  # sRGB
+            fcntl.ioctl(fd, VIDIOC_S_FMT, f)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        self.fd = fd
         log('%s: %dx%d %s' % (dev, f.fmt.pix.width, f.fmt.pix.height, 'MJPG' if mjpeg else 'YUYV'))
 
     def write(self, fr):
@@ -1590,18 +1684,47 @@ class FileSink:
         self.f.close()
 
 
+def _is_loopback_host(host):
+    h = str(host).strip('[]')
+    if h.lower() == 'localhost':
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 class HttpMjpegSink:
     """multipart/x-mixed-replace MJPEG server (http://HOST:PORT/) - for OBS 'Media Source'/browser on any OS, e.g. to
-    feed OBS Virtual Camera on Windows/macOS. Non-JPEG frames are JPEG-encoded with Pillow."""
+    feed OBS Virtual Camera on Windows/macOS. Non-JPEG frames are JPEG-encoded with Pillow. Loopback only by default;
+    a non-loopback address needs allow_external=True and a token (checked as ?token=... or the X-Gx80-Token header)."""
 
-    def __init__(self, port, host='127.0.0.1'):
+    def __init__(self, port, host='127.0.0.1', token=None, allow_external=False, request_timeout=10.0):
         import http.server, socketserver
+        if not _is_loopback_host(host):
+            if not allow_external:
+                raise ValueError('refusing to serve the camera stream on non-loopback address %s' % host)
+            if not token:
+                raise ValueError('a token is required for a non-loopback MJPEG server')
+        self.token = token or None
+        self._token_b = self.token.encode('utf-8') if self.token else None
         self.cond, self.jpeg, self.n, self.closed = threading.Condition(), None, 0, False
         sink = self
 
         class Hd(http.server.BaseHTTPRequestHandler):
+            timeout = request_timeout                      # set before the request line is read (slow clients)
+
             def do_GET(s):
-                path = s.path.split('?', 1)[0]
+                parts = urllib.parse.urlsplit(s.path)
+                path = parts.path
+                if sink.token:
+                    tok = urllib.parse.parse_qs(parts.query).get('token', [''])[0] or s.headers.get('X-Gx80-Token', '')
+                    if not hmac.compare_digest(tok.encode('utf-8', 'replace'), sink._token_b):
+                        s.send_response(403)
+                        s.send_header('Content-Length', '0')
+                        s.end_headers()
+                        return
                 if path not in ('/', '/stream', '/stream.mjpeg'):
                     s.send_response(204 if path == '/favicon.ico' else 404)
                     s.send_header('Content-Length', '0')
@@ -1736,7 +1859,8 @@ def make_sink(args, first):
     s = args.sink
     if s == 'v4l2':
         w, h = (args.out_width or first.w or args.width), (args.out_height or first.h or args.height)
-        return V4L2Sink(args.device, w, h, args.v4l2_mjpeg, not args.full_range, args.swap_uv, args.raw_limited)
+        return V4L2Sink(args.device, w, h, args.v4l2_mjpeg, not args.full_range, args.swap_uv, args.raw_limited,
+                        allow_non_loopback=getattr(args, 'allow_non_loopback_sink', False))
     if s == 'ffmpeg':
         out = args.ffmpeg_out.split() if args.ffmpeg_out else ['-f', 'v4l2', args.device]
         return FfmpegSink(out, args.fps)
@@ -1746,7 +1870,9 @@ def make_sink(args, first):
         return NullSink()
     if s.startswith('http'):
         hp = s.split(':')[1:] or ['8080']
-        return HttpMjpegSink(int(hp[-1]), hp[0] if len(hp) == 2 else '127.0.0.1')
+        return HttpMjpegSink(int(hp[-1]), hp[0] if len(hp) == 2 else '127.0.0.1',
+                             token=getattr(args, 'http_token', '') or None,
+                             allow_external=getattr(args, 'http_allow_external', False))
     raise SystemExit('unknown sink ' + s)
 
 
@@ -2041,6 +2167,11 @@ def build_parser():
     ap.add_argument('--udp-port', type=int, default=49199)
     ap.add_argument('--wifi-size', choices=('vga', 'qvga', ''), default='vga', help="wifi: live view size ('' = leave)")
     ap.add_argument('--restream', type=float, default=0.0, help='wifi: resend startstream every N s (0 = never)')
+    ap.add_argument('--allow-non-loopback-sink', action='store_true',
+                    help='v4l2 sink: allow a device that is not v4l2loopback (dangerous)')
+    ap.add_argument('--http-token', default='', help='http sink: require ?token=... (or X-Gx80-Token) on the stream')
+    ap.add_argument('--http-allow-external', action='store_true',
+                    help='http sink: allow a non-loopback host (needs --http-token)')
     ap.add_argument('--selftest', action='store_true', help='run the offline tests (no camera, no v4l2loopback)')
     return ap
 
@@ -2048,7 +2179,12 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.selftest:
-        import gx80cam_selftest
+        try:
+            import gx80cam_selftest
+        except ImportError:
+            log('ERROR: the offline self-test module (gx80cam_selftest) is not included with this copy.')
+            log('Run the test suite from a source checkout: python3 -m unittest discover -s webcam/tests -t .')
+            return 2
         return gx80cam_selftest.main()
     if args.bench:
         return e2_bench(args.bench)
@@ -2148,7 +2284,21 @@ def main(argv=None):
         return 2
     if not first.w and first.fmt == 'jpeg':
         first.w, first.h = jpeg_dims(first.data) or (args.width, args.height)
-    sink = make_sink(args, first)
+    try:
+        sink = make_sink(args, first)
+    except SystemExit:
+        try:
+            src.close()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        log('ERROR:', e)
+        try:
+            src.close()
+        except Exception:
+            pass
+        return 2
     if args.probe and isinstance(src, UsbSource):
         src = _ProbeAt(src, args.probe, args.probe_at, parse_regions(args.regions))
     try:
