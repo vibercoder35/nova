@@ -52,7 +52,7 @@ installer/            installer engine (Python, standard library only), project 
 app/                  native installer app (C# / Avalonia 11, .NET 8; Windows, macOS, Linux)
 tools/release/        make_release.py, build_installers.py, nova_card.py, test_dist.py, RELEASING.md, CHANGELOG.md
 docs/                 user guide and images
-site/                 static project website (GitHub Pages)
+site/                 static project website
 ```
 
 Everything in `developer/` is run **from `developer/`**.
@@ -399,17 +399,7 @@ Details and the checklist after a source change: [tools/port13/README.md](tools/
 The site in [`site/`](../site/) is plain HTML/CSS with a few lines of JavaScript – no build step, no trackers.
 Preview it locally with `python3 -m http.server -d site 8000`.
 
-To publish it on GitHub Pages (nothing is enabled yet):
-
-- **Option A – GitHub Actions (prepared):** the workflow [`.github/workflows/pages.yml`](../.github/workflows/pages.yml)
-  deploys `site/`. In the repository go to **Settings → Pages → Build and deployment → Source: GitHub Actions**. The
-  workflow then runs on every push to `main` that touches `site/` (or by hand from the Actions tab).
-- **Option B – deploy from a branch:** GitHub's branch deploy only serves the repository root or `/docs`, so either
-  move the site into `docs/` or push `site/` to a `gh-pages` branch (`git subtree push --prefix site origin gh-pages`)
-  and choose **Settings → Pages → Deploy from a branch → gh-pages / (root)**.
-
-Notes: GitHub Pages on a **private** repository needs a paid GitHub plan, and the published site is **public even
-when the repository is private**.
+There is no deployment workflow. To publish the site, copy the `site/` folder to any static web host.
 
 ## 12. Licences of bundled data
 

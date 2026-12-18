@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for the website, the Pages workflow and the user docs. Run from this folder: python -m unittest"""
-import re
+"""Offline checks for the website and the user docs. Run from this folder: python -m unittest"""
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -105,55 +104,6 @@ class TestFeaturesAltTexts(unittest.TestCase):
         for src, _ in p.imgs:
             if src.startswith("assets/screens/"):
                 self.assertTrue((SITE / src).is_file(), src)
-
-
-class TestPagesWorkflow(unittest.TestCase):
-    def setUp(self):
-        self.wf = (REPO / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
-
-    def test_concurrency_does_not_cancel_a_deploy(self):
-        self.assertIn("group: pages", self.wf)
-        self.assertIn("cancel-in-progress: false", self.wf)
-
-    @staticmethod
-    def _permissions(block: str, indent: int) -> dict:
-        """Parse a `permissions:` map that sits at exactly `indent` spaces in `block`."""
-        out, inside = {}, False
-        for line in block.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            ind = len(line) - len(line.lstrip())
-            if not inside:
-                if ind == indent and line.strip() == "permissions:":
-                    inside = True
-                continue
-            if ind > indent and ":" in line:
-                k, v = line.strip().split(":", 1)
-                out[k.strip()] = v.strip()
-            elif ind <= indent:
-                break
-        return out
-
-    def test_permissions_are_least_privilege(self):
-        head, jobs = self.wf.split("\njobs:", 1)
-        # A job-level permissions map replaces the workflow-level map completely, so the deploy job must repeat
-        # contents: read or actions/checkout gets a token that cannot read the repository.
-        self.assertEqual(self._permissions(head, 0), {"contents": "read"})
-        job = jobs.split("\n    steps:", 1)[0]
-        self.assertEqual(self._permissions(job, 4), {"contents": "read", "pages": "write", "id-token": "write"})
-        self.assertEqual(self._permissions(job, 6), {})          # no stray nested permissions block
-
-    def test_actions_are_pinned_to_full_commits(self):
-        uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)(.*)$", self.wf, flags=re.M)
-        self.assertEqual(len(uses), 4)
-        for ref, rest in uses:
-            self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
-            self.assertRegex(rest, r"#\s*v\d+")
-
-    def test_pages_path_and_deploy_step(self):
-        self.assertIn("path: site", self.wf)
-        self.assertIn("id: deployment", self.wf)
-        self.assertIn("steps.deployment.outputs.page_url", self.wf)
 
 
 class TestSiteScript(unittest.TestCase):

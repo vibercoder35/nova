@@ -305,7 +305,7 @@ installer/   the installer's engine (Python, standard library only) and the proj
 app/         the native installer app (Windows, macOS, Linux; C# / Avalonia)
 webcam/      the native NOVA Webcam app and its Python engine (GPL-2.0)
 tools/       release packaging, installer / webcam build scripts, card helper
-site/        the project website (GitHub Pages)
+site/        the project website
 ```
 
 ## A gift to the community
