@@ -220,7 +220,12 @@ public sealed class MainViewModel : Observable
                 break;
             case "raw": Log(m.Str("text")); break;
             case "title": Log(m.Str("text")); break;
-            case "box": foreach (var l in m.Lines("lines")) Log(l); break;
+            case "box":
+                var boxLines = m.Lines("lines");
+                foreach (var l in boxLines) Log(l);
+                var boxText = string.Join("\n", boxLines).Trim();
+                if (boxText.Length > 0) AddBanner(boxText, false);   // warnings / disclaimers are shown on the screen
+                break;
             case "step": Log($"=== Step {m.Int("n")}: {m.Str("title")}"); Banners.Clear(); break;
             case "phases":
                 SetPhases(m.Lines("names"), m.Int("index"));

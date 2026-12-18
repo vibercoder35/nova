@@ -41,7 +41,6 @@ Closing stdin counts as cancel.
 from __future__ import annotations
 
 import json
-import os
 import queue
 import re
 import sys
@@ -58,14 +57,26 @@ _STEP = re.compile(r"^Step (\d+)(?: of (\d+))?: (.*)$")
 _CANCEL = object()
 
 
+class _NullOut:
+    """Console text sink for EngineUI: everything the app sees goes over the wire and into the log file, so the
+    inherited UI.say/raw output is discarded without keeping it in memory (a StringIO would grow for the whole run)."""
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def flush(self) -> None:
+        pass
+
+
 class EngineUI(UI):
     """A UI whose output and questions are JSON lines. Used from the installation thread; answers arrive from the
     reader thread through a queue."""
 
     def __init__(self, log_path, out=None):
-        super().__init__(log_path, out=open(os.devnull, "w"))
+        super().__init__(log_path, out=_NullOut())
         self._wire = out or sys.__stdout__
         self._wlock = threading.Lock()
+        self._state_lock = threading.Lock()      # guards _pending and cancelled
         self._replies: "queue.Queue" = queue.Queue()
         self._pending = None            # id of the prompt being asked
         self._seq = 0
@@ -79,25 +90,33 @@ class EngineUI(UI):
     # ------------------------------------------------------------------ wire
     def send(self, obj: dict) -> None:
         line = json.dumps(obj, ensure_ascii=False)
+        failed = False
         with self._wlock:
             try:
                 self._wire.write(line + "\n")
                 self._wire.flush()
             except (OSError, ValueError):
-                self.cancelled = True        # the app is gone
+                failed = True
+        if failed:
+            self.cancel()                     # the app is gone: wake any prompt that is waiting for an answer
 
     def deliver(self, msg: dict) -> None:
         """Called by the reader thread for every line received from the app."""
         t = msg.get("t")
         if t == "reply":
-            if msg.get("id") == self._pending:
-                self._replies.put(msg.get("value"))
+            pid = msg.get("id")
+            with self._state_lock:
+                waiting = pid is not None and pid == self._pending
+            if waiting:
+                self._replies.put((pid, msg.get("value")))
         elif t == "cancel":
             self.cancel()
 
     def cancel(self) -> None:
-        self.cancelled = True
-        if self._pending is not None:
+        with self._state_lock:
+            self.cancelled = True
+            pending = self._pending
+        if pending is not None:
             self._replies.put(_CANCEL)
 
     # ------------------------------------------------------------------ output
@@ -132,17 +151,29 @@ class EngineUI(UI):
 
     # ------------------------------------------------------------------ prompts
     def _ask_app(self, kind: str, text: str, **extra):
-        if self.cancelled:
-            raise InstallerError("Stopped at your request. Nothing more was done.", EXIT_ABORTED)
-        self._seq += 1
-        pid = f"p{self._seq}"
-        self._pending = pid
+        with self._state_lock:
+            if self.cancelled:
+                raise InstallerError("Stopped at your request. Nothing more was done.", EXIT_ABORTED)
+            self._seq += 1
+            pid = f"p{self._seq}"
+            self._pending = pid
         self.log(f"? [{kind}] {text}")
         self.send(dict({"t": "prompt", "id": pid, "kind": kind, "text": text}, **extra))
-        value = self._replies.get()
-        self._pending = None
-        if value is _CANCEL:
-            raise InstallerError("Stopped at your request. Nothing more was done.", EXIT_ABORTED)
+        with self._state_lock:
+            if self.cancelled:               # a cancel (or a failed send) raced the prompt: do not wait for a reply
+                self._pending = None
+                raise InstallerError("Stopped at your request. Nothing more was done.", EXIT_ABORTED)
+        while True:
+            item = self._replies.get()
+            if item is _CANCEL:
+                with self._state_lock:
+                    self._pending = None
+                raise InstallerError("Stopped at your request. Nothing more was done.", EXIT_ABORTED)
+            got_pid, value = item
+            if got_pid == pid:
+                break
+        with self._state_lock:
+            self._pending = None
         self.log(f"> {value!r}")
         return value
 
@@ -255,7 +286,9 @@ def run_engine(t, a, fn, help_screen) -> int:
             if not line:
                 continue
             try:
-                ui.deliver(json.loads(line))
+                msg = json.loads(line)
+                if isinstance(msg, dict):
+                    ui.deliver(msg)
             except ValueError:
                 ui.log("ignored malformed line from the app: " + line[:200])
         ui.cancel()                                  # stdin closed: the app is gone

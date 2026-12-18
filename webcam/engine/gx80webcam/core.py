@@ -109,6 +109,11 @@ class Output:
         pass
 
 
+class FrameError(Exception):
+    """One frame could not be decoded or handed to this output now. The output itself is still usable:
+    OutputPump skips that output for this frame and keeps it for the next one."""
+
+
 class V4L2Output(Output):
     name = "v4l2"
 
@@ -117,7 +122,10 @@ class V4L2Output(Output):
         self.label = "virtual webcam %s" % dev
 
     def write(self, fr):
-        self.sink.write(fr)
+        try:
+            self.sink.write(fr)
+        except gx80cam.FrameDataError as e:
+            raise FrameError(str(e)) from e
 
     def close(self):
         self.sink.close()
@@ -170,8 +178,15 @@ class VirtualCamOutput(Output):
 
     def write(self, fr):
         if fr.fmt != "jpeg":
-            raise ValueError("unexpected frame format %s" % fr.fmt)
-        self.cam.send(jpeg_to_rgb(fr.data, self.w, self.h))
+            raise FrameError("unexpected frame format %s" % fr.fmt)
+        try:
+            rgb = jpeg_to_rgb(fr.data, self.w, self.h)
+        except Exception as e:                     # bad / truncated JPEG: a frame problem, not a dead output
+            raise FrameError("cannot decode the frame: %s" % e) from e
+        try:
+            self.cam.send(rgb)
+        except Exception as e:                     # a transient send failure (e.g. OBS restarting) skips one frame
+            raise FrameError("could not send the frame: %s" % e) from e
 
     def close(self):
         self.cam.close()
@@ -194,7 +209,10 @@ class HttpOutput(Output):
         raise OSError("no free port in %d..%d: %s" % (port, port + tries - 1, last))
 
     def write(self, fr):
-        self.sink.write(fr)
+        try:
+            self.sink.write(fr)
+        except gx80cam.FrameDataError as e:
+            raise FrameError(str(e)) from e
 
     def close(self):
         self.sink.close()
@@ -264,52 +282,84 @@ def primary_failure_text(kind: str, e: Exception) -> str:
 class OutputPump:
     """Own thread; writes the newest frame to all outputs, dropping older ones if the outputs are slow."""
 
+    FRAME_ERROR_LIMIT = 30     # consecutive FrameErrors before an output is treated as broken and dropped
+
     def __init__(self, outputs, on_warn=None):
         self.outputs = list(outputs)
         self.on_warn = on_warn or (lambda s: None)
         self.cond = threading.Condition()
         self.frame, self.done = None, False
         self.written = self.dropped = 0
+        self.frame_fails: dict = {}          # id(output) -> consecutive FrameErrors
         self.t = threading.Thread(target=self._run, name="gx80-output", daemon=True)
         self.t.start()
 
     def put(self, fr):
         with self.cond:
+            if self.done:
+                return
             if self.frame is not None:
                 self.dropped += 1
             self.frame = fr
             self.cond.notify()
 
     def _run(self):
-        while True:
-            with self.cond:
-                self.cond.wait_for(lambda: self.frame is not None or self.done)
-                if self.done:
-                    return
-                fr, self.frame = self.frame, None
-            for o in list(self.outputs):
-                try:
-                    o.write(fr)
-                except Exception as e:
-                    self.outputs.remove(o)
-                    self.on_warn("%s stopped: %s" % (o.label or o.name, e))
+        try:
+            while True:
+                with self.cond:
+                    self.cond.wait_for(lambda: self.frame is not None or self.done)
+                    if self.done:
+                        return
+                    fr, self.frame = self.frame, None
+                for o in list(self.outputs):
                     try:
-                        o.close()
-                    except Exception:
-                        pass
-            self.written += 1
+                        o.write(fr)
+                        self.frame_fails[id(o)] = 0
+                    except FrameError as e:
+                        # A bad or skipped frame keeps the output for the next one. But an output that fails on every
+                        # frame (e.g. a virtual camera that was closed) must not stay listed as working silently.
+                        k = self.frame_fails.get(id(o), 0) + 1
+                        self.frame_fails[id(o)] = k
+                        if k < self.FRAME_ERROR_LIMIT:
+                            continue
+                        self._drop(o, "%s failed on %d frames in a row: %s" % (o.label or o.name, k, e))
+                    except Exception as e:
+                        self._drop(o, "%s stopped: %s" % (o.label or o.name, e))
+                self.written += 1
+        finally:
+            # The worker closes its outputs only after it has stopped writing, so a slow write can never race a
+            # close from another thread. close() only sets done and waits.
+            with self.cond:
+                outs, self.outputs = self.outputs, []
+            for o in outs:
+                try:
+                    o.close()
+                except Exception:
+                    pass
 
-    def close(self, timeout: float = 3.0):
+    def _drop(self, o, warning: str) -> None:
+        """Remove a broken output, warn once, and close it (called from the pump thread only)."""
+        with self.cond:
+            removed = o in self.outputs
+            if removed:
+                self.outputs.remove(o)
+        self.frame_fails.pop(id(o), None)
+        if not removed:
+            return
+        self.on_warn(warning)
+        try:
+            o.close()
+        except Exception:
+            pass
+
+    def close(self, timeout: float = 3.0) -> bool:
+        """Ask the worker to finish; returns True when it has stopped (and closed its outputs). Safe to call twice.
+        If the worker is stuck inside a slow write, this returns False and leaves the outputs to the worker."""
         with self.cond:
             self.done = True
-            self.cond.notify()
+            self.cond.notify_all()
         self.t.join(timeout)
-        for o in self.outputs:
-            try:
-                o.close()
-            except Exception:
-                pass
-        self.outputs = []
+        return not self.t.is_alive()
 
 
 # ------------------------------------------------------------------------------------------- engine
@@ -328,6 +378,8 @@ class Engine:
         self.factories = factories
         self.stop_evt = threading.Event()
         self.frame_evt = threading.Event()
+        self.frame_cond = threading.Condition()
+        self.frame_seq = 0
         self.lock = threading.Lock()
         self.latest = None                    # newest Frame (for the preview)
         self.frames, self.fps_now, self.size, self.url = 0, 0.0, None, None
@@ -356,16 +408,28 @@ class Engine:
         with self.lock:
             return self.latest, self.frames, self.fps_now, self.size
 
+    def wait_frame(self, last_seq: int, timeout: float = 0.1) -> int:
+        """Wait until frame_seq differs from last_seq (or timeout). No lost wake-up: the check and the wait share
+        frame_cond, and every new frame increments frame_seq under it."""
+        with self.frame_cond:
+            if self.frame_seq == last_seq:
+                self.frame_cond.wait(timeout)
+            return self.frame_seq
+
     # -- worker
     def _emit(self, kind, payload=None):
         self.events.put((kind, payload))
 
     def _run(self):
         args = engine_args(self.res, self.test, self.fps, self.hud)
+        args.stop_evt = self.stop_evt            # lets UsbSource abort its start-up waits at once on stop/quit
         self._emit("status", "Starting the camera stream (%s)..." % self.res)
         try:
             src = self.opener(args)
         except (SystemExit, Exception) as e:
+            if isinstance(e, getattr(gx80cam, "Stopped", ())) and self.stop_evt.is_set():
+                self._emit("stopped")            # stopped during start-up: not an error
+                return
             self._emit("error", self._explain(e, False))
             self._emit("stopped")
             return
@@ -399,6 +463,9 @@ class Engine:
                     if now - t_win >= 1.0:
                         self.fps_now = n_win / (now - t_win)
                         t_win, n_win = now, 0
+                with self.frame_cond:
+                    self.frame_seq += 1
+                    self.frame_cond.notify_all()
                 self.frame_evt.set()
         except Interrupted:
             pass
@@ -406,6 +473,8 @@ class Engine:
             if not self.stop_evt.is_set():
                 self._emit("error", self._explain(e, True))
         finally:
+            with self.frame_cond:
+                self.frame_cond.notify_all()
             self.frame_evt.set()
             try:
                 src.close()                    # stops the camera-side stream (--stop-on-exit)

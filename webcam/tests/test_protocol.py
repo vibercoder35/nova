@@ -10,13 +10,19 @@ import time
 import unittest
 from pathlib import Path
 
+try:                                                    # the test picture source needs both (see requirements-lock.txt)
+    import numpy  # noqa: F401
+    import PIL  # noqa: F401
+except ImportError as _e:
+    raise unittest.SkipTest("NOVA Webcam tests need numpy and Pillow: %s" % _e)
+
 ENGINE = Path(__file__).resolve().parent.parent / "engine"
 
 
 def session(commands, wait=3.0):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
     p = subprocess.Popen([sys.executable, "-W", "ignore", "-m", "gx80webcam", "engine"], cwd=str(ENGINE), env=env,
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     out = []
     import threading
 
@@ -39,6 +45,10 @@ def session(commands, wait=3.0):
         if p.poll() is None:
             p.kill()
     th.join(2)
+    try:
+        p.stdout.close()
+    except OSError:
+        pass
     return out, [json.loads(l) for l in out if l.strip()], p.returncode
 
 
@@ -74,6 +84,14 @@ class TestProtocol(unittest.TestCase):
         st = [m for m in self.msgs if m["t"] == "stats" and m["fps"] > 0]
         self.assertTrue(st)
         self.assertEqual((st[-1]["w"], st[-1]["h"]), (1920, 1080))
+
+    def test_preview_frames_are_downscaled(self):
+        frames = [m for m in self.msgs if m["t"] == "frame"]
+        self.assertTrue(frames)
+        for m in frames:
+            self.assertLessEqual(m["w"], 640)
+            self.assertLessEqual(m["h"], 360)
+            self.assertLessEqual(len(base64.b64decode(m["jpg"])), 200 * 1024)
 
     def test_help_has_text_and_actions(self):
         h = next(m for m in self.msgs if m["t"] == "help")

@@ -140,7 +140,7 @@ def explain(exc: BaseException, res: str = "", fallback_res: str | None = None, 
         if offer:
             txt += "\nTry %s - it always works." % offer
         return Problem("refused", "The camera refused this resolution", txt, offer)
-    if isinstance(exc, OSError) and ("usb" in low or "cannot load" in low or "not found" in low) or "libusb_init" in low:
+    if isinstance(exc, OSError) and ("usb" in low or "libusb" in low or "cannot load" in low):
         txt = "The USB library (libusb-1.0) could not be loaded: %s\n" % msg
         txt += {"linux": "Install it: Arch 'sudo pacman -S libusb', Debian/Ubuntu 'sudo apt install libusb-1.0-0'.",
                 "windows": "Use the packaged GX80 Webcam app, or 'pip install libusb-package' next to Python.",

@@ -17,7 +17,7 @@
  * global interrupt lock (0x31ccc / 0x31d60, ARM, byte-identical in v1.2 and v1.3), then D-cache clean to PoU of its
  * line(s) and I-cache + branch predictor invalidate on all cores (inner shareable). */
 #pragma once
-#include "unhook_tab.inc"
+#include <unhook_tab.inc>                 /* out/gen when the build generated it (build.sh -Iout/gen); else the committed src copy */
 #define NJ_AT     0x0090a800u            /* b25: journal 0x90a800..0x90ff00 (927 entries; the dispatcher stub moved to 0x90ff00). b24 had
                                             0x90a000..0x90f800 (~940), b21-b23 0x906000 (~1620); b18/b19 had 254 at 0x90e000 and could
                                             overflow with a theme applied, dropping later feature patches. All still replayed. */

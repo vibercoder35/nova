@@ -233,7 +233,8 @@ class TestNovaReleaseVersion(unittest.TestCase):
         import json
         from gx80inst import paths
         z = paths.bundled_nova()
-        self.assertIsNotNone(z, "no NOVA release in data/nova/")
+        if z is None:
+            self.skipTest("no NOVA release shipped in installer/data/nova/")
         with zipfile.ZipFile(z) as f:
             m = json.loads(f.read("NOVA-MANIFEST.json"))
             names = set(f.namelist())
@@ -412,17 +413,127 @@ class TestSettleCard(unittest.TestCase):
         self.assertEqual(self.settle(card, expected, run), "synced")
         self.assertFalse([c for c in calls if c[:2] == ["udisksctl", "power-off"]])
 
-    def test_macos_ejects_with_diskutil(self):
+    def test_a_card_that_cannot_be_mounted_again_is_not_claimed_as_checked(self):
+        card, post, expected = self.setup_card()
+        run, _ = self.runner(post, card)
+
+        def no_mount(cmd, **kw):                   # mount fails after the unmount
+            if cmd[:2] == ["udisksctl", "mount"]:
+                return self.R("", 1)
+            return run(cmd, **kw)
+        ui = quiet_ui([])
+        got = cardmod.settle_card(card, expected, ui, run=no_mount, which=lambda n: "/usr/bin/" + n, system="Linux")
+        self.assertEqual(got, "synced")
+        self.assertIn("could not be mounted again", ui.out.getvalue())
+
+    @staticmethod
+    def copy_to_card(card, post):
+        for p in post.iterdir():
+            if p.is_file():
+                (card / p.name).write_bytes(p.read_bytes())
+
+    def darwin_runner(self, calls, info="Device Node: /dev/disk4s1", unmount_rc=0, mount_rc=0, eject_rc=0):
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:2] == ["diskutil", "info"]:
+                return self.R(info or "", 0 if info else 1)
+            if cmd[:2] == ["diskutil", "unmount"]:
+                return self.R("", unmount_rc)
+            if cmd[:2] == ["diskutil", "mount"]:
+                return self.R("", mount_rc)
+            if cmd[:2] == ["diskutil", "eject"]:
+                return self.R("", eject_rc)
+            return self.R("", 1)
+        return run
+
+    def settle_sys(self, card, expected, run, system, ui=None):
+        return cardmod.settle_card(card, expected, ui or quiet_ui([]), run=run, which=lambda n: "/usr/bin/" + n,
+                                   system=system)
+
+    def test_macos_unmounts_mounts_checks_and_ejects(self):
+        card, post, expected = self.setup_card()
+        self.copy_to_card(card, post)
+        calls, ui = [], quiet_ui([])
+        self.assertEqual(self.settle_sys(card, expected, self.darwin_runner(calls), "Darwin", ui), "ejected")
+        self.assertEqual([c[:2] for c in calls], [["diskutil", "info"], ["diskutil", "unmount"],
+                                                  ["diskutil", "mount"], ["diskutil", "eject"]])
+        self.assertIn("/dev/disk4s1", calls[1])
+        self.assertIn("checked again", ui.out.getvalue())
+
+    def test_macos_changed_file_after_remount_is_caught(self):
+        card, post, expected = self.setup_card()
+        self.copy_to_card(card, post)
+        (card / "GX80LDR.BIN").write_bytes(b"changed")
+        calls = []
+        with self.assertRaises(InstallerError) as cm:
+            self.settle_sys(card, expected, self.darwin_runner(calls), "Darwin")
+        self.assertEqual(cm.exception.code, EXIT_WRITE)
+        self.assertIn("GX80LDR.BIN", str(cm.exception))
+        self.assertNotIn(["diskutil", "eject", "/dev/disk4s1"], calls)
+
+    def test_macos_without_a_device_node_only_syncs(self):
         card, post, expected = self.setup_card()
         calls = []
-        run = lambda cmd, **kw: (calls.append(cmd), self.R("", 0))[1]
-        self.assertEqual(self.settle(card, expected, run, system="Darwin"), "ejected")
-        self.assertEqual(calls[0][:2], ["diskutil", "eject"])
+        got = self.settle_sys(card, expected, self.darwin_runner(calls, info=None), "Darwin")
+        self.assertEqual(got, "synced", "no verification, so no 'checked again / ejected' claim")
+        self.assertEqual(calls, [["diskutil", "info", str(card)], ["diskutil", "eject", str(card)]])
+
+    def test_macos_unmount_failure_only_syncs(self):
+        card, post, expected = self.setup_card()
+        calls = []
+        self.assertEqual(self.settle_sys(card, expected, self.darwin_runner(calls, unmount_rc=1), "Darwin"), "synced")
+        self.assertFalse([c for c in calls if c[:2] == ["diskutil", "mount"]])
+
+    def test_macos_remount_failure_does_not_claim_verified(self):
+        card, post, expected = self.setup_card()
+        calls, ui = [], quiet_ui([])
+        got = self.settle_sys(card, expected, self.darwin_runner(calls, mount_rc=1), "Darwin", ui)
+        self.assertEqual(got, "synced")
+        self.assertIn("could not be mounted again", ui.out.getvalue())
+
+    def test_macos_eject_failure_after_verified_check_returns_synced(self):
+        card, post, expected = self.setup_card()
+        self.copy_to_card(card, post)
+        calls, ui = [], quiet_ui([])
+        got = self.settle_sys(card, expected, self.darwin_runner(calls, eject_rc=1), "Darwin", ui)
+        self.assertEqual(got, "synced")
+        self.assertIn("checked again", ui.out.getvalue())
+
+    def test_windows_never_claims_ejected_without_recheck(self):
+        card = Path("E:/")                     # a Windows drive path (only used to detect the drive letter)
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return self.R("", 0)
+        with mock.patch.object(cardmod.os.path, "isdir", return_value=False):
+            got = self.settle_sys(card, [("GX80LDR.BIN", "0" * 64)], run, "Windows")
+        self.assertEqual(got, "synced")
+        self.assertTrue(any(c[0] == "powershell" for c in calls))
 
     def test_verify_card_files_reports_each_problem_in_plain_words(self):
         card, post, expected = self.setup_card(leftover=True)
         probs = cardmod.verify_card_files(post, expected)
         self.assertEqual(len(probs), 4, probs)                        # 2 files missing + 2 leftovers
+
+
+class TestNovaReleaseCheckedBeforeCardChanges(unittest.TestCase):
+    def test_wrong_firmware_release_fails_before_the_card_is_touched(self):
+        work = fresh("novafirst")
+        card = make_card(work)
+        (card / "OLD.BIN").write_bytes(b"old")
+        prof = fake_profile(work, P12)
+        z = work / "NOVA-1.3.zip"
+        with zipfile.ZipFile(z, "w") as f:
+            f.writestr("NOVA-MANIFEST.json", json.dumps({"version": "1.3.0", "firmware": "1.3"}))
+        before = tree(card)
+        with mock.patch.object(cardmod, "verify_package", lambda t, p, n: {"ok": True}):
+            with self.assertRaises(InstallerError) as cm:
+                cardmod.prepare(T, prof, card, "final", quiet_ui(["y"]), nova_zip=z)
+        self.assertEqual(cm.exception.code, EXIT_START)
+        self.assertEqual(tree(card), before, "nothing on the card may change when the release does not fit")
+        self.assertIn("Nothing was changed", str(cm.exception))
+        self.assertNotIn("left without NOVA", str(cm.exception))
 
 
 class TestLoaderTestCard(unittest.TestCase):

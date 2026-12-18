@@ -5,10 +5,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 import helpers  # noqa: F401  (puts the installer dir on sys.path)
+from gx80inst import EXIT_ABORTED, InstallerError
+from gx80inst.engine import EngineUI
 
 INSTALLER = Path(helpers.__file__).resolve().parent.parent
 
@@ -197,8 +201,103 @@ class TestEngineStops(unittest.TestCase):
         done = msgs[-1]
         self.assertEqual(done["code"], 5)
         self.assertIn("Nothing was written", done["result"])
+        self.assertIn("SD card was prepared", done["result"], "the message must be truthful: the card was prepared")
         self.assertFalse([m for m in msgs if m["t"] == "prompt" and str(m.get("key", "")).startswith("update-")],
                          "the update screen must not appear after declining")
+
+
+class EngineWire:
+    """Stand-in stdout for EngineUI: records lines and can simulate a closed app pipe."""
+
+    def __init__(self):
+        self.lines, self.broken = [], False
+
+    def write(self, s):
+        if self.broken:
+            raise BrokenPipeError("pipe closed")
+        self.lines.append(s)
+        return len(s)
+
+    def flush(self):
+        if self.broken:
+            raise BrokenPipeError("pipe closed")
+
+
+class TestEngineUI(unittest.TestCase):
+    """The question/answer path without a subprocess: a broken pipe or a cancel must never leave a prompt hanging."""
+
+    def make_ui(self):
+        wire = EngineWire()
+        return EngineUI(None, out=wire), wire
+
+    @staticmethod
+    def in_thread(fn):
+        out = {}
+
+        def run():
+            try:
+                out["value"] = fn()
+            except BaseException as e:          # the test inspects what was raised
+                out["error"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t, out
+
+    def wait_for_prompt(self, wire, timeout=2.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if wire.lines:
+                return json.loads(wire.lines[-1])
+            time.sleep(0.01)
+        self.fail("no prompt was written")
+
+    def test_broken_pipe_during_a_prompt_aborts_instead_of_hanging(self):
+        ui, wire = self.make_ui()
+        wire.broken = True
+        t, out = self.in_thread(lambda: ui.ask_yes("Continue?"))
+        t.join(2.0)
+        self.assertFalse(t.is_alive(), "ask_yes hung on a broken pipe")
+        self.assertIsInstance(out.get("error"), InstallerError)
+        self.assertEqual(out["error"].code, EXIT_ABORTED)
+
+    def test_failed_send_between_prompts_is_remembered(self):
+        ui, wire = self.make_ui()
+        wire.broken = True
+        ui.send({"t": "say", "text": "hello"})
+        self.assertTrue(ui.cancelled)
+        t, out = self.in_thread(lambda: ui.ask_yes("Continue?"))
+        t.join(2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(out["error"].code, EXIT_ABORTED)
+
+    def test_cancel_while_waiting_for_an_answer(self):
+        ui, wire = self.make_ui()
+        t, out = self.in_thread(lambda: ui.ask_yes("Continue?"))
+        self.wait_for_prompt(wire)
+        ui.deliver({"t": "cancel"})
+        t.join(2.0)
+        self.assertFalse(t.is_alive(), "cancel did not wake the waiting prompt")
+        self.assertEqual(out["error"].code, EXIT_ABORTED)
+
+    def test_cancel_before_the_first_question(self):
+        ui, wire = self.make_ui()
+        ui.cancel()
+        with self.assertRaises(InstallerError) as cm:
+            ui.ask_yes("Continue?")
+        self.assertEqual(cm.exception.code, EXIT_ABORTED)
+        self.assertEqual(wire.lines, [])
+
+    def test_reply_must_match_the_current_prompt(self):
+        ui, wire = self.make_ui()
+        t, out = self.in_thread(lambda: ui.ask_yes("Continue?"))
+        prompt = self.wait_for_prompt(wire)
+        ui.deliver({"t": "reply", "id": "p999", "value": True})      # belongs to no prompt
+        time.sleep(0.1)
+        self.assertTrue(t.is_alive(), "a reply for another prompt must not be accepted")
+        ui.deliver({"t": "reply", "id": prompt["id"], "value": True})
+        t.join(2.0)
+        self.assertFalse(t.is_alive())
+        self.assertIs(out.get("value"), True)
 
 
 if __name__ == "__main__":

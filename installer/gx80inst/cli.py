@@ -102,8 +102,12 @@ def cmd_package(t, ui, a) -> int:
             for n in names:
                 out = package_path(prof, n)
                 if out.is_file() and not a.force:
-                    ui.say(f"  {n}: {out} exists (use --force to rebuild it)")
-                    continue
+                    try:
+                        verify_package(t, prof, n)
+                        ui.say(f"  {n}: {out} exists (use --force to rebuild it)")
+                        continue
+                    except InstallerError as e:
+                        ui.say(f"  {n}: the existing file failed its check ({e}); rebuilding it")
                 got = build_package(t, prof, n, out, ScriptRunner(ui, a.dry_run), ui, a.official, a.keep)
                 if got:
                     ui.say(f"  {n}: built {out}  SHA-256 {got}")
@@ -217,12 +221,14 @@ def cmd_wizard(t, ui, a) -> int:
     ui.box(["GX80 installer " + __version__,
             "Prepares a Lumix GX80 / GX85 / GX7 Mark II for NOVA. You need: the camera with a FULLY",
             "CHARGED battery, its USB cable, its SD card and a card reader on this computer."])
-    offer_udev_rule(ui)
-    if selftest(t, ui, quiet=True) != EXIT_OK:
+    demo = bool(getattr(a, "demo", False))
+    if not demo:
+        offer_udev_rule(ui)
+    if selftest(t, ui, quiet=True, demo=demo) != EXIT_OK:
         ui.result = "NOT DONE: this computer is not ready (see PROBLEM above). Nothing was changed."
         return EXIT_START
     nz = nova_zip_arg(a, ui)
-    if getattr(a, "demo", False):
+    if demo:
         ui.box(["DEMO: simulated camera and card. Nothing is read from or written to any device."])
         flow = Flow(t, ui, FakeCamera(t, getattr(a, "simulate", None) or "stock"), ScriptRunner(ui, True),
                     route=a.route, nova_zip=str(nz) if nz else None, demo=True, mode=getattr(a, "mode", None))
@@ -238,28 +244,32 @@ def cmd_wizard(t, ui, a) -> int:
     return code
 
 
-def selftest(t, ui, quiet: bool = False) -> int:
+def selftest(t, ui, quiet: bool = False, demo: bool = False) -> int:
     """Checks that need no camera: Python, libusb, USB permission, project files, firmware packages, key, the
-    decision logic on simulated cameras, and that logs and progress can be saved."""
+    decision logic on simulated cameras, and that logs and progress can be saved. In `demo` mode (a simulated
+    camera and card, nothing is opened) the host USB checks are skipped, so the demo works on any computer."""
     from .state import state_dir
     ui.title("Checking this computer (no camera needed)")
     probs, notes = [], []
     if sys.version_info < (3, 8):
         probs.append("Python 3.8 or newer is needed. Fix: install Python from python.org.")
-    lib = usbshim.libusb_available()
-    if not lib:
-        probs.append("The USB library (libusb) is missing. Fix: download the installer again (it carries its own "
-                     "copy); when running from source on Linux, install the package 'libusb-1.0'.")
-    sysname = platform.system()
-    if sysname == "Linux" and os.geteuid() != 0:
-        rules = Path("/etc/udev/rules.d")
-        ok = rules.is_dir() and any("2370" in p.read_text(errors="ignore") for p in rules.glob("*.rules"))
-        if not ok:
-            probs.append("USB permission for the camera is missing. Fix: run install-linux.sh and answer 'y' when "
-                         "it offers the USB rule.")
-    if sysname == "Windows":
-        notes.append("Windows: the camera's USB driver (WinUSB via Zadig) can only be checked with the camera "
-                     "connected; see the guide.")
+    if demo:
+        notes.append("demo mode: the USB library and permission checks are skipped (no camera is used)")
+    else:
+        lib = usbshim.libusb_available()
+        if not lib:
+            probs.append("The USB library (libusb) is missing. Fix: download the installer again (it carries its own "
+                         "copy); when running from source on Linux, install the package 'libusb-1.0'.")
+        sysname = platform.system()
+        if sysname == "Linux" and os.geteuid() != 0:
+            rules = Path("/etc/udev/rules.d")
+            ok = rules.is_dir() and any("2370" in p.read_text(errors="ignore") for p in rules.glob("*.rules"))
+            if not ok:
+                probs.append("USB permission for the camera is missing. Fix: run install-linux.sh and answer 'y' when "
+                             "it offers the USB rule.")
+        if sysname == "Windows":
+            notes.append("Windows: the camera's USB driver (WinUSB via Zadig) can only be checked with the camera "
+                         "connected; see the guide.")
     for s in paths.SCRIPTS:
         if not paths.script(s).is_file() and s not in ("rebuild",):
             probs.append(f"Project file {paths.SCRIPTS[s]} is missing. Fix: download the complete project folder.")

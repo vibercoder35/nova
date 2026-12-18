@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 from typing import Optional
@@ -61,9 +62,12 @@ def verify_package(t: Targets, prof: dict, name: str, data: Optional[bytes] = No
         problems.append(f"SHA-256 {digest} != expected {p['sha256']}")
     if data[:4] != UPD_MAGIC or data[0x0c:0x0c + len(MODEL_CODE)] != MODEL_CODE:
         problems.append("not a GX80 (MC262) update package")
-    crc = zlib.crc32(data[0x200:]) & 0xFFFFFFFF
-    if struct.unpack_from("<I", data, 0x40)[0] != crc:
-        problems.append("outer CRC32 does not match")
+    if len(data) >= 0x44:
+        crc = zlib.crc32(data[0x200:]) & 0xFFFFFFFF
+        if struct.unpack_from("<I", data, 0x40)[0] != crc:
+            problems.append("outer CRC32 does not match")
+    else:
+        problems.append("file is too short to be a GX80 update package")
     sig_ok = False
     if not problems:
         gs = _sign_module()
@@ -72,8 +76,9 @@ def verify_package(t: Targets, prof: dict, name: str, data: Optional[bytes] = No
             problems.append("signature does not verify with the project public key")
     if problems:
         raise InstallerError(f"package {path.name} failed verification: " + "; ".join(problems), EXIT_VERIFY)
+    header = struct.unpack_from("<H", data, 0x1c)[0] if len(data) >= 0x1e else 0
     return {"path": str(path), "sha256": digest, "size": len(data), "signature": "valid (project key)",
-            "header_version": f"0x{struct.unpack_from('<H', data, 0x1c)[0]:04x}"}
+            "header_version": f"0x{header:04x}"}
 
 
 # ---------------------------------------------------------------------------- key guard
@@ -186,6 +191,36 @@ def recipe_patches(t: Targets, prof: dict, name: str) -> dict:
     return out
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write `data` to `path` atomically: a temp file in the same folder, fsync, then os.replace. A crash or a
+    failed write never leaves a partial file under the final name, and never damages an existing one."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        try:                                   # make the rename itself durable where the OS supports it
+            if hasattr(os, "O_DIRECTORY"):
+                dfd = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def bump_header(prof: dict, data: bytearray) -> None:
     """Header version 1.20 -> 1.21 (two bytes; found by comparing the official file with the flashed packages).
     The camera's reported version is unaffected (it comes from program, research doc 03)."""
@@ -217,8 +252,7 @@ def build_package(t: Targets, prof: dict, name: str, out: Path, runner, ui, offi
     rebuilt = bytearray(rebuildmod.rebuild(firmware, patches, progress=lambda c: ui.say(f"  patched {c}")))
     bump_header(prof, rebuilt)
     signed = _sign_in_process(t, kp, bytes(rebuilt))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(signed)
+    atomic_write_bytes(out, signed)
     return sha_file(out)
 
 

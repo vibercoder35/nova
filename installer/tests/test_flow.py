@@ -1,9 +1,13 @@
 """The guided installation against a SIMULATED camera: both firmware versions, dry-run, confirmations, every
 'idiot-proof' situation (unplugged cable, closed window, second window, already installed, low battery, refused
 camera, failed preparation, unexpected update result), resume, the RAM-key step, and the one-line result."""
+import copy
+import hashlib
 import json
 import os
+import socket
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -190,6 +194,28 @@ class TestRealFlowSimulated(FlowBase):
             flow.install()
         self.assertEqual(cm.exception.code, EXIT_VERIFY)
 
+    def test_ram_key_failure_rc_1_reports_stop_message_and_exit_write(self):
+        cam = FakeCamera(T, "stock")
+        flow, ui, _ = self.real_flow(cam, self.happy(cam), ram_key_fn=lambda prof: 1)
+        with self.assertRaises(InstallerError) as cm:
+            flow.install()
+        self.assertEqual(cm.exception.code, EXIT_WRITE)
+        out = " ".join(ui.out.getvalue().split())          # the text UI wraps lines
+        self.assertIn("STOP: the preparation step failed", out)
+        self.assertIn("choose No, switch it off and take the battery out", out)
+
+    def test_declining_the_update_word_says_card_was_prepared_camera_untouched(self):
+        cam = FakeCamera(T, "stock")
+        flow, ui, _ = self.real_flow(cam, self.happy(cam, extra=lambda p: "no" if "Type UPDATE" in p else None),
+                                     ram_key_fn=lambda prof: self.fail("RAM key"))
+        with self.assertRaises(InstallerError) as cm:
+            flow.install()
+        self.assertEqual(cm.exception.code, EXIT_ABORTED)
+        msg = str(cm.exception)
+        self.assertIn("SD card was prepared", msg)
+        self.assertIn("Nothing was written to the camera", msg)
+        self.assertIn("(test: card flash:key)", ui.out.getvalue())
+
     def test_camera_not_offering_update_stops_safely(self):
         cam = FakeCamera(T, "stock")
         flow, ui, _ = self.real_flow(cam, self.happy(cam, extra=lambda p: "n" if "ask whether to update" in p else None),
@@ -251,11 +277,67 @@ class TestLock(unittest.TestCase):
         isolate_state()
         l = Lock()
         l.path.parent.mkdir(parents=True, exist_ok=True)
-        import socket
         l.path.write_text(json.dumps({"pid": 999999999, "host": socket.gethostname()}))
         l.acquire()
         self.assertTrue(l.held)
         l.release()
+
+    def test_empty_or_damaged_lock_file_never_blocks(self):
+        for content in ("", "{not json", "[]", "{\"pid\": \"x\"}"):
+            isolate_state()
+            l = Lock()
+            l.path.parent.mkdir(parents=True, exist_ok=True)
+            l.path.write_text(content)
+            l.acquire()
+            self.assertTrue(l.held, repr(content))
+            l.release()
+
+    def test_live_pid_from_an_older_installer_is_respected(self):
+        isolate_state()
+        l = Lock()
+        l.path.parent.mkdir(parents=True, exist_ok=True)
+        l.path.write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname()}))
+        with self.assertRaises(InstallerError) as cm:
+            Lock().acquire()
+        self.assertIn("already running", str(cm.exception))
+        l.path.write_text("")     # the live process is gone / the file is stale: now it works
+        n = Lock()
+        n.acquire()
+        self.assertTrue(n.held)
+        n.release()
+
+    def test_release_allows_the_next_instance(self):
+        isolate_state()
+        a = Lock()
+        a.acquire()
+        a.release()
+        a.release()               # harmless
+        b = Lock()
+        b.acquire()
+        self.assertTrue(b.held)
+        b.release()
+
+
+class TestNovaReleaseCheckedBeforeFlash(FlowBase):
+    def make_zip(self, manifest):
+        z = fresh("novazipflow") / "NOVA-x.zip"
+        with zipfile.ZipFile(z, "w") as f:
+            f.writestr("NOVA-MANIFEST.json", json.dumps(manifest))
+        return z
+
+    def test_wrong_firmware_release_stops_before_backup_card_or_flash(self):
+        cam = FakeCamera(T, "stock,fw=v1.3")
+        z = self.make_zip({"version": "1.0.0", "firmware": "1.2"})
+        flow, ui, _ = self.real_flow(cam, self.happy(cam), nova_zip=str(z))
+        flow.prepare_card = lambda prof, purpose: self.fail("the card must not be touched")
+        with self.assertRaises(InstallerError) as cm:
+            flow.install()
+        self.assertEqual(cm.exception.code, EXIT_START)
+        self.assertIn("Nothing was changed", str(cm.exception))
+        self.assertNotIn("left without NOVA", str(cm.exception))
+        self.assertEqual(cam.writes, [])
+        self.assertNotIn("(test: card", ui.out.getvalue())
+        self.assertNotIn("UPDATE", ui.out.getvalue())
 
 
 class TestRamKeyBuiltin(unittest.TestCase):
@@ -305,6 +387,73 @@ class TestRamKeyBuiltin(unittest.TestCase):
     def test_unexpected_block_writes_nothing(self):
         rc, writes, _ = self.run_with_block("other")
         self.assertEqual((rc, writes), (3, []))
+
+    def make_builtin_case(self, fail_on):
+        prof = copy.deepcopy(P12)
+        base, key_addr = 0x10000, 0x10020
+        before = bytes((i * 7 + 3) & 0xFF for i in range(1024))
+        custom = bytes.fromhex(T.public_key_le)
+        off = key_addr - base
+        want = before[:off] + custom + before[off + 64:]
+        prof["blocks"]["key"] = {"addr": hex(base), "official": sha(before), "custom": sha(want)}
+        prof["ram_key"] = {"tool": "builtin", "key_addr": hex(key_addr), "block": "key"}
+        img = bytearray(before)
+        writes = []
+
+        class Cam:
+            usb = object()
+
+            def __init__(self):
+                self.reads = self.opened = self.closed = 0
+
+            def open(self):
+                self.opened += 1
+                if fail_on == "open":
+                    raise InstallerError("camera not found", EXIT_START)
+
+            def close(self):
+                self.closed += 1
+
+            def read(self, addr, n):
+                self.reads += 1
+                if fail_on == "reread" and self.reads == 2:
+                    raise InstallerError("USB timeout on read-back", EXIT_START)
+                return bytes(img[addr - base:addr - base + n])
+
+        def write_word(usb, addr, value):
+            writes.append(addr)
+            o = addr - 0x80000000 - base
+            img[o:o + 2] = value.to_bytes(2, "little")
+        import types
+        return prof, writes, Cam(), types.SimpleNamespace(write_word=write_word)
+
+    def test_read_back_error_after_writes_returns_1_instead_of_escaping(self):
+        prof, writes, cam, fake = self.make_builtin_case("reread")
+        ui = quiet_ui([])
+        with mock.patch.dict("sys.modules", {"gx80_policy_probe": fake}):
+            rc = cammod.ram_key_apply_builtin(cam, T, prof, ui)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(writes), 32)
+        self.assertIn("USB error during the RAM key step", ui.out.getvalue())
+        self.assertGreaterEqual(cam.closed, 1)
+
+    def test_open_error_returns_1_instead_of_escaping(self):
+        prof, writes, cam, fake = self.make_builtin_case("open")
+        ui = quiet_ui([])
+        with mock.patch.dict("sys.modules", {"gx80_policy_probe": fake}):
+            rc = cammod.ram_key_apply_builtin(cam, T, prof, ui)
+        self.assertEqual((rc, writes), (1, []))
+        self.assertIn("USB error during the RAM key step", ui.out.getvalue())
+        self.assertGreaterEqual(cam.closed, 1)
+
+    def test_flow_ram_key_uses_builtin_and_returns_1_on_read_back_error(self):
+        prof, writes, cam, fake = self.make_builtin_case("reread")
+        ui = quiet_ui([])
+        flow = Flow(T, ui, cam, RecordingRunner(ui, dry_run=False), dry_run=False)
+        with mock.patch.dict("sys.modules", {"gx80_policy_probe": fake}):
+            rc = flow._ram_key(prof)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(writes), 32)
 
 
 if __name__ == "__main__":
@@ -614,6 +763,9 @@ class TestUninstall(FlowBase):
         return flow, ui
 
     def test_removes_nova_from_an_installed_camera(self):
+        from gx80inst.package import package_path
+        if not package_path(P12, P12["restore_package"]).is_file():
+            self.skipTest("the restore package is not built in this checkout (needs Panasonic's firmware)")
         cam = FakeCamera(T, "installed")
         order = []
         flow, ui = self.flow_for(cam, lambda p: self.answers(cam, order)(p))
@@ -660,3 +812,138 @@ class TestMissingPackage(FlowBase):
             with self.assertRaises(InstallerError) as cm:
                 flow.build_missing(P13, "key")
         self.assertIn("download the complete installer", str(cm.exception))
+
+    def _damaged_case(self, good=b"rebuilt package bytes", mismatch=False):
+        from gx80inst import flow as flowmod, package as pkgmod
+        work = fresh("missingpkg")
+        out = work / "key.bin"
+        out.write_bytes(b"damaged")
+        prof = copy.deepcopy(P12)
+        prof["packages"]["key"]["file"] = str(out)
+        prof["packages"]["key"]["sha256"] = hashlib.sha256(good).hexdigest()
+        ui = quiet_ui([])
+        flow = Flow(T, ui, FakeCamera(T, "stock"), RecordingRunner(ui, dry_run=False), dry_run=False)
+        calls = []
+
+        def verify(t, p, n):
+            if out.read_bytes() != good:
+                raise InstallerError(f"package {out.name} failed verification: SHA-256 differs", EXIT_VERIFY)
+            return {"ok": True}
+
+        def build(t, p, n, target, runner, ui_, official=None, keep=False):
+            calls.append((n, str(target)))
+            data = b"a different build" if mismatch else good
+            pkgmod.atomic_write_bytes(target, data)
+            return hashlib.sha256(data).hexdigest()
+
+        patches = [mock.patch.object(flowmod, "verify_package", verify),
+                   mock.patch.object(pkgmod, "rebuild_prerequisites", lambda: []),
+                   mock.patch.object(pkgmod, "build_package", build),
+                   mock.patch.object(flow, "_official_file", lambda p: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return flow, ui, out, calls
+
+    def test_damaged_existing_package_is_deleted_and_rebuilt(self):
+        flow, ui, out, calls = self._damaged_case()
+        flow.build_missing(self._prof(out, b"rebuilt package bytes"), "key")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out.read_bytes(), b"rebuilt package bytes")
+        self.assertIn("failed its check", ui.out.getvalue())
+
+    def test_rebuild_that_differs_from_expected_is_deleted_and_refused(self):
+        flow, ui, out, calls = self._damaged_case(mismatch=True)
+        with self.assertRaises(InstallerError) as cm:
+            flow.build_missing(self._prof(out, b"rebuilt package bytes"), "key")
+        self.assertEqual(cm.exception.code, EXIT_VERIFY)
+        self.assertFalse(out.exists())
+        self.assertEqual(len(calls), 1)
+
+    @staticmethod
+    def _prof(out, good):
+        prof = copy.deepcopy(P12)
+        prof["packages"]["key"]["file"] = str(out)
+        prof["packages"]["key"]["sha256"] = hashlib.sha256(good).hexdigest()
+        return prof
+
+
+class TestBackupValidation(unittest.TestCase):
+    """The calibration backup: an existing copy is trusted only when the .bin still matches the sidecar SHA-256."""
+
+    @staticmethod
+    def calibration():
+        data = bytearray((i * 37 + 11) & 0xFF for i in range(49152))
+        data[0xBD40:0xBD40 + 32] = b"Panasonic".ljust(32, b"\0")
+        data[0xBD40 + 32:0xBD40 + 48] = b"DMC-GX80".ljust(16, b"\0")
+        return bytes(data)
+
+    class Cam:
+        def __init__(self, data):
+            self.data, self.opened, self.closed = data, 0, 0
+
+        def open(self):
+            self.opened += 1
+
+        def close(self):
+            self.closed += 1
+
+        def read(self, addr, n):
+            assert addr == 0x49000, hex(addr)
+            return self.data[:n]
+
+    def run_backup(self, cam, work):
+        ui = quiet_ui([])
+        flow = Flow(T, ui, cam, RecordingRunner(ui, dry_run=False), dry_run=False)
+        flow.serial = "TESTCAM"
+        with mock.patch.dict(os.environ, {"GX80_BACKUPDIR": str(work)}):
+            flow.backup(P12)
+        return flow, ui
+
+    def test_quick_copy_writes_both_files_atomically(self):
+        work = fresh("backupval")
+        data = self.calibration()
+        cam = self.Cam(data)
+        flow, ui = self.run_backup(cam, work)
+        out = work / "TESTCAM"
+        self.assertEqual((out / "eep_area20.bin").read_bytes(), data)
+        meta = json.loads((out / "eep_area20.bin.json").read_text())
+        self.assertEqual(meta["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["eep_area20.bin", "eep_area20.bin.json"])
+        self.assertEqual(cam.opened, 1)
+        _, ui2 = self.run_backup(cam, work)
+        self.assertEqual(cam.opened, 1, "a valid existing copy must be reused")
+        self.assertIn("already exists", ui2.out.getvalue())
+
+    def test_missing_or_damaged_bin_redoes_the_backup(self):
+        work = fresh("backupval")
+        data = self.calibration()
+        cam = self.Cam(data)
+        self.run_backup(cam, work)
+        out = work / "TESTCAM"
+        (out / "eep_area20.bin").unlink()
+        _, ui = self.run_backup(cam, work)
+        self.assertEqual(cam.opened, 2)
+        self.assertTrue((out / "eep_area20.bin").is_file())
+        self.assertIn("incomplete or damaged", ui.out.getvalue())
+        (out / "eep_area20.bin").write_bytes(b"corrupted")
+        _, ui = self.run_backup(cam, work)
+        self.assertEqual(cam.opened, 3)
+        self.assertEqual((out / "eep_area20.bin").read_bytes(), data)
+        self.assertEqual(json.loads((out / "eep_area20.bin.json").read_text())["sha256"],
+                         hashlib.sha256(data).hexdigest())
+        self.assertIn("incomplete or damaged", ui.out.getvalue())
+
+    def test_write_error_becomes_a_clear_installer_error(self):
+        work = fresh("backupval")
+        cam = self.Cam(self.calibration())
+        ui = quiet_ui([])
+        flow = Flow(T, ui, cam, RecordingRunner(ui, dry_run=False), dry_run=False)
+        flow.serial = "TESTCAM"
+        with mock.patch.dict(os.environ, {"GX80_BACKUPDIR": str(work)}), \
+                mock.patch("gx80inst.flow.atomic_write_bytes", side_effect=OSError("disk full")):
+            with self.assertRaises(InstallerError) as cm:
+                flow.backup(P12)
+        self.assertEqual(cm.exception.code, EXIT_WRITE)
+        self.assertIn("could not be saved", str(cm.exception))
+        self.assertFalse((work / "TESTCAM" / "eep_area20.bin").exists())

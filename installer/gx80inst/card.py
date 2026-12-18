@@ -317,7 +317,10 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
       * everything is flushed to the device (sync);
       * Linux: the card is unmounted, mounted again and the files are CHECKED again from what really is on it, then
         it is unmounted and the reader powered off. This is the only check that proves the data is on the card;
-      * macOS / Windows: flushed and ejected as far as the system allows (not yet tested there)."""
+      * macOS: the volume is unmounted, mounted again and the files are CHECKED again, then ejected; "ejected" is
+        returned only after that check passed; otherwise "synced";
+      * Windows: flushed and the eject verb is tried, but the files cannot be read back after the drive letter is
+        gone, so this returns "synced" (never a false "checked again / ejected" claim)."""
     import platform
     import re
     import shutil
@@ -350,6 +353,7 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
             if out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])[0] == 0:
                 rc, text = out(["udisksctl", "mount", "-b", src, "--no-user-interaction"])
                 m = re.search(r" at (.+?)\.?$", text) if rc == 0 else None
+                verified = False
                 if m:
                     again = Path(m.group(1))
                     probs = verify_card_files(again, expected)
@@ -360,15 +364,36 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
                                              + "; ".join(probs) + ". Do not use this card for the update; run this "
                                              "step again (or try another card).", EXIT_WRITE)
                     ui.say("  checked again after unmounting and mounting the card: all files are on it")
+                    verified = True
                     out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])
                 else:
                     ui.say("  (the card could not be mounted again to check it; it was flushed when unmounted)")
                 if parent:
                     out(["udisksctl", "power-off", "-b", parent, "--no-user-interaction"])
-                return "ejected"
+                return "ejected" if verified else "synced"
         return "synced"
     if system == "Darwin":
-        return "ejected" if out(["diskutil", "eject", str(card)])[0] == 0 else "synced"
+        rc, info = out(["diskutil", "info", str(card)])
+        m = re.search(r"Device Node:\s+(\S+)", info) if rc == 0 else None
+        if not m:
+            out(["diskutil", "eject", str(card)])       # cannot find the device to remount and check: best effort
+            return "synced"
+        dev = m.group(1)
+        if out(["diskutil", "unmount", dev])[0] != 0:   # busy or not a removable volume: do not unplug it
+            return "synced"
+        if out(["diskutil", "mount", dev])[0] != 0:
+            ui.say("  (the card could not be mounted again to check it; it was flushed when unmounted)")
+            out(["diskutil", "eject", dev])
+            return "synced"
+        probs = verify_card_files(card, expected)
+        if nova:
+            probs += _nova_status_problems(card, _nova_card())
+        if probs:
+            raise InstallerError("After flushing the card, what is on it is not what was written: "
+                                 + "; ".join(probs) + ". Do not use this card for the update; run this "
+                                 "step again (or try another card).", EXIT_WRITE)
+        ui.say("  checked again after unmounting and mounting the card: all files are on it")
+        return "ejected" if out(["diskutil", "eject", dev])[0] == 0 else "synced"
     if system == "Windows":
         import time
         drive = (str(card)[:2] if len(str(card)) >= 2 and str(card)[1] == ":" else "")
@@ -378,9 +403,9 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
                 timeout=30)
             for _ in range(10):
                 if not os.path.isdir(drive + "\\"):
-                    return "ejected"
+                    break
                 time.sleep(0.5)
-    return "synced"
+        return "synced"                       # not re-read after eject: never claim it was checked again
 
 
 def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool = False, force: bool = False,
@@ -389,6 +414,8 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
     LAST_SETTLE = ""
     nc = _nova_card()
     card = Path(card)
+    if purpose == "final" and nova_zip:
+        nova_release_matches(prof, nova_zip)        # before anything on the card is moved or written
     writes, _ = plan_files(t, prof, purpose)
     need0 = sum((src.stat().st_size if isinstance(src, Path) else len(src)) for _, _, src, _, _ in writes)
     probs = check_ready(card, need0) if not dry_run else ([] if has_dcim(card) or force else
@@ -464,7 +491,6 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
                              "switch?) and run this step again.", EXIT_WRITE) from None
 
     if purpose == "final" and nova_zip:
-        nova_release_matches(prof, nova_zip)
         import contextlib
         import io
         buf = io.StringIO()
@@ -499,7 +525,7 @@ def nova_release_matches(prof: dict, nova_zip: Path) -> None:
     if prof["label"] not in fws:
         raise InstallerError(f"This NOVA release ({m.get('version', '?')}) is built for camera firmware {fw}, but "
                              f"the camera has firmware {prof['label']}. Fix: download the NOVA release for firmware "
-                             f"{prof['label']}. The card was left without NOVA.", EXIT_START)
+                             f"{prof['label']}, then start the installer again. Nothing was changed.", EXIT_START)
 
 
 def check_card(t: Targets, prof: dict, card: Path, purpose: str, ui) -> int:

@@ -198,8 +198,10 @@ installer again for updates. Details: [docs/using-nova.md#updating](docs/using-n
 Download **[NOVA 1.0.0](https://github.com/frxncyyy/nova/releases/tag/v1.0.0)** from the
 [Releases page](https://github.com/frxncyyy/nova/releases): `NOVA-1.0.0.zip` (NOVA itself, for updates), the
 **NOVA Installer** for your computer (`NOVA-Installer-1.0.0-windows-x64.zip`, `…-macos-arm64.zip` for Apple Silicon,
-`…-macos-x64.zip` for Intel Macs, `…-linux-x64.tar.gz`) and the standalone **NOVA Webcam** app
-(`NOVA-Webcam-1.0.0-…`), each with its SHA-256 in `NOVA-1.0.0.zip.sha256`, `SHA256SUMS` and `SHA256SUMS-webcam`.
+`…-macos-x64.zip` for Intel Macs, `…-linux-x64.tar.gz`), the standalone **NOVA Webcam** app
+(`NOVA-Webcam-1.0.0-…`) and the optional card helper
+[`nova_card.py`](tools/release/nova_card.py) (standard Python; checks or copies a release onto the SD card).
+The archives have their SHA-256 in `NOVA-1.0.0.zip.sha256`, `SHA256SUMS` and `SHA256SUMS-webcam`.
 
 ## Safety and limitations
 
@@ -300,7 +302,7 @@ developer/   NOVA source code, generators, simulator, tests, developer docs
 installer/   the installer's engine (Python, standard library only) and the project files it carries
 app/         the native installer app (Windows, macOS, Linux; C# / Avalonia)
 webcam/      the native NOVA Webcam app and its Python engine (GPL-2.0)
-tools/       release packaging, installer / webcam build scripts, card helper, webcam CLI
+tools/       release packaging, installer / webcam build scripts, card helper
 site/        the project website (GitHub Pages)
 ```
 

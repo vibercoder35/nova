@@ -36,7 +36,10 @@ public sealed class EngineClient : IDisposable
     private readonly object _writeLock = new();
     public event Action<EngineMessage>? Message;
     public event Action<int, string>? Exited;      // exit code, last stderr text
-    public bool Running => _proc is { HasExited: false };
+    public bool Running
+    {
+        get { try { return _proc is { HasExited: false }; } catch (Exception) { return false; } }
+    }
 
     /// <summary>How the engine is started. Order: GX80_ENGINE_CMD (development), the bundled engine next to the
     /// app, then the development tree (python + the installer folder).</summary>
@@ -78,13 +81,21 @@ public sealed class EngineClient : IDisposable
             var inst = Path.Combine(d.FullName, "installer");
             if (File.Exists(Path.Combine(inst, "gx80inst", "__main__.py")))
             {
-                var py = FindPython(Path.Combine(d.FullName, ".."));
+                var py = FindPython(d.FullName);
                 var a = new List<string> { "-W", "ignore", "-m", "gx80inst" };
                 a.AddRange(extra);
                 return (py, a, inst);
             }
         }
         throw new FileNotFoundException("The installer engine was not found next to the application.");
+    }
+
+    /// <summary>True when the engine folder is the packaged layout: it carries its own Python runtime next to
+    /// gx80inst/ and project/. A development checkout (installer/) has no bundled python/ folder.</summary>
+    private static bool IsBundled(string engineDir)
+    {
+        var pyRel = OperatingSystem.IsWindows() ? Path.Combine("python", "python.exe") : Path.Combine("python", "bin", "python3");
+        return File.Exists(Path.Combine(engineDir, pyRel)) && Directory.Exists(Path.Combine(engineDir, "project"));
     }
 
     private static string FindPython(string repoRoot)
@@ -127,11 +138,11 @@ public sealed class EngineClient : IDisposable
         psi.Environment["PYTHONUTF8"] = "1";
         psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
         psi.Environment["PYTHONNOUSERSITE"] = "1";
-        if (Environment.GetEnvironmentVariable("GX80_DATADIR") == null)
+        if (Environment.GetEnvironmentVariable("GX80_DATADIR") == null && IsBundled(wd))
         {
-            // an installed app writes only to the user's own folder (logs, calibration copy, built packages)
-            if (File.Exists(Path.Combine(wd, "gx80inst", "__main__.py")) && Directory.Exists(Path.Combine(wd, "project")))
-                psi.Environment["GX80_DATADIR"] = DataDir();
+            // an installed app writes only to the user's own folder (logs, calibration copy, built packages);
+            // a development run from the source tree keeps its files under the checkout
+            psi.Environment["GX80_DATADIR"] = DataDir();
         }
         _proc = Process.Start(psi) ?? throw new InvalidOperationException("The engine could not be started.");
         var stderr = new StringBuilder();
@@ -150,9 +161,13 @@ public sealed class EngineClient : IDisposable
                     {
                         using var doc = JsonDocument.Parse(line);
                         var root = doc.RootElement.Clone();
-                        Message?.Invoke(new EngineMessage(root.GetProperty("t").GetString() ?? "", root));
+                        if (!root.TryGetProperty("t", out var tv) || tv.ValueKind != JsonValueKind.String) continue;
+                        var handler = Message;
+                        if (handler == null) continue;
+                        try { handler(new EngineMessage(tv.GetString() ?? "", root)); }
+                        catch (Exception) { /* a faulty handler must not stop the reader */ }
                     }
-                    catch (JsonException) { /* not protocol: ignore */ }
+                    catch (Exception) { /* not protocol: ignore this line */ }
                 }
             }
             catch (Exception) { /* pipe closed */ }
@@ -164,11 +179,17 @@ public sealed class EngineClient : IDisposable
 
     private void Send(object o)
     {
-        if (_proc is not { HasExited: false }) return;
         var line = JsonSerializer.Serialize(o);
         lock (_writeLock)
         {
-            try { _proc.StandardInput.WriteLine(line); _proc.StandardInput.Flush(); } catch (IOException) { }
+            var p = _proc;
+            try
+            {
+                if (p is not { HasExited: false }) return;
+                p.StandardInput.WriteLine(line);
+                p.StandardInput.Flush();
+            }
+            catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { }
         }
     }
 

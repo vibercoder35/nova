@@ -140,7 +140,7 @@ int cube_convert(const char *path, u8 *table, int clip, void *work, u32 work_len
     g_lift = (clip & CUBE_VLOG_LIFT) != 0; clip &= 1;
     u8 *w = (u8 *)work; char *line = (char *)w; u8 *chunk = w + LINE_MAX; u8 *b0 = chunk + CHUNK;
     i16 *planes = (i16 *)(void *)(b0 + 732);       /* 256+2048+732 = 3036, 4-aligned */
-    geo g; int ll = 0, rc = CUBE_OK, ri = 0, gi = 0, bi = 0, started = 0, ok;
+    geo g; int ll = 0, rc = CUBE_OK, ri = 0, gi = 0, bi = 0, started = 0, ok, toolong = 0;
     u32 count = 0, total = 0, plane_vals = 0;
     if (title) title[0] = 0;
     if (work_len < CUBE_WORK_NEED(2)) return CUBE_E_WORK;
@@ -163,8 +163,9 @@ int cube_convert(const char *path, u8 *table, int clip, void *work, u32 work_len
         if (got == 0) { eof = 1; chunk[0] = '\n'; got = 1; }            /* flush a last line without newline */
         for (int k = 0; k < got && rc == CUBE_OK; k++) {
             int ch = chunk[k];
-            if (ch != '\n' && ch != '\r') { if (ll < LINE_MAX - 1) line[ll++] = (char)ch; continue; }
+            if (ch != '\n' && ch != '\r') { if (ll < LINE_MAX - 1) line[ll++] = (char)ch; else toolong = 1; continue; }
             line[ll] = 0; ll = 0;
+            if (toolong) { toolong = 0; rc = CUBE_E_LINE; break; }   /* never accept a truncated (long) line as data */
             const char *s = line; while (is_sp((u8)*s)) s++;
             if (!*s || *s == '#') continue;
             if ((*s >= '0' && *s <= '9') || *s == '-' || *s == '+' || *s == '.') {          /* data line */
@@ -174,7 +175,11 @@ int cube_convert(const char *path, u8 *table, int clip, void *work, u32 work_len
                 if (!started) {
                     if (!g.n) { rc = CUBE_E_NOSIZE; break; }
                     if (work_len < CUBE_WORK_NEED(g.n)) { rc = CUBE_E_WORK; break; }
-                    for (int c = 0; c < 3; c++) { if (g.dmax[c] <= g.dmin[c]) rc = CUBE_E_DOMAIN; g.den[c] = (u32)(g.dmax[c] - g.dmin[c]) * 255u; }
+                    for (int c = 0; c < 3; c++) {
+                        s64 diff = (s64)g.dmax[c] - (s64)g.dmin[c];      /* 64-bit: the Q16 bounds can be +-2^31, int subtract would overflow */
+                        if (diff <= 0 || (u64)diff * 255u > 0xffffffffu) { rc = CUBE_E_DOMAIN; break; }
+                        g.den[c] = (u32)diff * 255u;                     /* fits 32 bits: checked just above */
+                    }
                     if (rc) break;
                     for (int i = 0; i < NODES; i++) {                  /* lower B index of every output node */
                         int rgb[3], rgbc[3], i0[3]; u32 f[3]; node_rgb(i, rgb);

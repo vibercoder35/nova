@@ -135,17 +135,29 @@ def collect(build_dirs: list[Path], include_luts: bool = False, extras: list[Pat
     if dispatcher and out["GX80LDR.BIN"].stat().st_size > DISPATCHER_MAX:
         raise ReleaseError(f"GX80LDR.BIN is {out['GX80LDR.BIN'].stat().st_size} bytes: with NOVA12.BIN / NOVA13.BIN "
                            f"it must be the card dispatcher (at most {DISPATCHER_MAX} bytes), not a NOVA payload")
+    reserved = {MANIFEST_NAME.upper(), README_NAME.upper()}
     for extra in extras or []:
         if not extra.is_file():
             raise ReleaseError(f"extra file not found: {extra}")
-        out[extra.name.upper()] = extra
+        key = extra.name.upper()
+        if key in reserved:
+            raise ReleaseError(f"extra file {extra} would replace the release's own {key}; pick another name")
+        if key in out:
+            raise ReleaseError(f"extra file {extra} would replace {out[key]} (both are {key}); pass only one of them")
+        out[key] = extra
     if include_luts:
         for d in build_dirs:
             luts = d / "LUTS"
             if luts.is_dir():
                 for p in sorted(luts.iterdir()):
                     if p.is_file():
-                        out.setdefault("LUTS/" + p.name.upper(), p)
+                        key = "LUTS/" + p.name.upper()
+                        if key in out:
+                            if sha256_bytes(out[key].read_bytes()) != sha256_bytes(p.read_bytes()):
+                                raise ReleaseError(f"two different LUT files map to the same card name {key}: "
+                                                   f"{out[key]} and {p}")
+                            continue
+                        out[key] = p
     for card_path in out:
         base = card_path.rsplit("/", 1)[-1]
         if USER_STATE_RE.match(base):
@@ -160,10 +172,18 @@ def collect(build_dirs: list[Path], include_luts: bool = False, extras: list[Pat
 def default_build_date(sources: list[Path]) -> str:
     sde = os.environ.get("SOURCE_DATE_EPOCH")
     if sde:
-        ts = int(sde)
+        try:
+            ts = int(sde)
+        except ValueError:
+            raise ReleaseError(f"SOURCE_DATE_EPOCH {sde!r} is not a whole number of seconds") from None
     else:
         ts = int(max(p.stat().st_mtime for p in sources))
-    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        if ts < 0:
+            raise ValueError("must not be negative")
+        return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError) as e:
+        raise ReleaseError(f"build date (SOURCE_DATE_EPOCH {ts}) is out of range: {e}") from None
 
 
 def check_build_date(s: str) -> str:
@@ -174,7 +194,10 @@ def check_build_date(s: str) -> str:
     return s
 
 
-def readme_text(version: str, build_date: str, api_level: int) -> str:
+def readme_text(version: str, build_date: str, api_level: int, dual_firmware: bool = True) -> str:
+    firmware_line = ("  Firmware 1.2 and 1.3: GX80LDR.BIN starts NOVA12.BIN or NOVA13.BIN to match."
+                     if dual_firmware else
+                     "  Built for camera firmware 1.2 (single-file layout: GX80LDR.BIN is NOVA itself).")
     lines = [
         f"NOVA {version} for the Panasonic Lumix DMC-GX80",
         f"Build date: {build_date}    Required loader API level: {api_level}",
@@ -182,8 +205,9 @@ def readme_text(version: str, build_date: str, api_level: int) -> str:
         "Unofficial community modification. No warranty. Not affiliated with Panasonic.",
         "",
         "INSTALL / UPDATE",
-        "  Your camera must already be prepared for NOVA (see INSTALL-FIRST-TIME.md).",
-        "  Firmware 1.2 and 1.3: GX80LDR.BIN starts NOVA12.BIN or NOVA13.BIN to match.",
+        "  Your camera must already be prepared for NOVA (first-time installation guide:",
+        "  https://github.com/frxncyyy/nova/blob/main/docs/installation-first-time.md).",
+        firmware_line,
         "  1. Copy everything in this archive to the ROOT of the SD card",
         "     (GX80LDR.BIN must end up next to the DCIM folder, not inside a subfolder).",
         "     Replace existing files when asked. Your NOVA.CFG and LUTS folder are not",
@@ -197,7 +221,7 @@ def readme_text(version: str, build_date: str, api_level: int) -> str:
         "  NOVA never writes to the camera's internal memory.",
         "",
         "Every file's SHA-256 is listed in " + MANIFEST_NAME + ".",
-        "Full guide: README.md in the NOVA project.",
+        "Full guide and docs: the NOVA project, https://github.com/frxncyyy/nova (README.md, docs/).",
         "",
     ]
     return "\r\n".join(lines)
@@ -236,6 +260,22 @@ def write_zip(entries: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write to a temporary file next to `path`, flush it to disk, then rename it into place."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def make_release(build_dirs: list[Path], version: str, out_dir: Path, api_level: int = DEFAULT_API_LEVEL,
                  build_date: str | None = None, include_luts: bool = False,
                  extras: list[Path] | None = None) -> tuple[Path, str, dict]:
@@ -245,7 +285,8 @@ def make_release(build_dirs: list[Path], version: str, out_dir: Path, api_level:
     sources = collect([Path(d) for d in build_dirs], include_luts, extras)
     data = {p: src.read_bytes() for p, src in sources.items()}
     build_date = check_build_date(build_date) if build_date else default_build_date(list(sources.values()))
-    data[README_NAME] = readme_text(version, build_date, api_level).encode("utf-8")
+    dual = "NOVA12.BIN" in data and "NOVA13.BIN" in data
+    data[README_NAME] = readme_text(version, build_date, api_level, dual).encode("utf-8")
     manifest = build_manifest(data, version, build_date, api_level)
     entries = dict(data)
     entries[MANIFEST_NAME] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -253,8 +294,8 @@ def make_release(build_dirs: list[Path], version: str, out_dir: Path, api_level:
     digest = sha256_bytes(blob)
     out_dir.mkdir(parents=True, exist_ok=True)
     zpath = out_dir / f"NOVA-{version}.zip"
-    zpath.write_bytes(blob)
-    (out_dir / (zpath.name + ".sha256")).write_text(f"{digest}  {zpath.name}\n", encoding="ascii")
+    _atomic_write(zpath, blob)
+    _atomic_write(out_dir / (zpath.name + ".sha256"), f"{digest}  {zpath.name}\n".encode("ascii"))
     return zpath, digest, manifest
 
 

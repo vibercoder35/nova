@@ -19,9 +19,11 @@ cd "$(dirname "$0")"; BASE=${1:-0x80c000}; SDK=${SDK:-sdk}
 FW=${FW:-12}
 if [ "$FW" = 13 ] && [ -z "$NOVA_GEN13" ]; then
   PY=${PY:-python3}
-  $PY tools/mksites.py . > src/unhook_tab.inc.new 2>/dev/null && mv src/unhook_tab.inc.new src/unhook_tab.inc || { echo "mksites refused"; rm -f src/unhook_tab.inc.new; exit 2; }
-  mkdir -p out/v13 out/v13/test
+  mkdir -p out/v13/gen out/v13/test
+  # generated out of the source tree (out/gen, found through -Iout/gen by unhook.h's #include <unhook_tab.inc>)
+  $PY tools/mksites.py . > out/v13/gen/unhook_tab.inc.new 2>/dev/null && mv out/v13/gen/unhook_tab.inc.new out/v13/gen/unhook_tab.inc || { echo "mksites refused"; rm -f out/v13/gen/unhook_tab.inc.new; exit 2; }
   $PY tools/port13/mkv13.py "$PWD" "$PWD/out/v13/tree" || { echo "FW=13: mkv13 refused (unverified address / literal): NO v1.3 BUILD"; exit 2; }
+  mkdir -p out/v13/tree/out/gen && cp out/v13/gen/unhook_tab.inc out/v13/tree/out/gen/unhook_tab.inc
   ( cd out/v13/tree && NOVA_GEN13=1 FW=13 SDK=sdk13 sh build.sh "$@" )
   for f in NOVA.BIN GX80LDR_nova.BIN nova.sym nova_payload.sym nova.elf novap.elf; do
     [ -f out/v13/tree/out/$f ] && cp out/v13/tree/out/$f out/v13/; [ -f out/v13/tree/out/test/$f ] && cp out/v13/tree/out/test/$f out/v13/test/; done
@@ -29,13 +31,20 @@ if [ "$FW" = 13 ] && [ -z "$NOVA_GEN13" ]; then
   echo "FW=13: out/v13/ (release) and out/v13/test (test flavour); rewrite log out/v13/V13_REWRITE.tsv"
   exit 0
 fi
-# warm-restart unhook table (both firmware versions) generated from the sources when decrypted firmware images are present
-if [ -z "$NOVA_GEN13" ] && [ -f "${GX80_ROOT:-..}/decrypted_v12/program.plaintext.bin" ] && [ -f "${GX80_ROOT:-..}/decrypted_v13/program.plaintext.bin" ]; then
-  PY=${PY:-python3}
-  $PY tools/mksites.py . > src/unhook_tab.inc.new 2>/dev/null || { echo "mksites refused: see $PY tools/mksites.py ."; rm -f src/unhook_tab.inc.new; exit 2; }
-  mv src/unhook_tab.inc.new src/unhook_tab.inc; fi
+# warm-restart unhook table (both firmware versions) generated from the sources when decrypted firmware images are present;
+# without them the committed src copy is used, so a stale generated table from an earlier run must not stay in out/gen
+if [ -z "$NOVA_GEN13" ]; then
+  if [ -f "${GX80_ROOT:-..}/decrypted_v12/program.plaintext.bin" ] && [ -f "${GX80_ROOT:-..}/decrypted_v13/program.plaintext.bin" ]; then
+    PY=${PY:-python3}
+    mkdir -p out/gen
+    $PY tools/mksites.py . > out/gen/unhook_tab.inc.new 2>/dev/null || { echo "mksites refused: see $PY tools/mksites.py ."; rm -f out/gen/unhook_tab.inc.new; exit 2; }
+    mv out/gen/unhook_tab.inc.new out/gen/unhook_tab.inc
+  else
+    rm -f out/gen/unhook_tab.inc
+  fi
+fi
 FWDEF="-DNOVA_FW=$FW"; mkdir -p out out/test
-CF="--target=armv7a-none-eabi -mthumb -mcpu=cortex-a7 -mfloat-abi=soft -O3 -ffreestanding -fno-builtin -nostdlib -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-pic -mno-unaligned-access -ffunction-sections -fdata-sections -I$SDK -Isrc -Wall -Wno-misleading-indentation -Wno-parentheses -Wno-unused-function $FWDEF"
+CF="--target=armv7a-none-eabi -mthumb -mcpu=cortex-a7 -mfloat-abi=soft -O3 -ffreestanding -fno-builtin -nostdlib -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-pic -mno-unaligned-access -ffunction-sections -fdata-sections -I$SDK -Iout/gen -Isrc -Wall -Wno-misleading-indentation -Wno-parentheses -Wno-unused-function $FWDEF"
 # S9 (build 3): the S9-style menu (s9menu + natmenu, built -Os) is always in; theme2 keeps its full 120 KiB pool in FAR.
 # S9=0 builds without it (+ -DNOVA_NO_S9 no-op stubs), for comparison only.
 S9=${S9:-1}; LIST="fw gfx menu pages feat looks assets lut3d native theme2 opengate cube ui can filmdb pstyle hud disp ovl lutc grain g9grain monograin expo usbcam g9menu g9_ae g9_night g9_camset g9_afscope g9_fnx g9_rating g9_folder i18n"
@@ -45,8 +54,15 @@ TESTSYMS="menu_test_screen menu_test_sel menu_test_select menu_test_row_y s9_tes
 one() {   # $1 = flavour (release|test), $2 = output dir
   T=$(mktemp -d -p .); FX=""; LU=""
   if [ "$1" = test ]; then FX="-DNOVA_TEST"; for s in $TESTSYMS; do LU="$LU -u $s"; done; fi
+  PIDS=""
   for f in $LIST; do X=""; if [ "$S9" = 1 ]; then case $f in s9menu|natmenu) X="-Os";; esac; else case $f in fw|menu|pages|feat) X="-DNOVA_NO_S9";; esac; fi
-    [ -f src/$f.c ] && clang $CF $FX $X -c src/$f.c -o $T/$f.o & done; wait
+    if [ -f src/$f.c ]; then
+      clang $CF $FX $X -c src/$f.c -o $T/$f.o &
+      PIDS="$PIDS $!"
+    fi
+  done
+  BAD=0; for p in $PIDS; do wait "$p" || BAD=1; done
+  if [ "$BAD" != 0 ]; then echo "compile failed ($1)"; rm -rf "$T"; exit 1; fi
   clang $CF $FX -c src/tramp.S -o $T/tramp.o
   ld.lld -T nova.ld --defsym=NOVA_BASE=$BASE --gc-sections $LU $T/*.o -o $T/nova.elf
   llvm-objcopy -O binary $T/nova.elf $2/NOVA.BIN; llvm-nm $T/nova.elf | sort > $2/nova.sym

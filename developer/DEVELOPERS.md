@@ -51,7 +51,6 @@ developer/
 installer/            installer engine (Python, standard library only), project files, tests: see INSTALLER.md
 app/                  native installer app (C# / Avalonia 11, .NET 8; Windows, macOS, Linux)
 tools/release/        make_release.py, build_installers.py, nova_card.py, test_dist.py, RELEASING.md, CHANGELOG.md
-tools/webcam/         gx80cam.py: PC side of the USB webcam
 docs/                 user guide and images
 site/                 static project website (GitHub Pages)
 ```
@@ -62,7 +61,7 @@ Everything in `developer/` is run **from `developer/`**.
 
 | For | You need |
 |---|---|
-| building NOVA | `clang`, `ld.lld`, `llvm-objcopy`, `llvm-nm` (LLVM 15 or newer; target `armv7a-none-eabi`), `sh` |
+| building NOVA | `clang`, `ld.lld`, `llvm-objcopy`, `llvm-nm` (tested with clang/LLD **22.1.8**; target `armv7a-none-eabi`), `sh` |
 | the PC simulator | a C compiler (`cc`), Python 3 with **Pillow** for the screenshot scripts |
 | generators | Python 3 with **Pillow** and **numpy**; Noto Sans and Material Symbols fonts for `gen/mkassets.py` (paths at its top) |
 | emulator tests | Python 3 with **unicorn** (2.x), **capstone**, **numpy**, **Pillow**, and a [firmware workspace](#61-the-firmware-workspace-bring-your-own) |
@@ -87,7 +86,11 @@ Output (`developer/out/`, ignored by git):
 | `nova.sym`, `nova_payload.sym` | symbol tables |
 | `test/…` | the same with `-DNOVA_TEST`: emulator entry points kept, screenshot tool in the menu |
 
-The build prints the image end (`_end`); it **must stay below `0x910000`**. Options:
+The build prints the image end (`_end`); it **must stay below `0x90a800`** (the warm-restart journal of `src/unhook.h`
+starts there `0x90a800..0x90ff00`). The linker script `nova.ld` asserts this limit for both flavours; `0x910000` is the
+older, looser limit (the PC tools' scratch area starts there). The build was tested with **clang 22.1.8** (current outputs:
+release `_end` `0x908e00`, test `_end` `0x90a400`). Clang 18.1.3 makes a larger image and already fails the `0x90a800`
+assert on the unmodified baseline, so use clang 22.1.8 or a newer version. Options:
 
 | Variable | Effect |
 |---|---|
@@ -265,7 +268,8 @@ defaults. Video modes are re-applied through the same precondition checks as a m
 
 ### 5.9 Memory
 
-NOVA's image and BSS live between 0x80c000 (payload: 0x800000) and **0x910000**; a NOLOAD `FAR` region
+NOVA's image and BSS live between 0x80c000 (payload: 0x800000) and **0x90a800** (the warm-restart journal starts there;
+the old limit 0x910000 is the PC tools' scratch area); a NOLOAD `FAR` region
 0x7dd300..0x800000 (free tail of the firmware image) holds the theme pool and LUT work tables. The 4 extra film-label
 slots are leased from a firmware memory pool only while the menu is open; the webcam ring lives in the R1 arena.
 Details and history: [docs/ENGINEERING-NOTES.md](docs/ENGINEERING-NOTES.md).
@@ -299,7 +303,9 @@ are git-ignored there. `emu.py` and the tests look in `GX80_ROOT` first, then wa
 |---|---|---|---|
 | `python3 test/lut/compose_check.py` | LUT maths of `lutc.c` against a float reference | numpy, `out/NOVALUTS.BIN` | seconds |
 | `python3 test/lut/vlog_check.py` | V-Log base composition of `cube.c` | numpy | seconds |
-| `cd ../tools/release && python3 -m unittest` | release archive and card helper | – | seconds |
+| `cd ../tools/release && python3 -m unittest` | release archive, card helper, website and user-doc checks | – | seconds |
+| `cd ../webcam/tests && python3 -m unittest discover -s . -t .` | NOVA Webcam engine and protocol tests (need numpy + Pillow; those tests skip cleanly without them) | numpy, Pillow | seconds |
+| `python3 test/host/test_firmware_fixes.py` | host tests of the on-camera C fixes: NOVA.CFG number parsing, `.cube` parser (domains, long lines, work size), `NOVALANG.BIN` validation (with ASan/UBSan when available), USB webcam stall/slot logic, `build.sh` compile-failure handling | `cc` | seconds |
 | `cd ../installer/tests && python3 -m unittest discover -s . -t .` | installer engine: flow, protocol, card handling, Remove NOVA, codec (simulated camera; 150+ tests) | Panasonic's firmware / workspace for the package tests (`GX80_REPO`), otherwise those skip | ~1½ min |
 | `sh test/hud/build.sh && python3 test/hud/emu_hud.py` | the HUD compositor alone | workspace | minutes |
 | `python3 test/boot/emu_boot.py [--bin]` | SD-boot start-up, crash-loop breaker, safe start, autosave, indicator, languages | workspace | minutes |

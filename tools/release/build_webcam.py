@@ -15,7 +15,6 @@ and SHA256SUMS-webcam.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import re
 import shutil
@@ -217,6 +216,13 @@ def package(key: str, ver: str) -> Path:
     return dest
 
 
+def write_checksums(made: list[Path]) -> Path:
+    """Update OUT/SHA256SUMS-webcam for the archives built now; keep the other targets' entries, drop stale ones."""
+    sums = OUT / "SHA256SUMS-webcam"
+    bi.merge_checksums(sums, made)
+    return sums
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help="comma list of: " + ", ".join(bi.TARGETS))
@@ -228,8 +234,7 @@ def main() -> int:
         if k not in bi.TARGETS:
             raise SystemExit(f"unknown target {k}")
     made = [package(k, ver) for k in keys]
-    sums = OUT / "SHA256SUMS-webcam"
-    sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in made))
+    write_checksums(made)
     log("done:", ", ".join(p.name for p in made))
     return 0
 

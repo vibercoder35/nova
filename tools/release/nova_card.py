@@ -41,6 +41,9 @@ TOOL_VERSION = "1.0.0"
 MANIFEST_NAME = "NOVA-MANIFEST.json"
 README_NAME = "README.txt"
 SUPPORTED_FORMAT = 1
+MAX_MANIFEST_BYTES = 1 << 20            # a release manifest is a few KB
+MAX_MEMBER_BYTES = 64 << 20             # releases are a few MB; refuse absurd declared sizes before reading
+ZIP_READ_ERRORS = (zipfile.BadZipFile, OSError, zlib.error, RuntimeError, NotImplementedError, EOFError, ValueError)
 PAYLOAD = "GX80LDR.BIN"
 SETTINGS = "NOVA.CFG"
 BACKUP_DIR = "NOVA-backup"
@@ -118,8 +121,8 @@ def validate_manifest(m) -> dict:
     if m.get("name") != "NOVA":
         raise NovaError("manifest: this is not a NOVA release")
     fmt = m.get("format")
-    if not isinstance(fmt, int):
-        raise NovaError("manifest: missing format number")
+    if not isinstance(fmt, int) or isinstance(fmt, bool) or fmt < 1:
+        raise NovaError("manifest: missing or invalid format number")
     if fmt > SUPPORTED_FORMAT:
         raise NovaError(f"manifest format {fmt} is newer than this tool understands ({SUPPORTED_FORMAT}); "
                         f"please get the latest nova_card.py", EXIT_USAGE)
@@ -160,7 +163,13 @@ class Release:
                 names = [n for n in zf.namelist() if not n.endswith("/")]
                 if MANIFEST_NAME not in names:
                     raise NovaError(f"{MANIFEST_NAME} is missing - not a NOVA release archive")
-                self.manifest_bytes = zf.read(MANIFEST_NAME)
+                minfo = zf.getinfo(MANIFEST_NAME)
+                if minfo.file_size > MAX_MANIFEST_BYTES:
+                    raise NovaError(f"{MANIFEST_NAME} is {minfo.file_size} bytes - too big to be a NOVA manifest")
+                try:
+                    self.manifest_bytes = zf.read(MANIFEST_NAME)
+                except ZIP_READ_ERRORS as e:
+                    raise NovaError(f"{MANIFEST_NAME} cannot be read ({e})") from None
                 try:
                     self.manifest = validate_manifest(json.loads(self.manifest_bytes.decode("utf-8")))
                 except ValueError as e:
@@ -176,16 +185,28 @@ class Release:
                     if p not in names:
                         errors.append(f"{p}: MISSING from the archive")
                         continue
+                    info = zf.getinfo(p)
+                    if info.file_size != f["size"]:
+                        errors.append(f"{p}: size {info.file_size} in the archive but manifest says {f['size']} "
+                                      f"(not read)")
+                        continue
+                    if info.file_size > MAX_MEMBER_BYTES:
+                        errors.append(f"{p}: {info.file_size} bytes is too big for a NOVA release file (not read)")
+                        continue
+                    if info.flag_bits & 0x1:
+                        errors.append(f"{p}: cannot be read (the archive entry is encrypted)")
+                        continue
                     try:
                         b = zf.read(p)
-                    except (zipfile.BadZipFile, OSError, zlib.error) as e:
+                    except ZIP_READ_ERRORS as e:
                         errors.append(f"{p}: cannot be read ({e})")
                         continue
                     if len(b) != f["size"]:
                         errors.append(f"{p}: size {len(b)} but manifest says {f['size']}")
                     elif sha256_bytes(b) != f["sha256"]:
                         errors.append(f"{p}: SHA-256 does not match the manifest (file is corrupted)")
-                    self.data[p] = b
+                    else:
+                        self.data[p] = b
         except zipfile.BadZipFile as e:
             raise NovaError(f"{self.path.name} is not a valid zip archive ({e})") from None
         if errors:

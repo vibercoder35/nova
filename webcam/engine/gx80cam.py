@@ -43,6 +43,14 @@ except ImportError:
 
 
 # ------------------------------------------------------------------------------------------------ frames / helpers
+class Stopped(Exception):
+    """The caller asked to stop while the camera stream was still starting (stop_evt was set)."""
+
+
+class FrameDataError(Exception):
+    """One frame could not be decoded or converted for a sink; the sink itself is still usable."""
+
+
 class Frame:
     __slots__ = ('fmt', 'w', 'h', 'stride', 'data', 'seq', 't', 'rep', 'age')
 
@@ -853,6 +861,7 @@ class Ring:
 class UsbSource(Source):
     def __init__(self, args):
         self.args = args
+        self.stop_evt = getattr(args, 'stop_evt', None)   # set by the engine: stop/quit during start-up
         self.u = LibUsb()
         self.started = False
         try:
@@ -875,6 +884,20 @@ class UsbSource(Source):
         """thread-safe: make the frame iterator end soon (then call close() from the reading thread)"""
         self.ring.stop.set()
 
+    def _check_stop(self):
+        ev = getattr(self, 'stop_evt', None)
+        if ev is not None and ev.is_set():
+            raise Stopped()
+
+    def _sleep(self, seconds):
+        """Sleep, but wake up at once when a stop is requested (raises Stopped)."""
+        ev = getattr(self, 'stop_evt', None)
+        if ev is not None:
+            if ev.wait(seconds):
+                raise Stopped()
+        else:
+            time.sleep(seconds)
+
     def _open(self, args):
         self.u.open()
         self.tr = E2Transport(self.u, chunk=args.chunk, prefix=args.e2_prefix)
@@ -896,7 +919,7 @@ class UsbSource(Source):
                 self.ring.command(3)
                 t1 = time.time()
                 while self.ring.hdr().state != 0 and time.time() - t1 < 4:
-                    time.sleep(0.05)
+                    self._sleep(0.05)
                 h = self.ring.hdr()
             if True:
                 self._start_chain(args, h)
@@ -1161,10 +1184,11 @@ class UsbSource(Source):
             self.q.put(e)
 
     def _start(self, code, budget, flags=0):
+        self._check_stop()
         arg = code | (flags & 0xff) | ((budget & 0x1ffff) << 8) | ((flags >> 8 & 0x7f) << 25)
         r, t0 = self.ring.command(1 if self.args.start == 'mjpeg' else 2, arg), time.time()
         while r in (-1, -2) and time.time() - t0 < 6:      # b38fmt: right after stopping a stream (the NOVA menu's, or a
-            time.sleep(0.25)                                # left-over one) the encoder is still winding down: busy /
+            self._sleep(0.25)                               # left-over one) the encoder is still winding down: busy /
             r = self.ring.command(1 if self.args.start == 'mjpeg' else 2, arg)   # "Wi-Fi live view" for a moment
         if r < 0:
             raise UsbRefused(r, 'camera refused start: error %d (%s)' % (r, UCAM_ERRORS.get(r, 'see usbcam.h UCAM_E_*')))
@@ -1253,6 +1277,7 @@ class UsbSource(Source):
         plan = self._plan(args, h)
         want = plan[0][2]
         for i, (code, fl, label) in enumerate(plan):
+            self._check_stop()
             last = i == len(plan) - 1
             try:
                 self._start(code, args.budget if i == 0 else 0, fl)
@@ -1281,8 +1306,13 @@ class UsbSource(Source):
         if self.ring.hdr().state == 1:
             self.ring.command(3)
         t1 = time.time()
+        ev = getattr(self, 'stop_evt', None)
         while self.ring.hdr().state != 0 and time.time() - t1 < 3:
-            time.sleep(0.05)
+            if ev is not None:
+                if ev.wait(0.05):
+                    break
+            else:
+                time.sleep(0.05)
         self.started = False
 
     def _await_first_frame(self, args, tv_hd=False):
@@ -1293,13 +1323,14 @@ class UsbSource(Source):
             timeout = max(timeout, 20.0)                    # virtual HDMI attach (UI task) + layout: up to ~12 s
         t0 = time.time()
         while time.time() - t0 < timeout:
+            self._check_stop()
             h = self.ring.hdr()
             if h.state == 1 and h.produced > 0:
                 log('first HD frame after %.1f s: %s | %s' % (time.time() - t0, h.diag(), h.diag2()))
                 return True
             if h.state != 1:
                 break
-            time.sleep(0.1)
+            self._sleep(0.1)
         return False
 
     def __next__(self):
@@ -1481,20 +1512,38 @@ class V4L2Sink:
 
     def write(self, fr):
         if self.mjpeg and fr.fmt == 'jpeg':
-            os.write(self.fd, fr.data)
+            _write_all(self.fd, fr.data)
             return
-        if fr.fmt == 'jpeg':
-            b = jpeg_to_yuyv(fr.data, self.w, self.h, self.limited)
-        elif fr.fmt == 'nv16':
-            b = nv16_to_yuyv(fr.data, fr.w, fr.h, fr.stride, self.swap, self.raw_limited)
-        elif fr.fmt == 'yuyv':
-            b = fr.data
-        else:
-            raise ValueError(fr.fmt)
-        os.write(self.fd, b)
+        try:
+            if fr.fmt == 'jpeg':
+                b = jpeg_to_yuyv(fr.data, self.w, self.h, self.limited)
+            elif fr.fmt == 'nv16':
+                b = nv16_to_yuyv(fr.data, fr.w, fr.h, fr.stride, self.swap, self.raw_limited)
+            elif fr.fmt == 'yuyv':
+                b = fr.data
+            else:
+                raise FrameDataError(fr.fmt)
+        except FrameDataError:
+            raise
+        except Exception as e:                             # bad JPEG / conversion: skip this frame, keep the sink
+            raise FrameDataError(str(e)) from e
+        _write_all(self.fd, b)
 
     def close(self):
         os.close(self.fd)
+
+
+def _write_all(fd, data):
+    """os.write until every byte is written: v4l2loopback accepts short writes, and EINTR must be retried."""
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+        except InterruptedError:
+            continue
+        if n <= 0:
+            raise OSError('short write to the video device')
+        view = view[n:]
 
 
 class FfmpegSink:
@@ -1596,10 +1645,18 @@ class HttpMjpegSink:
     def write(self, fr):
         if fr.fmt == 'jpeg':
             j = fr.data
-        elif fr.fmt == 'nv16':
-            j = yuyv_to_jpeg(nv16_to_yuyv(fr.data, fr.w, fr.h, fr.stride), fr.w, fr.h)
         else:
-            j = yuyv_to_jpeg(fr.data, fr.w, fr.h)
+            try:
+                if fr.fmt == 'nv16':
+                    j = yuyv_to_jpeg(nv16_to_yuyv(fr.data, fr.w, fr.h, fr.stride), fr.w, fr.h)
+                elif fr.fmt == 'yuyv':
+                    j = yuyv_to_jpeg(fr.data, fr.w, fr.h)
+                else:
+                    raise FrameDataError(fr.fmt)
+            except FrameDataError:
+                raise
+            except Exception as e:                     # bad frame data: skip it, the stream server stays up
+                raise FrameDataError(str(e)) from e
         with self.cond:
             self.jpeg, self.n = j, self.n + 1
             self.cond.notify_all()

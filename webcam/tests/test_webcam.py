@@ -1,6 +1,6 @@
 """Offline tests for NOVA Webcam (engine). Never touches the real camera: only gx80cam's `test` source, fakes and mocks.
 
-Run (needs numpy and Pillow):  python -m unittest discover -s webcamapp/tests -v
+Run (needs numpy and Pillow):  python -m unittest discover -s webcam/tests -v
 """
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+try:                                                    # the test picture source needs both (see requirements-lock.txt)
+    import numpy  # noqa: F401
+    import PIL  # noqa: F401
+except ImportError as _e:
+    raise unittest.SkipTest("NOVA Webcam tests need numpy and Pillow: %s" % _e)
 
 APP = Path(__file__).resolve().parent.parent / "engine"
 sys.path.insert(0, str(APP))
@@ -407,6 +413,56 @@ class TestOutputs(unittest.TestCase):
         self.assertEqual(sent[0].shape, (240, 320, 3))
         self.assertEqual(out.cam.kw["backend"], "obs")
         self.assertIn("OBS", out.label)
+
+    def test_virtualcam_bad_jpeg_is_a_frame_error_not_a_dead_output(self):
+        sent = []
+
+        class Cam:
+            device = "OBS Virtual Camera"
+
+            def __init__(self, **kw):
+                pass
+
+            def send(self, a):
+                sent.append(a)
+
+            def close(self):
+                pass
+        mod = type("pvc", (), {"Camera": Cam, "PixelFormat": type("PF", (), {"RGB": "rgb"})})
+        out = core.VirtualCamOutput(320, 240, 30, backend="obs", module=mod)
+        bad = gx80cam.Frame("jpeg", 320, 240, b"\xff\xd8\xff\xd9 not a jpeg", 1)
+        with self.assertRaises(core.FrameError):
+            out.write(bad)
+        self.assertEqual(sent, [])
+        out.write(self.frame(320, 240))                  # the output is still usable for the next good frame
+        self.assertEqual(len(sent), 1)
+
+    def test_pump_keeps_output_after_a_frame_error(self):
+        class Flaky(core.Output):
+            name = "flaky"
+
+            def __init__(self):
+                self.seq, self.closed = [], False
+
+            def write(self, fr):
+                if fr.seq == 1:
+                    raise core.FrameError("bad frame")
+                self.seq.append(fr.seq)
+
+            def close(self):
+                self.closed = True
+        flaky, good = Flaky(), FakeOut()
+        pump = core.OutputPump([flaky, good])
+        src = gx80cam.TestSource(64, 48, 1000)
+        try:
+            for want in (1, 2, 3):
+                pump.put(next(src))
+                time.sleep(0.05)
+        finally:
+            pump.close()
+        self.assertEqual(flaky.seq, [2, 3])
+        self.assertTrue(flaky.closed)
+        self.assertGreaterEqual(len(good.frames), 1)
 
     def test_open_outputs_skips_failing_primary(self):
         def boom():

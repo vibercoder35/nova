@@ -159,8 +159,8 @@ def ram_key_apply_builtin(cam: "RealCamera", t: Targets, prof: dict, ui) -> int:
     base, key_addr = h(blk["addr"]), h(prof["ram_key"]["key_addr"])
     off = key_addr - base
     custom = bytes.fromhex(t.public_key_le)
-    cam.open()
     try:
+        cam.open()
         before = cam.read(base, 1024)
         if sha(before) == blk["custom"]:
             ui.say("  The project key is already in the camera's RAM; nothing written.")
@@ -179,6 +179,9 @@ def ram_key_apply_builtin(cam: "RealCamera", t: Targets, prof: dict, ui) -> int:
         ui.say("  full-block verification: " + ("OK (only the 64 key bytes differ)" if ok else "MISMATCH"))
         return 0 if ok else 1
     except (RuntimeError, OSError) as e:
+        ui.say(f"  USB error during the RAM key step: {e}")
+        return 1
+    except InstallerError as e:
         ui.say(f"  USB error during the RAM key step: {e}")
         return 1
     finally:

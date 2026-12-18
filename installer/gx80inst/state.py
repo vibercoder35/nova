@@ -42,39 +42,119 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive, non-blocking OS lock on the open lock file. False when another process holds it."""
+    if os.name == "nt":
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 class Lock:
-    """Lock file with pid + host. A lock left by a closed window (dead pid) is taken over."""
+    """Single-instance lock: an OS lock (flock / msvcrt.locking) on installer.lock plus pid + host inside it.
+
+    The OS releases the lock by itself when the process ends, so a lock left by a closed or crashed window is
+    taken over without deleting any file (no stale-file race). An empty or damaged lock file never blocks: if no
+    process holds the OS lock it is treated as stale and overwritten. A live pid written by an older installer
+    (which did not use the OS lock) is still respected."""
 
     def __init__(self, name: str = "installer.lock"):
         self.path = state_dir() / name
         self.held = False
+        self._fd: Optional[int] = None
+
+    @staticmethod
+    def _read_info(fd: int) -> dict:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 4096)
+            info = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+        except (OSError, ValueError):
+            return {}
+        return info if isinstance(info, dict) else {}
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as e:
+            raise InstallerError(f"Could not create the lock file {self.path}: {e}", EXIT_START) from None
+        busy = InstallerError("The installer is already running in another window. Use that window, or close it "
+                              "first.", EXIT_START)
+        if os.name == "nt":                    # msvcrt.locking needs at least one byte in the file
             try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
+                if os.lseek(fd, 0, os.SEEK_END) == 0:
+                    os.write(fd, b"\n")
+            except OSError:
+                pass
+        if not _try_lock(fd):
+            os.close(fd)
+            raise busy
+        try:
+            # We hold the OS lock, so no other installer using this scheme is running. A live pid in the file
+            # can only come from an older installer without the OS lock: respect it.
+            info = self._read_info(fd)
+            if info.get("host") == socket.gethostname():
                 try:
-                    info = json.loads(self.path.read_text())
-                except (OSError, ValueError):
-                    info = {}
-                if info.get("host") == socket.gethostname() and not _alive(int(info.get("pid", 0))):
-                    self.path.unlink(missing_ok=True)      # stale: the window was closed
-                    continue
-                raise InstallerError("The installer is already running in another window. Use that window, or "
-                                     "close it first.", EXIT_START) from None
-            with os.fdopen(fd, "w") as f:
-                json.dump({"pid": os.getpid(), "host": socket.gethostname(),
-                           "since": _dt.datetime.now().isoformat(timespec="seconds")}, f)
-            self.held = True
-            return
-        raise InstallerError("Could not create the lock file " + str(self.path), EXIT_START)
+                    pid = int(info.get("pid", 0))
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid > 0 and _alive(pid):
+                    raise busy
+            meta = json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                               "since": _dt.datetime.now().isoformat(timespec="seconds")}).encode("utf-8")
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, meta)
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        except BaseException:
+            _unlock(fd)
+            os.close(fd)
+            raise
+        self._fd = fd
+        self.held = True
 
     def release(self) -> None:
-        if self.held:
-            self.path.unlink(missing_ok=True)
-            self.held = False
+        if not self.held:
+            return
+        fd, self._fd = self._fd, None
+        self.held = False
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)                 # clear the metadata; the file itself stays (never unlinked)
+        except OSError:
+            pass
+        _unlock(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
     def __enter__(self):
         self.acquire()
