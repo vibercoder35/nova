@@ -11,7 +11,7 @@ from typing import Callable, Optional
 
 from . import (EXIT_ABORTED, EXIT_OK, EXIT_REFUSED, EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError, paths)
 from . import card as cardmod
-from .package import check_project_key, package_path, verify_package
+from .package import atomic_write_bytes, check_project_key, package_path, verify_package
 from .state import Progress
 from .targets import CameraFacts, Decision, Targets, decide, h, parse_identity
 
@@ -208,6 +208,8 @@ class Flow:
 
     def preflight(self, prof: dict, route: list[str]) -> None:
         """Offline: the project packages for this firmware, the test file, the key and the RAM-key tool."""
+        if self.nova_zip:
+            cardmod.nova_release_matches(prof, self.nova_zip)      # before any card or camera step
         if self.demo:
             self.ui.say("(demo) The project firmware packages would be built from Panasonic's official file now.")
             self.ui.ask_file("(demo) In the real installation the official Panasonic firmware file is needed here. "
@@ -215,7 +217,14 @@ class Flow:
                              prof["official_package"].get("download_site", ""))
             return
         for name in route:
-            if not package_path(prof, name).is_file():
+            out = package_path(prof, name)
+            bad = not out.is_file()
+            if not bad:
+                try:
+                    verify_package(self.t, prof, name)
+                except InstallerError:
+                    bad = True
+            if bad:
                 self.build_missing(prof, name)
             verify_package(self.t, prof, name)
         cardmod.test_payload(prof)
@@ -232,6 +241,17 @@ class Flow:
         (Linux with the project's tools); otherwise say exactly what is missing."""
         from .package import build_package, rebuild_prerequisites
         out = package_path(prof, name)
+        if out.is_file():
+            try:
+                verify_package(self.t, prof, name)
+                return                          # already there and valid: nothing to do
+            except InstallerError as e:
+                self.ui.say(f"The existing firmware file {out.name} failed its check ({e}); building it again.")
+                try:
+                    out.unlink()
+                except OSError as err:
+                    raise InstallerError(f"The damaged firmware file {out.name} cannot be removed ({err}). Fix: "
+                                         "delete it by hand, then run the installer again.", EXIT_WRITE) from None
         missing = rebuild_prerequisites()
         if missing:
             raise InstallerError(f"The project firmware file {out.name} for firmware {prof['label']} is missing from "
@@ -331,7 +351,14 @@ class Flow:
         # the restore package (official content, project-signed) is accepted because the project key is in flash
         name = prof["restore_package"]
         if not self.demo:
-            if not package_path(prof, name).is_file():
+            out = package_path(prof, name)
+            bad = not out.is_file()
+            if not bad:
+                try:
+                    verify_package(self.t, prof, name)
+                except InstallerError:
+                    bad = True
+            if bad:
                 self.build_missing(prof, name)
             verify_package(self.t, prof, name)
 
@@ -434,6 +461,8 @@ class Flow:
             self.result_line = "NOT DONE: this camera cannot be used (see PROBLEM above). Nothing was changed."
             return d.exit_code
         prof = d.profile
+        if self.nova_zip:
+            cardmod.nova_release_matches(prof, self.nova_zip)      # before the backup, the card or any flash
         installed_start = d.state == "installed"
         if installed_start:
             self.ui.say("The project firmware is already installed on this camera. Nothing will be written to its "
@@ -551,14 +580,37 @@ class Flow:
         if len(data) != n or man != "Panasonic" or not model or len(set(data)) < 3:
             self.ui.say("The quick copy does not look like the camera's calibration; using the slow method.")
             return False
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(data)
-        out.with_suffix(".bin.json").write_text(json.dumps({
+        meta = json.dumps({
             "area": "0x20", "start_index": "0x0000", "words": n // 2, "bytes": n,
             "sha256": hashlib.sha256(data).hexdigest(), "path": str(out),
-            "source": f"RAM copy of the settings area at 0x{0x80000000 + addr:08x}"}, indent=2) + "\n")
+            "source": f"RAM copy of the settings area at 0x{0x80000000 + addr:08x}"}, indent=2) + "\n"
+        try:
+            atomic_write_bytes(out, data)
+            atomic_write_bytes(out.with_suffix(".bin.json"), meta.encode("utf-8"))
+        except OSError as e:
+            raise InstallerError(f"The safety copy of the camera's calibration could not be saved to {out} ({e}). "
+                                 "Nothing was changed on the camera. Fix: check that the folder is writable and has "
+                                 "free space, then run the installer again.", EXIT_WRITE) from None
         self.ui.say(f"Saved: {out}")
         return True
+
+    @staticmethod
+    def _existing_backup_ok(out: Path) -> bool:
+        """True only when the saved copy and its sidecar exist and the copy still matches the recorded SHA-256."""
+        meta = out.with_suffix(".bin.json")
+        if not (out.is_file() and meta.is_file()):
+            return False
+        try:
+            info = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        want = info.get("sha256") if isinstance(info, dict) else None
+        if not isinstance(want, str) or len(want) != 64:
+            return False
+        try:
+            return hashlib.sha256(out.read_bytes()).hexdigest() == want
+        except OSError:
+            return False
 
     def backup(self, prof: Optional[dict] = None) -> None:
         bdir = paths.backup_dir() / self.serial
@@ -571,13 +623,20 @@ class Flow:
             self._working("Saving a safety copy…", "(demo) Nothing is read from the camera.")
             time.sleep(1.2)
             return
-        if out.with_suffix(".bin.json").is_file():
-            self.ui.say("A copy of this camera's calibration already exists.")
-            return
+        if out.with_suffix(".bin.json").is_file() or out.is_file():
+            if self._existing_backup_ok(out):
+                self.ui.say("A copy of this camera's calibration already exists.")
+                return
+            self.ui.say("The saved copy of this camera's calibration is incomplete or damaged; it is copied again.")
         self.ui.say("This reads (does not change) the camera's factory calibration and saves it on this computer. "
                     "It takes a few minutes. Keep the file private.")
         if not self.dry_run:
-            bdir.mkdir(parents=True, exist_ok=True)
+            try:
+                bdir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise InstallerError(f"The safety copy folder {bdir} cannot be created ({e}). Nothing was changed on "
+                                     "the camera. Fix: check that the folder is writable, then run the installer "
+                                     "again.", EXIT_WRITE) from None
         self._working("Saving a safety copy…",
                       "Copying your camera's calibration to this computer. Nothing is changed on the camera. "
                       "Keep the camera connected and switched on.")
@@ -593,7 +652,11 @@ class Flow:
             raise InstallerError("The copy of the calibration could not be finished. Nothing was changed on the "
                                  "camera. Run the installer again: it continues where it stopped.", EXIT_VERIFY)
         if not self.dry_run:
-            data = out.read_bytes()
+            try:
+                data = out.read_bytes()
+            except OSError as e:
+                raise InstallerError(f"The safety copy could not be read back ({e}). Nothing was changed on the "
+                                     "camera.", EXIT_WRITE) from None
             man, model = parse_identity(data[0xBD40:0xBD70])
             if len(data) != 49152 or man != "Panasonic":
                 raise InstallerError(f"The calibration copy looks wrong ({len(data)} bytes, {man} {model}).",
@@ -797,7 +860,8 @@ class Flow:
                 checkbox="I understand: until the camera has restarted by itself I will not switch it off, open the "
                          "battery or card door, or touch the cable.")
             if r != "primary":
-                raise InstallerError("Stopped at your request. Nothing was written for this step.", EXIT_ABORTED)
+                raise InstallerError("Stopped at your request. The SD card was prepared, but the camera was not "
+                                     "changed. Nothing was written to the camera.", EXIT_ABORTED)
         else:
             self.ui.box([f"FIRMWARE UPDATE {i} OF {n}"]
                         + (["First the installer writes the project's key into the camera's memory over USB",
@@ -805,10 +869,16 @@ class Flow:
                         + ["Then the camera rewrites its firmware. This takes a few minutes.",
                            "Until it has restarted by itself: do not switch it off, do not open the",
                            "battery or card door, do not touch the cable."])
-            self._confirm("UPDATE", "start the update",
-                          "if an error appears or the bar stops early, the camera keeps its old firmware: switch it "
-                          "off and on and run the installer again. If the camera does not start any more, do not "
-                          "keep trying; send the log file.")
+            try:
+                self._confirm("UPDATE", "start the update",
+                              "if an error appears or the bar stops early, the camera keeps its old firmware: switch it "
+                              "off and on and run the installer again. If the camera does not start any more, do not "
+                              "keep trying; send the log file.")
+            except InstallerError as e:
+                if e.code != EXIT_ABORTED:
+                    raise
+                raise InstallerError("Stopped: the SD card was prepared, but the camera was not changed. Nothing "
+                                     "was written to the camera.", EXIT_ABORTED) from None
         if need_key:
             rc = self._ram_key(prof)
             if rc != 0:

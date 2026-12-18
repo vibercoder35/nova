@@ -32,7 +32,8 @@ enum {                                          /* cube_convert / cube_list retu
     CUBE_E_COUNT = -6,                          /* number of data lines != N^3                                 */
     CUBE_E_WORK  = -7,                          /* work buffer too small for this N                            */
     CUBE_E_DOMAIN = -8,                         /* DOMAIN_MAX <= DOMAIN_MIN on some channel                     */
-    CUBE_E_FS    = -9                           /* cube_list: volume not available / firmware error            */
+    CUBE_E_FS    = -9,                          /* cube_list: volume not available / firmware error            */
+    CUBE_E_LINE  = -10                          /* a line is longer than 255 characters (not truncated)       */
 };
 
 /* Convert the .cube file at `path` (e.g. "a:\\LUTS\\PORTRA4.CUB") into `table` (CUBE_TABLE_BYTES).

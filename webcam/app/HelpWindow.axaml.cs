@@ -24,16 +24,23 @@ public partial class HelpWindow : Window
             var act = a;
             b.Click += async (_, _) =>
             {
-                if (act.Kind == "copy")
+                try
                 {
-                    var cb = GetTopLevel(this)?.Clipboard;
-                    if (cb != null) await cb.SetTextAsync(act.Value);
-                    b.Content = "Copied";
+                    if (act.Kind == "copy")
+                    {
+                        var cb = GetTopLevel(this)?.Clipboard;
+                        if (cb != null)
+                        {
+                            await cb.SetTextAsync(act.Value);
+                            b.Content = "Copied";
+                        }
+                    }
+                    else if (act.Kind == "url")
+                    {
+                        Process.Start(new ProcessStartInfo(act.Value) { UseShellExecute = true });
+                    }
                 }
-                else if (act.Kind == "url")
-                {
-                    try { Process.Start(new ProcessStartInfo(act.Value) { UseShellExecute = true }); } catch (Exception) { }
-                }
+                catch (Exception) { /* clipboard or browser not available: nothing more to do */ }
             };
             panel.Children.Add(b);
         }

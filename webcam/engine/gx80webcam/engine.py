@@ -30,11 +30,26 @@ class Wire:
     def send(self, **msg):
         line = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
         with self.lock:
-            try:
-                self.out.write(line + "\n")
-                self.out.flush()
-            except (OSError, ValueError):
-                pass
+            self._write(line)
+
+    def try_send(self, **msg) -> bool:
+        """Like send(), but never waits for the lock: a preview frame is dropped when the channel is busy with a
+        control message (done, stopped, error) instead of blocking it."""
+        line = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            return self._write(line)
+        finally:
+            self.lock.release()
+
+    def _write(self, line: str) -> bool:
+        try:
+            self.out.write(line + "\n")
+            self.out.flush()
+            return True
+        except (OSError, ValueError):
+            return False
 
 
 def environment(core, checks, helptext) -> dict:
@@ -108,13 +123,14 @@ def run(argv_in=None, out=None) -> int:
     quit_now = False
 
     def send_preview(target):
-        last_seq = None
+        last_seq = -1
         next_t = 0.0
         while target.running and not target.stop_evt.is_set():
-            target.frame_evt.wait(0.1)
-            target.frame_evt.clear()
+            waited = target.wait_frame(last_seq, 0.1)
             if target.stop_evt.is_set():
                 break
+            if waited == last_seq:
+                continue
             now = time.monotonic()
             if now < next_t:
                 continue
@@ -124,13 +140,13 @@ def run(argv_in=None, out=None) -> int:
             last_seq = fr.seq
             next_t = now + PREVIEW_MS / 1000.0 * 0.85
             try:
-                if fr.fmt == "jpeg":
-                    wire.send(t="frame", w=fr.w, h=fr.h, jpg=base64.b64encode(fr.data).decode("ascii"))
-                else:
-                    im = core.preview_image(fr, *PREVIEW_MAX)
-                    buf = io.BytesIO()
-                    im.save(buf, "JPEG", quality=75)
-                    wire.send(t="frame", w=im.width, h=im.height, jpg=base64.b64encode(buf.getvalue()).decode("ascii"))
+                # always downscale (JPEG frames from the camera are 1080p): the app only shows a small preview, so
+                # sending 640x360 keeps the pipe free for control messages
+                im = core.preview_image(fr, *PREVIEW_MAX)
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=75)
+                wire.try_send(t="frame", w=im.width, h=im.height,
+                              jpg=base64.b64encode(buf.getvalue()).decode("ascii"))
             except Exception:
                 pass
 
@@ -183,7 +199,14 @@ def run(argv_in=None, out=None) -> int:
                 next_stats = now + 0.5
                 wire.send(t="stats", w=size[0], h=size[1], fps=round(fps, 1), frames=n)
     if eng and eng.thread is not None:
-        eng.stop(timeout=6.0)                  # closes the source: the camera-side stream stops
+        # Total wait stays below the app's quit wait (EngineClient.Quit, 12 s) so the engine can still report and exit
+        # cleanly instead of being killed while the camera stream is being stopped.
+        stopped = eng.stop(timeout=6.0)        # closes the source: the camera-side stream stops
+        if not stopped:
+            wire.send(t="status", text="Waiting for the camera stream to stop...")
+            stopped = eng.stop(timeout=4.0)
+        if not stopped:
+            wire.send(t="status", text="The camera stream did not stop in time; it stops when the camera does.")
         try:
             while True:
                 handle_event(*events.get_nowait())

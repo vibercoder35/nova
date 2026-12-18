@@ -2,6 +2,7 @@
  * Freestanding: gfx.c, natmenu.c, menu.c / pages.c tables, feat.c config. No libc, no float, no 64-bit division. */
 #include "s9menu.h"
 #include "i18n.h"
+#include "cfgint.h"
 #include "natmenu.h"
 #include "feat.h"
 #include "ui.h"
@@ -1117,15 +1118,14 @@ char *s9_cfg_save(char *p)
     *p++ = '\n'; *p = 0; return p;
 }
 static int keyis(const char *k, int n, const char *w) { int i = 0; for (; i < n; i++) if (k[i] != w[i]) return 0; return w[n] == 0; }
-static int num(const char **s) { int v = 0, neg = 0; if (**s == '-') { neg = 1; (*s)++; } while (**s >= '0' && **s <= '9') v = v * 10 + (*(*s)++ - '0'); return neg ? -v : v; }
 int s9_cfg_line(const char *key, int n, const char *v)
 {
     if (n < 3 || key[0] != 's' || key[1] != '9' || key[2] != '.') return 0;
-    if (keyis(key, n, "s9.on")) s9_enabled = num(&v) ? 1 : 0;
-    else if (keyis(key, n, "s9.guide")) s9_guide = num(&v) ? 1 : 0;
-    else if (keyis(key, n, "s9.bar")) s9_bar = num(&v) ? 1 : 0;
-    else if (keyis(key, n, "s9.myflags")) my.flags = (u8)(num(&v) & 1);
-    else if (keyis(key, n, "s9.my")) { my.count = 0; while (*v >= '0' && *v <= '9' && my.count < NM_MY_MAX) { int k = num(&v); if (k > 0 && k < 0x10000) nm_my_add(&my, (u16)k); if (*v == ',') v++; else break; } if (ntabs) build_mymenu(); }
+    if (keyis(key, n, "s9.on")) s9_enabled = cfg_bool_parse(v);
+    else if (keyis(key, n, "s9.guide")) s9_guide = cfg_bool_parse(v);
+    else if (keyis(key, n, "s9.bar")) s9_bar = cfg_bool_parse(v);
+    else if (keyis(key, n, "s9.myflags")) { int ok; my.flags = (u8)(cfg_int_parse(&v, &ok) & 1); }
+    else if (keyis(key, n, "s9.my")) { my.count = 0; while (*v >= '0' && *v <= '9' && my.count < NM_MY_MAX) { int ok, k = cfg_int_parse(&v, &ok); if (k > 0 && k < 0x10000) nm_my_add(&my, (u16)k); if (*v == ',') v++; else break; } if (ntabs) build_mymenu(); }
     opt_seen = opt_sig();                                       /* build 3: the loaded state is what the file holds */
     return 1;
 }

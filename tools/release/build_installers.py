@@ -106,6 +106,33 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def merge_checksums(sums: Path, made: list[Path]) -> dict:
+    """Update a SHA256SUMS-style file for the archives in `made` and write it atomically.
+
+    Entries for other archives that still exist in the same folder are kept (so building one target does not drop
+    the checksums of the others); entries for files that no longer exist there are removed. Returns the mapping."""
+    sums = Path(sums)
+    entries: dict[str, str] = {}
+    if sums.is_file():
+        for line in sums.read_text(encoding="ascii", errors="replace").splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and len(parts[0]) == 64:
+                entries[parts[1].strip()] = parts[0]
+    for f in made:
+        entries[Path(f).name] = sha256(Path(f))
+    entries = {n: h for n, h in entries.items() if (sums.parent / n).is_file()}
+    tmp = sums.with_name(sums.name + ".tmp")
+    try:
+        tmp.write_text("".join(f"{h}  {n}\n" for n, h in sorted(entries.items())), encoding="ascii")
+        os.replace(tmp, sums)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    return entries
+
+
 def fetch(url: str, dest: Path) -> Path:
     if dest.exists():
         return dest
@@ -463,13 +490,7 @@ def main() -> int:
     if bad:
         raise SystemExit("unknown target(s): " + ", ".join(bad))
     built = [package(k, ver) for k in keys]
-    sums = OUT / "SHA256SUMS"
-    old = {}
-    if sums.exists():
-        old = {l.split(None, 1)[1].strip(): l.split()[0] for l in sums.read_text().splitlines() if l.strip()}
-    for f in built:
-        old[f.name] = sha256(f)
-    sums.write_text("".join(f"{h}  {n}\n" for n, h in sorted(old.items())))
+    merge_checksums(OUT / "SHA256SUMS", built)
     if not a.keep_stage:
         shutil.rmtree(WORK, ignore_errors=True)
     log("done:", ", ".join(f.name for f in built))

@@ -4,7 +4,7 @@
 #include "native.h"                                /* ui_call: the HDMI manager runs in the UI task */
 
 #ifdef UCAM_HOST                                   /* PC / emulator build of the pure logic: no uncached alias   */
-#define UNC(a) ((u32)(a))
+#define UNC(a) ((unsigned long)(a))        /* keeps a host pointer intact on 64-bit builds */
 static inline void dmb(void) {}
 #else
 #define UNC(a) ((u32)(a) | 0x10000000u)          /* group-A DRAM uncached alias (loader3 MMU table)   CERTAIN */
@@ -38,7 +38,10 @@ static int arena_ok(void)
     for (u32 i = 0; i < n; i++) {
         u32 e = UCAM_MEMBLK_LIST + 4u + 24u * i, h = p_peek32(e + 4), sz = p_peek32(e + 8), c;
         if ((h >> 28) == 8u) c = h - 0x80000000u; else if ((h >> 28) == 1u) c = h & 0x0fffffffu; else continue;
-        if (c < UCAM_OWN_HI && c + sz > UCAM_OWN_LO) return 0;
+        if (c < UCAM_OWN_HI) {                           /* overlap test without c + sz overflow */
+            if (c >= UCAM_OWN_LO) { if (sz) return 0; }
+            else if (sz > UCAM_OWN_LO - c) return 0;
+        }
     }
     return 1;
 }
@@ -110,7 +113,11 @@ static u32 next_seq(void) { u32 s = H->seq + 1u; return s ? s : 1u; }
 /* slot to write next: never the newest published one nor (if there are >= 4 slots) the one before it */
 static u32 pick_slot(void)
 {
-    u32 n = H->nslots, l = H->latest, i = (l == NONE) ? n - 1u : l;
+    u32 n = H->nslots, l = H->latest;                    /* H->nslots / H->latest can be corrupted by the PC: clamp */
+    if (n > UCAM_NSLOT_MAX) n = UCAM_NSLOT_MAX;
+    if (!n) n = 1u;
+    if (l >= n) l = NONE;
+    u32 i = (l == NONE) ? n - 1u : l;
     for (u32 k = 0; k < n; k++) {
         i = (i + 1u >= n) ? 0 : i + 1u;
         if (i == l) continue;
@@ -675,8 +682,12 @@ __attribute__((noinline, minsize)) static void sl_flush(void)
 {
     if (sl_len > sizeof sl_buf - 700) {                /* keep the newest records: drop the oldest half */
         u32 h = sl_len / 2; while (h < sl_len && sl_buf[h] != '\n') h++;
-        for (u32 i = h + 1; i < sl_len; i++) sl_buf[i - h - 1] = sl_buf[i];
-        sl_len -= h + 1;
+        if (h >= sl_len) {                             /* no line boundary found: never underflow sl_len */
+            sl_len = 0;
+        } else {
+            for (u32 i = h + 1; i < sl_len; i++) sl_buf[i - h - 1] = sl_buf[i];
+            sl_len -= h + 1;
+        }
     }
 #ifndef UCAM_HOST
     p_file_write("a:\\UCAMSTAL.TXT", sl_buf, sl_len);

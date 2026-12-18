@@ -165,8 +165,9 @@ camera is exactly as Panasonic made it and accepts Panasonic's own update files 
   connect, prepare the card, update, check.
 - It needs the same things as installing: a full battery, the SD card and Panasonic's firmware file for your version.
 - If the camera already has Panasonic's firmware, it says so and changes nothing.
-- It does **not** go from 1.3 back to 1.2. The camera's own update code refuses a firmware that is not newer than the
-  one installed (found by reading and emulating that code; not tried on a camera).
+- It does **not** go from 1.3 back to 1.2. The camera's update code only accepts an update file that is marked as
+  newer than the software already in the camera. NOVA's 1.2 package can be marked that way, and that worked in a
+  computer emulator, but it has never been tried on a camera, so the installer does not offer it.
 - Your photos, settings and the calibration copy are not touched. NOVA's files on the card are moved to a `GX80HOLD`
   folder, not deleted.
 

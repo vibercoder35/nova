@@ -13,6 +13,12 @@
 #include "g9menu.h"   /* G9P */
 #include "boot.h"
 #include "i18n.h"
+#include "cfgint.h"
+#ifdef __arm__
+#define DMB_ISH() __asm volatile("dmb ish" ::: "memory")
+#else
+#define DMB_ISH() __sync_synchronize()
+#endif
 config cfg;
 const int nova_look_size = sizeof(look);       /* for the PC tools / emu.py */
 static char status[80];
@@ -258,7 +264,7 @@ static int ql_install(void)                                             /* 0 ok,
     }
     u8 *t = &ql_list[8 * n]; for (int b = 0; b < 8; b++) t[b] = 0; t[0] = 0xff; t[1] = 0xff;
     vq_dbg[1] = added;
-    __asm volatile("dmb ish" ::: "memory");
+    DMB_ISH();
     ql_point((u32)ql_list); vq_dbg[2]++; ql_on = 1;
     return 0;
 }
@@ -348,7 +354,7 @@ static int qv_install(void)
     if (p_peek32(QV_CMP) != 0xd03e2802u) { vq_dbg[6] |= 0x100; return -1; }
     if (p_peek32(QV_LIT0) != QV_TAB0 || p_peek32(QV_LIT1) != QV_TAB1) { vq_dbg[6] |= 0x200; return -1; }
     if (qv_copy(QV_TAB0, qv_tab[0]) < 0 || qv_copy(QV_TAB1, qv_tab[1]) < 0) { vq_dbg[6] |= 0x400; return -1; }
-    __asm volatile("dmb ish" ::: "memory");
+    DMB_ISH();
     u32 a = (u32)qv_tab[0], b = (u32)qv_tab[1], w = 0xbf002802u;
     p_code_patch(QV_LIT0, (const u8 *)&a, 4); p_code_patch(QV_LIT1, (const u8 *)&b, 4);
     p_code_patch(QV_CMP, (const u8 *)&w, 4);                           /* cmp r0,#2 ; nop */
@@ -594,7 +600,7 @@ static int n_pack_luts; static u8 user_lut_no[16];         /* LUTs after the pac
 static int first_gx3;                                       /* index of the first .GX3 file (= n_pack_luts + N_VLOG_LUTS) */
 void feat_ip_edit(u8 *image, u32 type)
 {
-    const plan *p = cur_plan; (void)type;
+    const plan *p = cur_plan; DMB_ISH(); (void)type;               /* acquire: the plan's fields are read only after the pointer */
     if (!p) return;
     if (p->wb_on) wb_scale3(image, p->wb_r, p->wb_g, p->wb_b);
     if (p->tone_on) tone_install(image, p->rec);
@@ -663,7 +669,13 @@ static void cube_cache_step(void)                 /* converts at most one pendin
     for (int c = 0; c < n_cubes && c < CUBE_CACHE; c++) if (!cube_cache_ok[c]) {
         if (!nova_fs_ok()) return;
         char path[24], title[64]; u32 wl; void *w = p_scratch(&wl); cube_path(path, cube_names[c]); title[0] = 0;
-        u8 *tab = (u8 *)w + (wl - 2560u); int rc = cube_convert(path, tab, 0, w, wl - 2560u, title);   /* table in the band buffer's tail (no BSS) */ cube_rc[c] = rc; if (rc == CUBE_OK) pk6(cube_cache[c], tab);
+        int rc = CUBE_E_WORK;
+        if (w && wl >= 2560u + CUBE_WORK_NEED(2)) {       /* table in the band buffer's tail (no BSS) */
+            u8 *tab = (u8 *)w + (wl - 2560u);
+            rc = cube_convert(path, tab, 0, w, wl - 2560u, title);
+            if (rc == CUBE_OK) pk6(cube_cache[c], tab);
+        }
+        cube_rc[c] = rc;
         cube_cache_ok[c] = rc == CUBE_OK ? 1 : -1; title[63] = 0; if (rc == CUBE_OK && has_vlog(title)) cube_title_vlog[c] = 1;
         return;
     }
@@ -818,10 +830,12 @@ int feat_lut_hw_table(int idx, u8 *dst)
     int vb = feat_lut_base(idx);
     if (vb && idx >= first_cube && idx - first_cube < n_cubes && !cube_preview_only) {   /* .cube: sampled at the lifted points directly (not in the preview) */
         char path[24]; u32 wl; void *cube_work = p_scratch(&wl); cube_path(path, cube_names[idx - first_cube]);
+        if (!cube_work) return 0;
         int rc = cube_convert(path, dst, CUBE_VLOG_LIFT, cube_work, wl, 0); cube_rc[idx - first_cube] = rc; return rc == CUBE_OK;
     }
     if (!vb) return feat_lut_table(idx, dst);
     u32 wl; u8 *raw = (u8 *)p_scratch(&wl);                              /* the band buffer: free between menu frames */
+    if (!raw || wl < CUBE_TABLE_BYTES) return 0;
     if (!feat_lut_table(idx, raw)) return 0;
     resample_lift(raw, dst); return 1;
 }
@@ -913,7 +927,7 @@ void feat_apply_engine(void)
     int ab = fab + wb_shift_ab; if (ab < -15) ab = -15; if (ab > 15) ab = 15;
     int gm = fgm + wb_shift_gm; if (gm < -15) gm = -15; if (gm > 15) gm = 15;
     int want_wb = (ab != 0 || gm != 0);
-    if (!want_lut && !want_film && !want_tone && !want_sat && !want_tex && !want_wb) { cur_plan = 0; p_ip_hook(0); return; }
+    if (!want_lut && !want_film && !want_tone && !want_sat && !want_tex && !want_wb) { DMB_ISH(); cur_plan = 0; p_ip_hook(0); return; }
     plan *p = &plans[plan_idx ^= 1];                                      /* the block the hook is not looking at */
     p->lut_on = (u8)(want_lut || want_film); p->lut_flags = 7;      /* absolute output: with 0x05 the camera applies only the chroma part (hardware result) */ p->tone_on = (u8)want_tone; p->sat_on = (u8)want_sat;
     p->texture = (u8)(want_tex ? cfg.texture : 0);
@@ -925,13 +939,14 @@ void feat_apply_engine(void)
         if (want_lut) { lut_blend(lut_tab, lut_mix, ui_lut_strength, 0); lut9_compose(comp_tab, lut_mix, comp_tab); }
         lut3d_pack(p->packed, comp_tab); p->serial = ++lut_serial;
     } else if (want_lut) { lut_blend(lut_tab, lut_mix, ui_lut_strength, lut_vbase()); lut3d_pack(p->packed, lut_mix); p->serial = ++lut_serial; }
+    DMB_ISH();                                                            /* publish: plan fields before the pointer (two cores call the hook) */
     cur_plan = p;                                                         /* single-word publish */
-    if (!p_ip_hook(1)) { cur_plan = 0; set_status("Image-engine hook site not as expected: live features off"); }
+    if (!p_ip_hook(1)) { DMB_ISH(); cur_plan = 0; set_status("Image-engine hook site not as expected: live features off"); }
 }
 /* the table the camera gets now (film + Live LUT composed), for previews and the tests; 1 = a table is active */
 int feat_hw_table(u8 *dst)
 {
-    const plan *p = cur_plan; if (!p || !p->lut_on) return 0;
+    const plan *p = cur_plan; DMB_ISH(); if (!p || !p->lut_on) return 0;
     if (lutfilm_active() && !lut_vbase()) { for (int i = 0; i < 2187; i++) dst[i] = comp_tab[i]; return 1; }
     for (int i = 0; i < 2187; i++) dst[i] = lut_mix[i]; return 1;
 }
@@ -1271,8 +1286,8 @@ static void cfg_parse(char *buf)
     char lutname[24]; lutname[0] = 0;
     for (char *l = buf; *l;) {
         char *e = l; while (*e && *e != '=' && *e != '\n') e++;
-        if (*e == '=' && *l != '#') { int v = 0, neg = 0, digits = 0; char *q = e + 1; if (*q == '-') { neg = 1; q++; } while (*q >= '0' && *q <= '9') { v = v * 10 + (*q++ - '0'); digits++; } if (neg) v = -v;
-            int kl = (int)(e - l), bad = !digits || (*q && *q != '\n' && *q != '\r');
+        if (*e == '=' && *l != '#') { const char *q = e + 1; int ok, v = cfg_int_parse(&q, &ok);
+            int kl = (int)(e - l), bad = !ok || (*q && *q != '\n' && *q != '\r');
             s9_cfg_line(l, kl, e + 1);                                   /* S9: */
 #define X(nm, lo, hi) if (keyeq(l, #nm, kl)) cfg.nm = (bad || v < (lo) || v > (hi)) ? cfg_def.nm : v;
             CFG_ITEMS(X)

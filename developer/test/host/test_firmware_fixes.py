@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Host tests for the on-camera C hardening fixes (items 18-25). Needs only cc and Python 3 (no numpy, no firmware).
+
+Run from developer/:  python3 test/host/test_firmware_fixes.py
+Covers: NOVALANG.BIN validation (i18n.c), bounded NOVA.CFG numbers (cfgint.h/feat.c/s9menu.c), .cube domain /
+overlong lines / work bounds (cube.c, feat.c), usbcam sl_flush + pick_slot + arena_ok (usbcam.c), DMB publication
+of cur_plan and the g9_camset restore protocol (source checks), build.sh compile-failure detection and out/gen
+unhook table (sh syntax + stubbed toolchain run).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEV = HERE.parents[1]
+SRC = DEV / "src"
+CC = os.environ.get("CC", "cc")
+fails: list[str] = []
+
+
+def ok(cond, msg):
+    if cond:
+        print("ok   " + msg)
+    else:
+        print("FAIL " + msg)
+        fails.append(msg)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def compile_exe(out, sources, flags=()):
+    r = run([CC, "-O2", "-w", *flags, "-I" + str(SRC), "-o", str(out), *[str(s) for s in sources]])
+    if r.returncode != 0:
+        raise SystemExit("compile failed: %s\n%s" % (" ".join(map(str, cmd_list(out, sources, flags))), r.stderr))
+    return out
+
+
+def cmd_list(out, sources, flags):
+    return [CC, "-O2", "-w", *flags, "-I" + str(SRC), "-o", str(out), *[str(s) for s in sources]]
+
+
+# ----------------------------------------------------------------------------------------------- 19: cfgint
+def test_cfgint(tmp):
+    exe = compile_exe(tmp / "host_cfgint", [HERE / "host_cfgint.c"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS cfgint" in r.stdout, "cfgint: bounded numbers and canonical booleans " + r.stdout.strip())
+    feat = (SRC / "feat.c").read_text()
+    s9 = (SRC / "s9menu.c").read_text()
+    ok('#include "cfgint.h"' in feat and "cfg_int_parse(&q, &ok)" in feat and "v * 10" not in feat,
+       "feat.c cfg_parse uses cfg_int_parse (no unbounded digit loop)")
+    ok('#include "cfgint.h"' in s9 and s9.count("cfg_int_parse(&v, &ok)") >= 2 and "v = v * 10" not in s9 and
+       s9.count("cfg_bool_parse(v)") >= 3, "s9menu.c uses cfg_int_parse and cfg_bool_parse for s9.on/guide/bar")
+
+
+# ----------------------------------------------------------------------------------------------- 22: cube
+def cube_text(n, fn, header=""):
+    s = header + "LUT_3D_SIZE %d\n" % n
+    for b in range(n):
+        for g in range(n):
+            for r in range(n):
+                rv, gv, bv = fn(r / (n - 1), g / (n - 1), b / (n - 1))
+                s += "%.6f %.6f %.6f\n" % (rv, gv, bv)
+    return s
+
+
+# Reference outputs of the UNCHANGED converter on valid cubes (sha256 prefix per clip flag 0, 1, 2, 3).
+CUBE_EXPECT = {
+    "id2": ["45f42e09d0b3a420", "a31e3085e1735580", "6cdbd9b0bc55be8c", "3e17b73a09455f55"],
+    "warm3": ["27d2525abdca2f9b", "1c877c04f20d75ff", "0a52e0512847b255", "5d3922f4fd6a06e2"],
+    "grade5": ["0b8ad50e31f24dd7", "aca2ac68021a52a2", "b925be938f92753c", "66e26b580026a46f"],
+    "dom": ["45f42e09d0b3a420", "a31e3085e1735580", "6cdbd9b0bc55be8c", "3e17b73a09455f55"],
+}
+CUBE_WORK_SIZE = 0xD200
+CUBE_WORK_NEED = lambda n: 3036 + 12 * n * n
+
+
+def convert(exe, tmp, name, text, flags=0, worklen=CUBE_WORK_SIZE):
+    p = tmp / (name + ".cube")
+    p.write_text(text)
+    out = tmp / (name + ".bin")
+    if out.exists():
+        out.unlink()
+    r = run([str(exe), str(p), str(flags), str(worklen), str(out)])
+    rc = int(r.stdout.strip())
+    data = out.read_bytes() if out.exists() else b""
+    return rc, data
+
+
+def test_cube(tmp):
+    exe = compile_exe(tmp / "host_cube_fix", [HERE / "host_cube_fix.c", SRC / "cube.c"], ["-DCUBE_HOST"])
+    cubes = {
+        "id2": cube_text(2, lambda r, g, b: (r, g, b)),
+        "warm3": cube_text(3, lambda r, g, b: (min(1, r * 1.08 + 0.02), g, b * 0.9)),
+        "grade5": cube_text(5, lambda r, g, b: (min(1, 0.9 * r + 0.1 * g), min(1, g ** 0.9), max(0, b * 0.95 - 0.02 * r))),
+        "dom": cube_text(3, lambda r, g, b: (r, g, b), "DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n"),
+    }
+    good = True
+    for name, txt in cubes.items():
+        for i, fl in enumerate((0, 1, 2, 3)):
+            rc, data = convert(exe, tmp, name + "_" + str(fl), txt, fl)
+            h = hashlib.sha256(data).hexdigest()[:16]
+            if rc != 0 or len(data) != 2187 or h != CUBE_EXPECT[name][i]:
+                good = False
+                print("   %s flag %d: rc=%d len=%d hash=%s want %s" % (name, fl, rc, len(data), h, CUBE_EXPECT[name][i]))
+    ok(good, "cube: valid cubes produce the same tables as before (4 cubes x 4 flags)")
+
+    rc, data = convert(exe, tmp, "rev", cube_text(2, lambda r, g, b: (r, g, b),
+                                                  "DOMAIN_MIN 1.0 0.0 0.0\nDOMAIN_MAX 0.0 1.0 1.0\n"))
+    ok(rc == -8 and not data, "cube: reversed domain -> CUBE_E_DOMAIN (%d)" % rc)
+    rc, _ = convert(exe, tmp, "huge", cube_text(2, lambda r, g, b: (r, g, b),
+                                                "DOMAIN_MIN -1e30 -1e30 -1e30\nDOMAIN_MAX 1e30 1e30 1e30\n"))
+    ok(rc == -8, "cube: saturated +-2^31 domain -> CUBE_E_DOMAIN, no signed overflow (%d)" % rc)
+    rc, _ = convert(exe, tmp, "mid", cube_text(2, lambda r, g, b: (r, g, b),
+                                               "DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1000.0 1000.0 1000.0\n"))
+    ok(rc == -8, "cube: domain whose 255*diff overflows 32 bits -> CUBE_E_DOMAIN (%d)" % rc)
+    rc, data = convert(exe, tmp, "wide100", cube_text(2, lambda r, g, b: (r, g, b),
+                                                      "DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 100.0 100.0 100.0\n"))
+    ok(rc == 0 and len(data) == 2187, "cube: wide but representable domain (0..100) still converts (%d)" % rc)
+    overlong = "LUT_3D_SIZE 2\n" + "0 0 0" + " " * 300 + "\n" + "".join("0 0 0\n" for _ in range(7))
+    rc, _ = convert(exe, tmp, "long", overlong)
+    ok(rc == -10, "cube: line longer than 255 chars -> CUBE_E_LINE, not truncated and accepted (%d)" % rc)
+    rc, _ = convert(exe, tmp, "shortwork", cubes["warm3"], 0, CUBE_WORK_NEED(3) - 1)
+    ok(rc == -7, "cube: work buffer one byte too small -> CUBE_E_WORK (%d)" % rc)
+    rc, data = convert(exe, tmp, "exactwork", cubes["warm3"], 0, CUBE_WORK_NEED(3))
+    ok(rc == 0 and len(data) == 2187, "cube: exact work buffer size converts (%d)" % rc)
+
+    feat = (SRC / "feat.c").read_text()
+    ok("wl >= 2560u + CUBE_WORK_NEED(2)" in feat, "feat.c cube_cache_step checks wl before wl - 2560u")
+    ok("wl < CUBE_TABLE_BYTES" in feat, "feat.c feat_lut_hw_table checks the scratch buffer size")
+
+
+# ----------------------------------------------------------------------------------------------- 18: i18n
+def fnv(s):
+    h = 0x811C9DC5
+    for b in s.encode():
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def pad4(b):
+    return b + b"\0" * (-len(b) % 4)
+
+
+def make_pack(cps, blob, glyphs=None):
+    if glyphs is None:
+        glyphs = [struct.pack("<IbbBBHxx", 0, 0, 0, 1, 1, 123) for _ in cps]
+    return struct.pack("<II", len(cps), len(blob)) + pad4(struct.pack("<%dH" % len(cps), *cps)) + b"".join(glyphs) + pad4(blob)
+
+
+def make_block(entries=None, text=b"Ciao\0", packs=None, ns=None, np=None, sb=None):
+    if entries is None:
+        entries = [(fnv("Hello"), 0)]
+    if packs is None:
+        packs = [make_pack([0x10D], b"\xAB\xCD")] + [make_pack([], b"") for _ in range(7)]
+    ns = len(entries) if ns is None else ns
+    np = len(packs) if np is None else np
+    sb = len(text) if sb is None else sb
+    blk = b"LBLK" + struct.pack("<III", ns, np, sb)
+    for h, off in entries:
+        blk += struct.pack("<II", h, off)
+    blk += pad4(text) + b"".join(packs)
+    return blk
+
+
+def lang_file(blk, size=None):
+    size = len(blk) if size is None else size
+    hdr = b"NLNG" + struct.pack("<HH", 1, 1)
+    ent = b"it\0\0" + struct.pack("<II", 8 + 44, size) + b"Italiano".ljust(32, b"\0")
+    return hdr + ent + pad4(blk)
+
+
+def test_i18n(tmp):
+    base = [HERE / "host_i18n.c", SRC / "i18n.c"]
+    exe = compile_exe(tmp / "host_i18n", base, ["-DCUBE_HOST"])
+    # optional sanitizer build: proves the rejected files never read out of bounds
+    san = tmp / "host_i18n_san"
+    san_ok = run([CC, "-O1", "-g", "-w", "-DCUBE_HOST", "-fsanitize=address,undefined", "-I" + str(SRC),
+                  "-o", str(san), *map(str, base)]).returncode == 0
+    good_pack = make_pack([0x10D], b"\xAB\xCD")
+    valid_block = make_block()
+    cases = {
+        # name: (file bytes, want_err, want_tr, want_glyph)
+        "valid": (lang_file(valid_block), "0", "Ciao", "123 171"),
+        "valid_np2": (lang_file(make_block(packs=[good_pack, make_pack([], b"")])), "0", "Ciao", "123 171"),
+        "ns_wrap": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0x20000000, np=0)), "-5", "Hello", "none"),
+        "ns_huge": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0x40000000, np=0)), "-5", "Hello", "none"),
+        "sb_huge": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0, np=0, sb=0xFFFFFFFD)), "-5", "Hello", "none"),
+        "pool_cross": (lang_file(b"LBLK" + struct.pack("<III", 1, 0, 2) + struct.pack("<II", fnv("Hello"), 0) + b"a\0"), "-5", "Hello", "none"),
+        "entry_oob": (lang_file(make_block(entries=[(fnv("Hello"), 5)], text=b"Ciao\0", packs=[])), "-5", "Hello", "none"),
+        "no_nul": (lang_file(make_block(entries=[(fnv("Hello"), 0)], text=b"Ciao!", packs=[])), "-5", "Hello", "none"),
+        "np9": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0, np=9, sb=0)), "-5", "Hello", "none"),
+        "pack_n_huge": (lang_file(make_block(entries=[], text=b"", packs=[struct.pack("<II", 0x40000000, 0)])), "-5", "Hello", "none"),
+        "pack_blob_huge": (lang_file(make_block(entries=[], text=b"", packs=[struct.pack("<II", 0, 0xFFFFFFFF)])), "-5", "Hello", "none"),
+        "pack_hdr_trunc": (lang_file(make_block(entries=[], text=b"", packs=[b"\0\0\0"], np=1, sb=0)), "-5", "Hello", "none"),
+        "pack_cp_trunc": (lang_file(make_block(entries=[], text=b"", packs=[struct.pack("<II", 4, 0) + b"\1\0"], sb=0)), "-5", "Hello", "none"),
+        "pack_glyph_trunc": (lang_file(make_block(entries=[], text=b"", packs=[struct.pack("<II", 2, 0) + struct.pack("<HH", 1, 2) + b"\0" * 12], sb=0)), "-5", "Hello", "none"),
+        "pack_blob_pad_cross": (lang_file(make_block(entries=[], text=b"", packs=[struct.pack("<II", 0, 1) + b"\xAB"], sb=0)), "-5", "Hello", "none"),
+        # blob too big AFTER the glyph bytes of a non-empty pack (regression: the check must use the post-glyph budget)
+        "pack_blob_over_glyph": (lang_file(make_block(entries=[], text=b"", ns=0, np=1, sb=0, packs=[
+            struct.pack("<II", 1, 4) + pad4(struct.pack("<H", 0x10D)) + struct.pack("<IbbBBHxx", 0, 0, 0, 1, 1, 123)])), "-5", "Hello", "none"),
+        # same overrun followed by another pack: must not wrap the budget and validate the next header
+        "pack_blob_underflow_next": (lang_file(make_block(entries=[], text=b"", ns=0, np=2, sb=0, packs=[
+            struct.pack("<II", 1, 16) + pad4(struct.pack("<H", 0x10D)) + struct.pack("<IbbBBHxx", 0, 0, 0, 1, 1, 123),
+            make_pack([], b"")])), "-5", "Hello", "none"),
+    }
+    for name, (blob, werr, wtr, wglyph) in cases.items():
+        p = tmp / ("lang_" + name + ".bin")
+        p.write_bytes(blob)
+        r = run([str(exe), str(p)])
+        lines = dict(l.split(" ", 1) for l in r.stdout.splitlines() if " " in l)
+        got = (lines.get("err"), lines.get("tr"), lines.get("glyph"))
+        ok(r.returncode == 0 and got == (werr, wtr, wglyph), "i18n %-19s -> %s" % (name, got))
+        if san_ok and name in ("valid", "valid_np2", "ns_wrap", "entry_oob", "pack_glyph_trunc", "pack_blob_pad_cross",
+                               "pack_blob_over_glyph", "pack_blob_underflow_next"):
+            rs = run([str(san), str(p)], env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+            ok(rs.returncode == 0, "i18n %-19s no sanitizer error" % name)
+    # directory entry larger than the file: short read, clean negative error
+    full = lang_file(valid_block)
+    p = tmp / "lang_trunc.bin"
+    p.write_bytes(full[:52] + full[52:60])
+    r = run([str(exe), str(p)])
+    lines = dict(l.split(" ", 1) for l in r.stdout.splitlines() if " " in l)
+    ok(r.returncode == 0 and lines.get("err", "0") != "0" and lines.get("tr") == "Hello", "i18n truncated file rejected (%s)" % lines.get("err"))
+    p = tmp / "lang_short.bin"
+    p.write_bytes(b"LBLK")
+    r = run([str(exe), str(p)])
+    lines = dict(l.split(" ", 1) for l in r.stdout.splitlines() if " " in l)
+    ok(r.returncode == 0 and lines.get("err", "0") != "0" and lines.get("tr") == "Hello", "i18n block shorter than 16 bytes rejected (%s)" % lines.get("err"))
+
+
+# ----------------------------------------------------------------------------------------------- 23: usbcam
+def test_usbcam(tmp):
+    exe = compile_exe(tmp / "host_usbcam", [HERE / "host_usbcam.c"], ["-DUCAM_HOST", "-DCUBE_HOST"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS usbcam" in r.stdout, "usbcam: arena_ok overflow, pick_slot clamp, sl_flush underflow " + r.stdout.strip())
+    src = (SRC / "usbcam.c").read_text()
+    ok("if (h >= sl_len)" in src, "usbcam.c sl_flush guards h >= sl_len before subtracting")
+
+
+# ----------------------------------------------------------------------------------------------- 20/21/24 static
+def test_source_checks(tmp):
+    # Whitespace-tolerant checks: reformatting the C code must not break them, but the required order/statements
+    # (a barrier before a publish, a busy check before filebuf use) must still be present.
+    feat = (SRC / "feat.c").read_text()
+    pub = re.search(r"DMB_ISH\(\);\s*(?:/\*[^\n]*\*/\s*)?cur_plan\s*=\s*p;", feat)
+    ok(pub is not None, "feat.c: dmb ish before publishing cur_plan")
+    clears = re.findall(r"DMB_ISH\(\);\s*cur_plan\s*=\s*0;", feat)
+    ok(len(clears) >= 2, "feat.c: dmb ish before clearing cur_plan (off + hook failure)")
+    i_hook = feat.find("void feat_ip_edit")
+    hook = feat[i_hook:i_hook + 600]
+    ok(re.search(r"const\s+plan\s*\*\s*p\s*=\s*cur_plan\s*;\s*DMB_ISH\(\)\s*;", hook) is not None,
+       "feat.c: acquire barrier after loading cur_plan in the hook")
+
+    g9 = (SRC / "g9_camset.c").read_text()
+    ok(re.search(r"ui_wait\s*\(\s*t\s*,\s*3000u\s*,\s*&ret\s*,\s*cs_sleep\s*\)", g9) is not None
+       and re.search(r"if\s*\(\s*w\s*==\s*0\s*\)\s*return\s*\(int\)\s*ret\s*;", g9) is not None,
+       "g9_camset.c: restore waits for the UI job and returns its real result")
+    busy_checks = re.findall(r"if\s*\(\s*restore_busy\s*\)\s*return\s+G9P_ERR_STATE\s*;", g9)
+    ok(len(busy_checks) >= 3, "g9_camset.c: filebuf users refuse while the restore job owns it")
+    i_job, i_sleep = g9.find("int g9cs_commit_job"), g9.find("static void cs_sleep")
+    job = g9[i_job:i_sleep] if 0 <= i_job < i_sleep else ""
+    ok(re.search(r"G9CS_DMB\(\);\s*restore_busy\s*=\s*0\s*;", job) is not None,
+       "g9_camset.c: commit job clears restore_busy")
+
+    ub = (SRC / "unhook.h").read_text()
+    ok("#include <unhook_tab.inc>" in ub, "unhook.h includes <unhook_tab.inc> (out/gen first, committed src fallback)")
+    sh = (DEV / "build.sh").read_text()
+    ok("src/unhook_tab.inc" not in sh, "build.sh never writes src/unhook_tab.inc")
+    ok("-Iout/gen" in sh and "out/gen/unhook_tab.inc" in sh and "out/v13/tree/out/gen/unhook_tab.inc" in sh,
+       "build.sh generates the unhook table under out/gen (normal + FW=13)")
+    ok('for p in $PIDS; do wait "$p" || BAD=1; done' in sh and 'if [ "$BAD" != 0 ]' in sh,
+       "build.sh waits for every compile job and fails on a non-zero status")
+    r = run(["sh", "-n", str(DEV / "build.sh")])
+    ok(r.returncode == 0, "build.sh passes sh -n")
+
+
+def test_buildsh_failure(tmp):
+    """Run build.sh in a temp copy with a stubbed toolchain where one compile fails: the build must report it."""
+    work = tmp / "devcopy"
+    work.mkdir()
+    shutil.copy2(DEV / "build.sh", work / "build.sh")
+    shutil.copytree(SRC, work / "src")
+    shutil.copytree(DEV / "sdk", work / "sdk")
+    for f in ("nova.ld", "nova_payload.ld"):
+        shutil.copy2(DEV / f, work / f)
+    fake = tmp / "fakebin"
+    fake.mkdir()
+    clang = fake / "clang"
+    clang.write_text("""#!/bin/sh
+for a in "$@"; do case "$a" in */feat.c) echo "fake clang: forced failure" >&2; exit 1;; esac; done
+prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then : > "$a"; fi; prev="$a"; done
+exit 0
+""")
+    ld = fake / "ld.lld"
+    ld.write_text("#!/bin/sh\nexit 0\n")
+    objcopy = fake / "llvm-objcopy"
+    objcopy.write_text('#!/bin/sh\nfor a in "$@"; do out="$a"; done\n: > "$out"\n')
+    nm = fake / "llvm-nm"
+    nm.write_text("#!/bin/sh\nexit 0\n")
+    for p in (clang, ld, objcopy, nm):
+        p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""), FLAVOUR="release", PY=sys.executable)
+    r = run(["sh", str(work / "build.sh")], cwd=str(work), env=env)
+    ok(r.returncode != 0 and "compile failed" in r.stdout, "build.sh stops when one parallel compile fails (rc=%d, %r)" %
+       (r.returncode, r.stdout.strip()[-80:]))
+
+
+def _stub_toolchain(fake: Path, clang_body: str) -> None:
+    fake.mkdir(parents=True, exist_ok=True)
+    files = {
+        "clang": clang_body,
+        "ld.lld": "#!/bin/sh\nexit 0\n",
+        "llvm-objcopy": '#!/bin/sh\nfor a in "$@"; do out="$a"; done\n: > "$out"\n',
+        "llvm-nm": "#!/bin/sh\nexit 0\n",
+    }
+    for name, body in files.items():
+        p = fake / name
+        p.write_text(body)
+        p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _dev_copy(tmp: Path, name: str) -> Path:
+    work = tmp / name
+    work.mkdir()
+    shutil.copy2(DEV / "build.sh", work / "build.sh")
+    shutil.copytree(SRC, work / "src")
+    shutil.copytree(DEV / "sdk", work / "sdk")
+    for f in ("nova.ld", "nova_payload.ld"):
+        shutil.copy2(DEV / f, work / f)
+    return work
+
+
+def test_buildsh_no_stale_generated_table(tmp):
+    """Without decrypted firmware images, build.sh must drop a stale out/gen/unhook_tab.inc from an earlier run so
+    the committed table in src/ is the one compiled in."""
+    work = _dev_copy(tmp, "devcopy_nostale")
+    (work / "out" / "gen").mkdir(parents=True)
+    stale = work / "out" / "gen" / "unhook_tab.inc"
+    stale.write_text("/* stale generated table: must not be used without firmware images */\n")
+    fake = tmp / "fakebin_ok"
+    _stub_toolchain(fake, '#!/bin/sh\nprev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then : > "$a"; fi; prev="$a"; done\nexit 0\n')
+    env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""), FLAVOUR="release",
+               PY=sys.executable, GX80_ROOT=str(tmp / "no_firmware_workspace"))
+    r = run(["sh", str(work / "build.sh")], cwd=str(work), env=env)
+    ok(r.returncode == 0, "build.sh succeeds with a stubbed toolchain and no firmware images (rc=%d, %r)" %
+       (r.returncode, (r.stdout + r.stderr).strip()[-120:]))
+    ok(not stale.exists(), "build.sh removes a stale out/gen/unhook_tab.inc when no firmware images are present")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="nova_fw_host_") as d:
+        tmp = Path(d)
+        for fn in (test_cfgint, test_cube, test_i18n, test_usbcam, test_source_checks, test_buildsh_failure,
+                   test_buildsh_no_stale_generated_table):
+            try:
+                fn(tmp)
+            except Exception as e:  # noqa: BLE001
+                ok(False, "%s raised %r" % (fn.__name__, e))
+    print()
+    if fails:
+        print("%d FAILED" % len(fails))
+        return 1
+    print("ALL PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

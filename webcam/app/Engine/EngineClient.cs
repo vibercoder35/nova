@@ -34,7 +34,10 @@ public sealed class EngineClient : IDisposable
     private readonly object _writeLock = new();
     public event Action<EngineMessage>? Message;
     public event Action<int, string>? Exited;
-    public bool Running => _proc is { HasExited: false };
+    public bool Running
+    {
+        get { try { return _proc is { HasExited: false }; } catch (Exception) { return false; } }
+    }
 
     /// <summary>GX80_ENGINE_CMD (development), the engine shipped next to the app, then the development tree.</summary>
     public static (string file, List<string> args, string workDir) Locate()
@@ -103,12 +106,16 @@ public sealed class EngineClient : IDisposable
                     {
                         using var doc = JsonDocument.Parse(line);
                         var root = doc.RootElement.Clone();
-                        Message?.Invoke(new EngineMessage(root.GetProperty("t").GetString() ?? "", root));
+                        if (!root.TryGetProperty("t", out var tv) || tv.ValueKind != JsonValueKind.String) continue;
+                        var handler = Message;
+                        if (handler == null) continue;
+                        try { handler(new EngineMessage(tv.GetString() ?? "", root)); }
+                        catch (Exception) { /* a faulty handler must not stop the reader */ }
                     }
-                    catch (JsonException) { }
+                    catch (Exception) { /* not protocol: ignore this line */ }
                 }
             }
-            catch (Exception) { }
+            catch (Exception) { /* pipe closed */ }
             await Task.Run(() => proc.WaitForExit());
             string err; lock (stderr) err = stderr.ToString();
             Exited?.Invoke(proc.ExitCode, err);
@@ -117,11 +124,17 @@ public sealed class EngineClient : IDisposable
 
     public void Send(object o)
     {
-        if (_proc is not { HasExited: false }) return;
         var line = JsonSerializer.Serialize(o);
         lock (_writeLock)
         {
-            try { _proc.StandardInput.WriteLine(line); _proc.StandardInput.Flush(); } catch (IOException) { }
+            var p = _proc;
+            try
+            {
+                if (p is not { HasExited: false }) return;
+                p.StandardInput.WriteLine(line);
+                p.StandardInput.Flush();
+            }
+            catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { }
         }
     }
 
@@ -132,7 +145,7 @@ public sealed class EngineClient : IDisposable
     public void RequestEnv() => Send(new Dictionary<string, object> { ["t"] = "env" });
 
     /// <summary>Ask the engine to stop the camera-side stream and exit; wait briefly so that the camera is left tidy.</summary>
-    public void Quit(int waitMs = 7000)
+    public void Quit(int waitMs = 12000)   // longer than the engine's own 10 s stop wait (engine.py)
     {
         Send(new Dictionary<string, object> { ["t"] = "quit" });
         try { _proc?.WaitForExit(waitMs); } catch { }

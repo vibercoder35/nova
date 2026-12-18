@@ -72,7 +72,7 @@ static u8 *arena(u32 *len) { *len = sizeof sim_arena; return sim_arena; }
 #endif
 static u32 rd32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
 static void unload(void) { nents = 0; ents = 0; pool = 0; for (int i = 0; i < I18N_NFONTS; i++) packs[i].n = 0; loaded = 1; gen_no++; }
-static int load(int li)                                 /* 0 = ok; English needs nothing */
+static int __attribute__((minsize)) load(int li)       /* 0 = ok; English needs nothing; minsize: the image is tight */
 {
     unload(); if (li <= 1) return 0;
     u8 hd[8]; if (p_fopen(LANG_PATH)) { i18n_stats[1]++; return -1; }
@@ -84,14 +84,43 @@ static int load(int li)                                 /* 0 = ok; English needs
         if (!off) r = -3;
         else if (size > al || size < 16) r = -4;            /* does not fit the free RAM (NOVA.BIN builds have less than the payload) */
         else if (p_fseek(off) == 0 && p_fread(A, size) == (int)size && A[0] == 'L' && A[1] == 'B' && A[2] == 'L' && A[3] == 'K') {
-            u32 ns = rd32(A + 4), np = rd32(A + 8), sb = rd32(A + 12); const u8 *q = A + 16;
-            ents = (const ent_t *)q; q += ns * 8; pool = (const char *)q; q += (sb + 3) & ~3u;
-            for (u32 i = 0; i < np && i < I18N_NFONTS; i++) {
-                pack_t *p = &packs[i]; p->n = rd32(q); p->blob = rd32(q + 4); q += 8;
-                p->cp = (const u16 *)q; q += (p->n * 2 + 3) & ~3u; p->g = (const glyph *)q; q += p->n * sizeof(glyph); p->data = q; q += (p->blob + 3) & ~3u;
+            /* Every count and offset of the block is checked against the bytes left as it is used (so nothing can
+             * overflow). A damaged or edited block is refused (-5) before any pointer is stored: tr() / i18n_glyph()
+             * only ever see a fully validated block. Header words, entry offsets and pack headers are 4-byte aligned
+             * by the block layout, so they are read as words (little-endian, like rd32). */
+            const u32 *w = (const u32 *)(const void *)A;
+            u32 ns = w[1], np = w[2], sb = w[3], rem = size - 16u;
+            int bad = np > I18N_NFONTS || ns > rem / 8u;
+            const u8 *q = A + 16;
+            if (!bad) {
+                const u8 *pp = q + ns * 8u; u32 left = rem - ns * 8u, pal = 0;
+                if (sb > left || (pal = (sb + 3u) & ~3u) > left) bad = 1;
+                else {
+                    if (ns) {                                  /* entries must point into the pool, before a NUL in it */
+                        u32 last = sb;
+                        while (last && pp[last - 1]) last--;   /* index after the last NUL inside the pool */
+                        for (u32 m = 0; last && m < ns; m++) if (((const u32 *)(const void *)q)[2u * m + 1u] >= last) last = 0;
+                        if (!last) bad = 1;
+                    }
+                    if (!bad) { q = pp + pal; rem = left - pal; }
+                }
+                for (u32 i = 0; i < np && !bad; i++) {
+                    if (rem < 8u) { bad = 1; break; }
+                    const u32 *pw = (const u32 *)(const void *)q;
+                    u32 n = pw[0], blob = pw[1], ca = 0, bl;
+                    q += 8u; rem -= 8u;
+                    if (n > rem / 2u || (ca = (n * 2u + 3u) & ~3u) > rem || n > (rem - ca) / (u32)sizeof(glyph)) { bad = 1; break; }
+                    pack_t *p = &packs[i]; p->n = n; p->blob = blob; p->cp = (const u16 *)(const void *)q;
+                    q += ca; rem -= ca; p->g = (const glyph *)(const void *)q;
+                    q += n * (u32)sizeof(glyph); rem -= n * (u32)sizeof(glyph);
+                    if (blob > rem || (bl = (blob + 3u) & ~3u) > rem) { bad = 1; break; }
+                    p->data = q; q += bl; rem -= bl;
+                }
             }
-            if ((u32)(q - A) <= size) { nents = ns; loaded = li; i18n_stats[2] = ns; i18n_stats[4] = size; r = 0; }
-            else { for (int i = 0; i < I18N_NFONTS; i++) packs[i].n = 0; ents = 0; r = -5; }
+            if (!bad) {
+                ents = (const ent_t *)(const void *)(A + 16); pool = (const char *)(const void *)(A + 16u + ns * 8u);
+                nents = ns; loaded = li; i18n_stats[2] = ns; i18n_stats[4] = size; r = 0;
+            } else { for (int i = 0; i < I18N_NFONTS; i++) packs[i].n = 0; ents = 0; pool = 0; r = -5; }
         }
     }
     p_fclose(); i18n_stats[3] = al;
@@ -100,7 +129,7 @@ static int load(int li)                                 /* 0 = ok; English needs
 }
 int i18n_wanted(void) { int l = cfg.lang; if (l > 0 && l < NL) return l; int cam = nm_language(); return cam >= 0 && cam < 28 ? CAM[cam] : 1; }   /* the camera language byte 0x3c64e70 (natmenu.c) */
 int i18n_last_error;
-void i18n_tick(void)                                     /* NOVA's task: load the language when the wish changes */
+__attribute__((minsize)) void i18n_tick(void)           /* NOVA's task: load the language when the wish changes */
 {
     int w = i18n_wanted();
     if (w == want_last) return;

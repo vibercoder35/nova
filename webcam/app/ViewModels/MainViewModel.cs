@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
@@ -31,8 +30,8 @@ public sealed class MainViewModel : Observable
 
     public MainViewModel()
     {
-        StartStopCommand = new RelayCommand(StartStop, () => !_stopping);
-        HelpCommand = new RelayCommand(() => _engine.RequestHelp());
+        StartStopCommand = new RelayCommand(StartStop, () => !_stopping && _engine.Running);
+        HelpCommand = new RelayCommand(() => _engine.RequestHelp(), () => _engine.Running);
         DismissProblemCommand = new RelayCommand(() => { ProblemTitle = ""; ProblemText = ""; });
         _engine.Message += m =>
         {
@@ -44,7 +43,8 @@ public sealed class MainViewModel : Observable
             if (_closing) return;
             SetIdle();
             ProblemTitle = "The webcam engine stopped";
-            ProblemText = "The helper program behind this window ended unexpectedly (code " + code + ").\n" + err.Trim();
+            ProblemText = "The helper program behind this window ended unexpectedly (code " + code + "). Close NOVA Webcam " +
+                          "and open it again.\n" + err.Trim();
             Status = "Not running";
         });
         try { _engine.Start(); }
@@ -53,15 +53,16 @@ public sealed class MainViewModel : Observable
             Status = "Not running";
             ProblemTitle = "The webcam engine was not found";
             ProblemText = e.Message + " Download NOVA Webcam again; the engine comes inside the same folder.";
+            Refresh();
         }
         UseTest = Environment.GetEnvironmentVariable("GX80_TESTPICTURE") == "1";
     }
 
-    private bool _closing;
+    private volatile bool _closing;
+    private int _shutDown;
     public RelayCommand StartStopCommand { get; }
     public RelayCommand HelpCommand { get; }
     public RelayCommand DismissProblemCommand { get; }
-    public ObservableCollection<string> Notes { get; } = new();
 
     public string Status { get => _status; set => Set(ref _status, value); }
     public string Ready { get => _ready; set { if (Set(ref _ready, value)) Raise(nameof(ShowReady)); } }
@@ -76,7 +77,6 @@ public sealed class MainViewModel : Observable
     public bool HasProblem => _problemTitle.Length > 0;
     public bool UseTest { get => _useTest; set => Set(ref _useTest, value); }
     public bool UseHud { get => _useHud; set => Set(ref _useHud, value); }
-    public bool DevMode => Environment.GetEnvironmentVariable("GX80_DEV") == "1";
     public Bitmap? Preview { get => _preview; private set { var old = _preview; if (Set(ref _preview, value)) { Raise(nameof(HasPreview)); old?.Dispose(); } } }
     public bool HasPreview => _preview != null;
 
@@ -87,7 +87,22 @@ public sealed class MainViewModel : Observable
 
     private void StartStop()
     {
-        if (_running || _starting) { _stopping = true; _engine.StopStream(); Refresh(); return; }
+        if (_running || _starting)
+        {
+            if (_engine.Running) _engine.StopStream();
+            _stopping = true;
+            Refresh();
+            return;
+        }
+        if (!_engine.Running)
+        {
+            SetIdle();
+            ProblemTitle = "The webcam engine is not running";
+            ProblemText = "The helper program behind this window is not running. Close NOVA Webcam and open it again; " +
+                          "if it still fails, download NOVA Webcam again: the engine comes inside the same folder.";
+            Status = "Not running";
+            return;
+        }
         ProblemTitle = ""; ProblemText = ""; Warn = ""; Outputs = ""; Readout = "";
         _starting = true;
         Status = "Starting…";
@@ -99,6 +114,7 @@ public sealed class MainViewModel : Observable
     {
         Raise(nameof(ButtonText)); Raise(nameof(IsBusy)); Raise(nameof(Idle)); Raise(nameof(StatusDot)); Raise(nameof(ShowReady));
         StartStopCommand.Refresh();
+        HelpCommand.Refresh();
     }
 
     private void SetIdle()
@@ -174,14 +190,6 @@ public sealed class MainViewModel : Observable
             case "stats":
                 Readout = $"{m.Int("w")} × {m.Int("h")}   {m.Num("fps"):0.0} fps";
                 break;
-            case "frame":
-                try
-                {
-                    var bytes = Convert.FromBase64String(m.Str("jpg"));
-                    Preview = new Bitmap(new MemoryStream(bytes));
-                }
-                catch (Exception) { }
-                break;
             case "help":
                 var acts = new List<HelpAction>();
                 foreach (var a in m.Array("actions"))
@@ -199,9 +207,12 @@ public sealed class MainViewModel : Observable
         return r;
     }
 
+    /// <summary>Stop the camera-side stream and the engine. Waits up to ~7 s (then kills it): call from a background thread.</summary>
     public void ShutDown()
     {
+        if (Interlocked.Exchange(ref _shutDown, 1) != 0) return;
         _closing = true;
         _engine.Quit();          // stops the camera-side stream first
+        _engine.Dispose();
     }
 }

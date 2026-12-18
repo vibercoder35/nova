@@ -166,7 +166,9 @@ static void lease_forget(void) { lease_p = 0; lease_n = 0; }     /* warm restart
 #ifdef NOVA_TEST
 int p_screenshot(void)                       /* slim: developer tool, TEST build only */
 {
-    static u32 seq; static char name[20] = "a:\\NOVA0000.BMP"; static u8 row[720 * 3 + 54];
+    static u32 seq; static char name[20] = "a:\\NOVA0000.BMP";
+    u32 wl; u8 *row = (u8 *)p_scratch(&wl);          /* the band buffer (free in the menu action): no 2.2 KiB static row */
+    if (!row || wl < 54 + 720 * 3) return -1;
     seq++; name[7] = '0' + (seq / 1000) % 10; name[8] = '0' + (seq / 100) % 10; name[9] = '0' + (seq / 10) % 10; name[10] = '0' + seq % 10;
     fs_file f; if (fs_open(&f, name, 1, 1)) return -1;
     u8 *h = row; p_memset(h, 0, 54); h[0] = 'B'; h[1] = 'M'; u32 sz = 54 + 720 * 480 * 3;
