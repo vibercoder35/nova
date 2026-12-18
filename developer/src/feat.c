@@ -11,6 +11,7 @@
 #include "g9grain.h"                                                  /* G9G */
 #include "lutgroups.h"
 #include "g9menu.h"   /* G9P */
+#include "g9_camset.h"
 #include "boot.h"
 #include "i18n.h"
 #include "cfgint.h"
@@ -1243,7 +1244,7 @@ void feat_autosave_tick(u32 now, int open)
  * settings (firmware apply chain in the UI task, g9cs_restore). Save: when the settings differ from the file for 10 s,
  * at most once a minute, with the NOVA.CFG rules (no menu, no recording, shooting screen, 4 s after a shutter press) and
  * the file gate (nova_fs_ok). Never in the first 20 s after NOVA came up (a reload may still be running). */
-int g9cs_init(void); int g9cs_current_crc(int with_slots, u32 *crc); u32 g9cs_file_crc(int slot); int g9cs_save(int slot, int with_slots); int g9cs_restore(int slot, int with_slots); int g9cs_scratch_busy(void);
+int g9cs_init(void); int g9cs_current_crc(int with_slots, u32 *crc); u32 g9cs_file_crc(int slot); int g9cs_save(int slot, int with_slots); int g9cs_restore(int slot, int with_slots);
 volatile int cs_auto_dbg[4];                                            /* reloads, saves, last result, last crc */
 static u32 cs_file, cs_t0, cs_diff_t, cs_save_t; static int cs_ok = -1;
 void feat_cs_boot(void)
