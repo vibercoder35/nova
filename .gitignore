@@ -22,6 +22,7 @@ developer/tools/port13/cache/
 /decrypted_*/
 /dumps/
 /firmware/
+/installer/project/firmware/
 /candidates/
 /keys/
 /tmp/

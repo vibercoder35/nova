@@ -217,7 +217,7 @@ A firmware version is one entry in `data/targets.json`; adding one needs no code
 | field | what |
 |---|---|
 | `version_word` | the version in `[0xa0002]` (`0x0120`, `0x0130`) |
-| `official_package` | Panasonic's file: canonical name (`GX80_Vxx.bin`), size, SHA-256, where to look, where to download. The installer also looks for and accepts each body's name (`GX85_Vxx.bin`, `GX7M2Vxx.bin`); the extracted image is byte-identical |
+| `official_package` | Panasonic's file: canonical name (`GX80_Vxx.bin`), size, SHA-256, where to look, where to download. The installer uses the detected model's name first (`GX85_Vxx.bin`, `GX7M2Vxx.bin`) and accepts the other body names as a fallback; the extracted image is byte-identical |
 | `identity`, `settings` | where the camera's identity and settings are read; area codes and the model they mean |
 | `blocks` | SHA-256 of the 1 KiB RAM blocks that identify the state: `key` (official / custom), `hook`, `ldr`, `version` |
 | `ram_key` | the key location (`0x65b8d2` on 1.2, `0x65b9d2` on 1.3) |
@@ -269,8 +269,9 @@ The project cannot distribute Panasonic's firmware, so the installer builds the 
 copy (`package.build_package`):
 
 1. find Panasonic's file (`~/Downloads`, the data folder, or the user's choice) and check size and SHA-256
-   (`.bin`, or the `.zip` that contains it). Any body's name is accepted (`GX80_V13.bin`, `GX85_V13.bin`,
-   `GX7M2V13.bin`); Panasonic uses the same image under all three names;
+   (`.bin`, or the `.zip` that contains it). When the camera model is known, its own name is chosen first
+   (`GX80_V13.bin`, `GX85_V13.bin` or `GX7M2V13.bin`); another body's name is accepted as a fallback because
+   Panasonic uses the same image under all three names;
 2. decrypt the `program` component (five-round AES-128-CBC, [`aes5.py`](../installer/gx80inst/aes5.py): a port of the research
    tool's C codec with 32-bit tables, ~10 s) and apply the recipe's patches (key: 64 bytes; loader6: the loader blob, its
    hooks and the key);

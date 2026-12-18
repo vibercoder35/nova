@@ -114,28 +114,48 @@ def official_names(prof: dict) -> list[str]:
     return [o["name"]] + sorted(n for n in body_file_names(o["name"]) if n != o["name"])
 
 
+def official_name_for(prof: dict) -> str:
+    """The official .bin name for the detected camera body (GX85_V13.bin for a DMC-GX85). Before a model is
+    detected (for example the CLI package command), this is the canonical GX80 name."""
+    names = official_names(prof)
+    card = Path(prof.get("card_name") or prof["official_package"]["name"]).name
+    return next((n for n in names if n.upper() == card.upper()), prof["official_package"]["name"])
+
+
+def _ordered_official_names(prof: dict) -> list[str]:
+    """All body names for this firmware version, with the detected model's own name first."""
+    preferred = official_name_for(prof)
+    return [preferred] + [n for n in official_names(prof) if n != preferred]
+
+
 def official_candidates(prof: dict, explicit: Optional[str] = None) -> list[Path]:
     o = prof["official_package"]
-    cands = [explicit] if explicit else []
+    names = _ordered_official_names(prof)
+    cands = [str(explicit)] if explicit else []
     env = os.environ.get("GX80_OFFICIAL_" + prof["id"].replace("v", "V").replace(".", ""))
     if env:
         cands.append(env)
-    alt_stems = [Path(n).stem for n in official_names(prof)[1:]]
+    search = []
     for s in o["search"]:
         s = os.path.expanduser(s)
-        p = Path(s if os.path.isabs(s) else str(paths.repo_root() / s))
-        cands.append(str(p))
-        # Panasonic's download for the other bodies is the same image, with a different file name.
-        cands.extend(str(p.with_name(stem + p.suffix)) for stem in alt_stems)
+        search.append(Path(s if os.path.isabs(s) else str(paths.repo_root() / s)))
+    # Try the detected model's own Panasonic name in every search folder before any other body's name.
+    for name in names:
+        stem = Path(name).stem
+        cands.extend(str(p.with_name(stem + p.suffix)) for p in search)
+    for p in search:
+        if str(p) not in cands:         # a custom search entry whose name is not an official body name
+            cands.append(str(p))
     return [Path(c) for c in cands if c]
 
 
 def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
-    """The official Panasonic package (only needed to build or self-test project packages). Accepts the .bin or
-    Panasonic's .zip that contains it (the .zip is unpacked into the work folder), under any body's file name."""
+    """The official Panasonic package (only needed to build or self-test project packages). When the model is known,
+    its own file name is preferred; any body's .bin or the .zip that contains it is accepted (same image). The .zip
+    is unpacked into the work folder under the official .bin name of the image inside it."""
     o = prof["official_package"]
     names = official_names(prof)
-    wanted = tuple(n.upper() for n in names)
+    ordered = _ordered_official_names(prof)
     cands = official_candidates(prof, explicit)
     for p in cands:
         if not p.is_file():
@@ -144,10 +164,12 @@ def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
             import zipfile
             try:
                 with zipfile.ZipFile(p) as z:
-                    member = next((n for n in z.namelist() if n.upper().endswith(wanted)), None)
-                    if member is None:
+                    match = next(((n, want) for want in ordered for n in z.namelist()
+                                  if Path(n).name.upper() == want.upper()), None)
+                    if match is None:
                         continue
-                    dst = paths.work_dir() / "official" / o["name"]
+                    member, unpacked_name = match
+                    dst = paths.work_dir() / "official" / unpacked_name
                     if not (dst.is_file() and sha_file(dst) == o["sha256"]):
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         with z.open(member) as src, open(dst, "wb") as f:

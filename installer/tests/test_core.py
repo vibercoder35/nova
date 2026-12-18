@@ -167,6 +167,49 @@ class TestOfficialFile(unittest.TestCase):
         self.assertEqual(pkgmod.find_official(p, str(fwdir / "GX7M2V13.bin")).read_bytes(), data)
         self.assertEqual(set(pkgmod.official_names(p)), {"GX80_V13.bin", "GX85_V13.bin", "GX7M2V13.bin"})
 
+    def test_official_candidates_prefer_the_detected_models_file(self):
+        work = fresh("officialorder")
+        fwdir = work / "firmware"
+        for card, want in (("GX80_V13.bin", "GX80_V13.zip"), ("GX85_V13.bin", "GX85_V13.zip"),
+                           ("GX7M2V13.bin", "GX7M2V13.zip")):
+            p = json.loads(json.dumps(P13))
+            p["card_name"] = card
+            p["official_package"]["search"] = [str(fwdir / "first" / "GX80_V13.zip"),
+                                               str(fwdir / "second" / "GX80_V13.zip")]
+            got = [c for c in pkgmod.official_candidates(p) if c.parent.parent == fwdir]
+            names = [f"{c.parent.name}/{c.name}" for c in got]
+            self.assertEqual(names[:2], [f"first/{want}", f"second/{want}"], (card, names))
+            self.assertEqual(len(names), 6)
+
+    def test_official_zip_selected_and_unpacked_for_detected_model(self):
+        work = fresh("officialpick")
+        fwdir = work / "firmware"
+        fwdir.mkdir()
+        images = {}
+        for stem in ("GX80_V13", "GX85_V13", "GX7M2V13"):
+            data = (stem + " official image ").encode() * 100
+            images[stem] = data
+            with zipfile.ZipFile(fwdir / f"{stem}.zip", "w") as zf:
+                zf.writestr(f"{stem}.bin", data)
+        for stem in ("GX80_V13", "GX85_V13", "GX7M2V13"):
+            p = json.loads(json.dumps(P13))
+            p["card_name"] = f"{stem}.bin"
+            p["official_package"].update(size=len(images[stem]), sha256=hashlib.sha256(images[stem]).hexdigest(),
+                                         search=[str(fwdir / "GX80_V13.zip")])
+            got = pkgmod.find_official(p)
+            self.assertEqual(got.name, f"{stem}.bin")
+            self.assertEqual(got.read_bytes(), images[stem])
+
+    @unittest.skipUnless(all(have(f"firmware/{n}") for n in                             ("GX80_V13.zip", "GX85_V13.zip", "GX7M2V13.zip")),
+                         "downloaded Panasonic firmware files missing")
+    def test_downloaded_official_files_match_each_detected_model(self):
+        for card in ("GX80_V13.bin", "GX85_V13.bin", "GX7M2V13.bin"):
+            p = json.loads(json.dumps(P13))
+            p["card_name"] = card
+            got = pkgmod.find_official(p)
+            self.assertEqual(got.name, card)
+            self.assertEqual(pkgmod.sha_file(got), P13["official_package"]["sha256"])
+
     @unittest.skipUnless(have("ext/opencode_tmp/gx80-firmware/GX80_V13.zip"), "official v1.3 zip missing")
     def test_official_zip_accepted(self):
         p = json.loads(json.dumps(P13))

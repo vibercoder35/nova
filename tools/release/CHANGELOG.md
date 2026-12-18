@@ -9,9 +9,9 @@ loader API level it requires.
 
 ### Fixed
 - **NOVA Installer on GX85 / GX7 Mark II**: write the firmware update on the SD card under the detected camera model's
-  file name (`GX80_Vxx.bin`, `GX85_Vxx.bin` or `GX7M2Vxx.bin`) for install and Remove NOVA, accept Panasonic's official
-  download under any of the three names, and park any of those file names at the final card cleanup. Panasonic uses
-  the same image for all three.
+  file name (`GX80_Vxx.bin`, `GX85_Vxx.bin` or `GX7M2Vxx.bin`) for install and Remove NOVA, use Panasonic's official
+  download for the detected model first (other body names are accepted as a fallback), and park any of those file
+  names at the final card cleanup. Panasonic uses the same image for all three.
 
 ## [1.0.0] - 2026-12-02
 
