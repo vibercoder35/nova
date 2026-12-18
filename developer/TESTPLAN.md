@@ -1,9 +1,13 @@
 # NOVA — hardware tests (RAM only, over USB)
 
+> **Historical test plans.** The lists below record checks from earlier builds. Paths use the current repository layout
+> (`developer/out`, `developer/out/card`, `tools/release`). For the current hardware test status, see
+> [INSTALLER.md §16](INSTALLER.md#16-what-has-been-tested).
+
 ## Release candidate rc1 (22 November 2026) — release checks on the camera, safest first
 
-Card: `out/card_rc1/` (`GX80LDR.BIN` dispatcher + `NOVA12.BIN` + `NOVA13.BIN` + `NOVALUTS.BIN` + `NOVALANG.BIN` +
-`THEME2UI.BIN` + `THEMEDCW.BIN`), or the release zip from `dist/make_release.py` unpacked to the card root. Compile/link
+Card: `developer/out/card_rc1/` (`GX80LDR.BIN` dispatcher + `NOVA12.BIN` + `NOVA13.BIN` + `NOVALUTS.BIN` + `NOVALANG.BIN` +
+`THEME2UI.BIN` + `THEMEDCW.BIN`), or the release zip from `tools/release/make_release.py` unpacked to the card root. Compile/link
 only; nothing in rc1 is new code except the rename of the grain type (Lumix), the translations and a glyph fallback
 (Russian semi-bold 20 px letters drawn from the medium 20 px pack).
 
@@ -20,11 +24,12 @@ only; nothing in rc1 is new code except the rename of the grain type (Lumix), th
 | R9 | Settings: change three rows, power off/on | values kept (NOVA.CFG) | — |
 | R10 | (1.0) Video > 4K bitrate (experimental) 150 Mbps, 4K 30p, record 30 s; power off/on | records (V60 card), or the recording stops: then Camera, battery pull if blocked (known issue); after the restart the row shows Camera | recording died within 3 s: the row must be back on Camera with a note |
 
-## Firmware v1.3 (port13, 21 November 2026) — first session on a v1.3 body, safest first
+## Firmware v1.3 (port13, 21 November 2026) — historical first-session plan, safest first
 
-These builds have been verified only by static cross-checks and in the emulator, which ran v1.3 code with synthetic RAM
-(map/port-v13-feasibility.md, "Verification"). Nothing has run on a v1.3 camera yet. NOVA never writes flash or EEPROM.
-Removing the card always gives a stock camera. Note the result of each step before going on.
+These builds were verified by static cross-checks and in the emulator before the first camera session. Later sessions
+checked installation, startup and Remove NOVA on a GX80 (region EG) with firmware 1.3; not every NOVA feature was
+checked there. See [INSTALLER.md §16](INSTALLER.md#16-what-has-been-tested) for the current status. NOVA never writes
+flash or EEPROM. Removing the card always gives a stock camera. Note the result of each step before going on.
 
 Builds: `out/v13/` (`FW=13 ./build.sh`) and `out/card/` (`CARD=1 ./build.sh`: `GX80LDR.BIN` dispatcher + `NOVA12.BIN` +
 `NOVA13.BIN`). Firmware check: every build reads four program words at start-up (src/fwid.h). On a firmware it was not
@@ -103,7 +108,7 @@ hand: removing the card (or renaming GX80LDR.BIN) always gives a stock camera; N
 
 ## Build 4 — first session (20 November 2026)
 
-Rows N1, B1 and B6 below describe the old backdrop/hold design and no longer apply. Use `NOVA_OUT=.../mod/out/b4/`.
+Rows N1, B1 and B6 below describe the old backdrop/hold design and no longer apply. Use `NOVA_OUT=.../developer/out/b4/`.
 
 | # | Step | Expect | If not |
 |---|---|---|---|
@@ -166,7 +171,7 @@ LUT by record index and name. New reads for the PC tools (symbols in `out/b2/nov
 | N11 | Fine-tune → Texture (video / live) Standard at ISO 3200 | finer noise visible in live view and video (sensor noise, not film grain) | — |
 | N12 | Video → Synchro Scan (Creative Video M, 4K30, 1/50): ON, then peek on Frequency and turn the dial 49.9…50.3 Hz filming a 50 Hz light (expo-timing §4.5); chip shows "SS 50.00 Hz" | banding rolls and stops | restart: hook problem, leave off |
 | N13 | Video → 4K 24p = 23.98p / 24.00p full width (16:9 aspect): record; then Off; Open gate refused while on | file 3840×2160, full-width FOV; Off restores | freeze: battery out |
-| N14 | Tools → USB webcam (plain live view, recording mode, no HDMI cable); on the PC the GX80 Webcam app (`dist/webcam`), Start (map/webcam.md) | 1920x1080 at ~30 fps in the app preview and in the virtual camera; HUD row Off = stable mode | error code in the status line (map/webcam.md §5); `a:\\UCAMSTAL.TXT` after a stall |
+| N14 | Tools → USB webcam (plain live view, recording mode, no HDMI cable); on the PC the GX80 Webcam app (`webcam/app`), Start (map/webcam.md) | 1920x1080 at ~30 fps in the app preview and in the virtual camera; HUD row Off = stable mode | error code in the status line (map/webcam.md §5); `a:\\UCAMSTAL.TXT` after a stall |
 
 
 Nothing here writes flash or EEPROM. Way out at any point: remove the battery. If the camera restarts by itself, a hook

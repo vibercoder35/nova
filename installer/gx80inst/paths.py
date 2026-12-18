@@ -82,9 +82,23 @@ def script(name: str) -> Path:
 def bundled_nova():
     """The NOVA release shipped with the installer (data/nova/NOVA-<version>.zip; GX80_NOVA_ZIP overrides). The final
     card step installs it when no --nova is given. One release serves firmware 1.2 and 1.3 (card dispatcher)."""
+    import re
     env = os.environ.get("GX80_NOVA_ZIP")
     if env:
-        return Path(env) if Path(env).is_file() else None
+        p = Path(env)
+        if not p.is_file():
+            from . import EXIT_START, InstallerError
+            raise InstallerError(f"GX80_NOVA_ZIP points to a file that was not found: {p}. Fix: correct the path "
+                                 "or remove the variable.", EXIT_START)
+        return p
     d = INSTALLER_DIR / "data" / "nova"
-    zips = sorted(d.glob("NOVA-*.zip")) if d.is_dir() else []
-    return zips[-1] if len(zips) == 1 else (max(zips, key=lambda p: p.stat().st_mtime) if zips else None)
+    zips = list(d.glob("NOVA-*.zip")) if d.is_dir() else []
+    if not zips:
+        return None
+
+    def version_key(p):
+        m = re.search(r"NOVA-(\d+(?:\.\d+)*)", p.name)
+        nums = tuple(int(x) for x in m.group(1).split(".")) if m else ()
+        return nums, p.name
+
+    return max(zips, key=version_key)

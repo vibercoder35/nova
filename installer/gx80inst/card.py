@@ -184,13 +184,24 @@ def filesystem_of(path, system: Optional[str] = None, mounts_text: Optional[str]
                 return parts[2].lower()
     if system == "Darwin":
         try:
-            r = subprocess.run(["diskutil", "info", p], capture_output=True, text=True, timeout=15)
+            r = subprocess.run(["diskutil", "info", "-plist", p], capture_output=True, text=True, timeout=15,
+                               env=dict(os.environ, LC_ALL="C", LANG="C"))
         except (OSError, subprocess.SubprocessError):
             return None
         if getattr(r, "returncode", 1) != 0:
             return None
+        stdout = getattr(r, "stdout", "") or ""
+        try:
+            import plistlib
+            pl = plistlib.loads(stdout.encode("utf-8"))
+            if isinstance(pl, dict):
+                fs = pl.get("FilesystemType") or pl.get("FilesystemName") or pl.get("FilesystemUserVisibleName")
+                if isinstance(fs, str) and fs.strip():
+                    return fs.strip().lower()
+        except Exception:
+            pass
         bundle = personality = None
-        for line in (getattr(r, "stdout", "") or "").splitlines():
+        for line in stdout.splitlines():
             key, sep, value = line.partition(":")
             if not sep:
                 continue
@@ -278,7 +289,11 @@ def check_ready(card: Path, need: int) -> list[str]:
     except OSError:
         probs.append("The card cannot be written (it is locked or read-only). Fix: take it out, slide the small "
                      "switch on its side away from LOCK, and put it back.")
-    free = shutil.disk_usage(card).free
+    try:
+        free = shutil.disk_usage(card).free
+    except OSError as e:
+        probs.append(f"The card's free space cannot be read ({e}). Fix: put the card in the reader again.")
+        return probs
     if free < need + MIN_FREE_MARGIN:
         probs.append(f"The card does not have enough free space: {free // 1048576} MB free, "
                      f"{(need + MIN_FREE_MARGIN) // 1048576} MB needed. Fix: use a card of at least 1 GB, formatted "
@@ -288,9 +303,15 @@ def check_ready(card: Path, need: int) -> list[str]:
 
 def root_files(card: Path) -> list[Path]:
     out = []
-    for e in sorted(os.scandir(card), key=lambda e: e.name.upper()):
-        if e.is_file() and not e.name.startswith("."):
-            out.append(Path(e.path))
+    try:
+        with os.scandir(card) as it:
+            entries = sorted(it, key=lambda e: e.name.upper())
+        for e in entries:
+            if e.is_file() and not e.name.startswith("."):
+                out.append(Path(e.path))
+    except OSError as e:
+        raise InstallerError(f"The card folder {card} cannot be read ({e}). Fix: check that the card is in the "
+                             "reader, then try again.", EXIT_START) from None
     return out
 
 
@@ -307,11 +328,14 @@ def verify_card_files(card, expected) -> list[str]:
     nc = _nova_card()
     probs = []
     for name, digest in expected:
-        p = nc.card_path_of(Path(card), name)
-        if p is None:
-            probs.append(f"{name} is not on the card")
-        elif sha_file(p) != digest:
-            probs.append(f"{name} on the card is not what was written")
+        try:
+            p = nc.card_path_of(Path(card), name)
+            if p is None:
+                probs.append(f"{name} is not on the card")
+            elif sha_file(p) != digest:
+                probs.append(f"{name} on the card is not what was written")
+        except OSError as e:
+            probs.append(f"{name} cannot be read: {e}")
     try:
         for e in os.scandir(card):
             if e.name.upper().endswith(".NOVATMP"):
@@ -325,9 +349,34 @@ def _nova_status_problems(card, nc) -> list[str]:
     import contextlib
     import io
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = nc.main(["status", str(card)])
-    return [] if rc == 0 else ["the NOVA files on the card do not match the release: " + " ".join(buf.getvalue().split())[:200]]
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = nc.main(["status", str(card)])
+    except OSError as e:
+        return [f"the NOVA files on the card cannot be checked: {e}"]
+    if rc == 0:
+        return []
+    detail = " ".join(buf.getvalue().split())
+    return ["the NOVA files on the card do not match the release"
+            + (": " + detail[:200] if detail else f" (exit code {rc})")]
+
+
+def _nova_release_card_problems(card: Path, rel, nc) -> list[str]:
+    """Compare the installed card manifest with a specific release archive."""
+    try:
+        card_m = nc.read_card_manifest(card)
+    except nc.NovaError as e:
+        return [str(e)]
+    if card_m is None:
+        return ["NOVA is not installed on this card (no NOVA-MANIFEST.json)"]
+    problems = []
+    if card_m.get("version") != rel.manifest.get("version"):
+        problems.append(f"the card has NOVA {card_m.get('version', '?')}, not release {rel.manifest.get('version', '?')}")
+    want = {f["path"].upper(): (f.get("size"), f.get("sha256")) for f in rel.manifest.get("files", [])}
+    have = {f["path"].upper(): (f.get("size"), f.get("sha256")) for f in card_m.get("files", [])}
+    if want != have:
+        problems.append("the NOVA files on the card are from another release")
+    return problems
 
 
 def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, system=None) -> str:
@@ -354,7 +403,8 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
 
     def out(cmd, timeout=60):
         try:
-            r = run(cmd, capture_output=True, text=True, timeout=timeout)
+            r = run(cmd, capture_output=True, text=True, timeout=timeout,
+                    env=dict(os.environ, LC_ALL="C", LANG="C"))
             text = (r.stdout or "").strip()
             if r.returncode != 0 and not text:
                 text = (getattr(r, "stderr", "") or "").strip()
@@ -376,10 +426,18 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
             parent = f"/dev/{parent.splitlines()[0]}" if rc == 0 and parent else None
             if out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])[0] == 0:
                 rc, text = out(["udisksctl", "mount", "-b", src, "--no-user-interaction"])
-                m = re.search(r" at (.+?)\.?$", text) if rc == 0 else None
+                again = None
+                if rc == 0:
+                    rc2, info2 = out(["findmnt", "-n", "-P", "-o", "SOURCE,TARGET,FSTYPE", "--source", src])
+                    if rc2 == 0 and info2:
+                        try:
+                            fields2 = dict(kv.split("=", 1) for kv in shlex.split(info2) if "=" in kv)
+                            if fields2.get("TARGET"):
+                                again = Path(fields2["TARGET"])
+                        except ValueError:
+                            again = None
                 verified = False
-                if m:
-                    again = Path(m.group(1))
+                if again is not None:
                     probs = verify_card_files(again, expected)
                     if nova:
                         probs += _nova_status_problems(again, _nova_card())
@@ -404,12 +462,24 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
                 return "ejected" if verified else "synced"
         return "synced"
     if system == "Darwin":
-        rc, info = out(["diskutil", "info", str(card)])
-        m = re.search(r"Device Node:\s+(\S+)", info) if rc == 0 else None
-        if not m:
+        rc, info = out(["diskutil", "info", "-plist", str(card)])
+        dev = None
+        if rc == 0:
+            try:
+                import plistlib
+                pl = plistlib.loads(info.encode("utf-8"))
+                ident = pl.get("DeviceIdentifier") if isinstance(pl, dict) else None
+                if isinstance(ident, str) and ident:
+                    dev = ident if ident.startswith("/dev/") else "/dev/" + ident
+            except Exception:
+                pass
+            if dev is None:
+                m = re.search(r"Device Node:\s+(\S+)", info)
+                if m:
+                    dev = m.group(1)
+        if not dev:
             out(["diskutil", "eject", str(card)])       # cannot find the device to remount and check: best effort
             return "synced"
-        dev = m.group(1)
         if out(["diskutil", "unmount", dev])[0] != 0:   # busy or not a removable volume: do not unplug it
             return "synced"
         if out(["diskutil", "mount", dev])[0] != 0:
@@ -449,6 +519,8 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
         nova_release_matches(prof, nova_zip)        # before anything on the card is moved or written
     writes, _ = plan_files(t, prof, purpose)
     need0 = sum((src.stat().st_size if isinstance(src, Path) else len(src)) for _, _, src, _, _ in writes)
+    if not card.is_dir():
+        raise InstallerError(check_ready(card, need0)[0], EXIT_START)
     probs = check_ready(card, need0) if not dry_run else ([] if has_dcim(card) or force else
                                                            check_ready(card, need0)[:1])
     if force and probs and probs[0].startswith("This card has not"):
@@ -464,6 +536,7 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
     tp_sha = prof["test_payload"]["sha256"]
     package_names = {n.upper() for n in card_file_names(prof)}
     holds = []
+    hold_expected: list = []
     for f in root_files(card):
         up = f.name.upper()
         if purpose == "final":
@@ -478,7 +551,11 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
             holds.append(f)     # the owner flashed with nothing else in the card root
 
     need = sum((src.stat().st_size if isinstance(src, Path) else len(src)) for _, _, src, _, _ in writes)
-    free = shutil.disk_usage(card).free
+    try:
+        free = shutil.disk_usage(card).free
+    except OSError as e:
+        raise InstallerError(f"The card's free space cannot be read ({e}). Fix: put the card in the reader again.",
+                             EXIT_START) from None
     ui.title(f"SD card: {card}  ({purpose})")
     for f in holds:
         ui.say(f"  move   {f.name}  ->  {HOLD_DIR}/<date-time>/{f.name}")
@@ -501,12 +578,14 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
         if holds:
             hold = nc.unique_dir(card / HOLD_DIR, stamp())
             hold.mkdir(parents=True)
+            hold_rel = hold.relative_to(card).as_posix()
             for f in holds:
                 before = sha_file(f)
                 dst = hold / f.name
                 shutil.move(str(f), str(dst))
                 if sha_file(dst) != before:
                     raise InstallerError(f"moving {f.name} to {hold} changed it", EXIT_WRITE)
+                hold_expected.append((f"{hold_rel}/{f.name}", before))
             ui.say(f"Moved {len(holds)} file(s) to {hold}")
         for name, what, src, digest, _ in writes:
             data = src.read_bytes() if isinstance(src, Path) else src
@@ -526,15 +605,18 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
         import contextlib
         import io
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             rc = nc.main(["install", str(nova_zip), str(card)] + (["--force"] if force else []))
         for line in buf.getvalue().splitlines():
             ui.raw("    | " + line)
         if rc != 0:
-            raise InstallerError(f"nova_card.py install failed (exit {rc})", EXIT_WRITE if rc == 3 else EXIT_VERIFY)
+            detail = " ".join(buf.getvalue().split())
+            raise InstallerError(f"nova_card.py install failed (exit {rc})"
+                                 + (f": {detail[:300]}" if detail else ""),
+                                 EXIT_WRITE if rc == 3 else EXIT_VERIFY)
     ui.say("Making sure everything has reached the card ...")
-    LAST_SETTLE = settle_card(card, [(name, digest) for name, _, _, digest, _ in writes], ui,
-                              nova=(purpose == "final" and bool(nova_zip)))
+    expected = [(name, digest) for name, _, _, digest, _ in writes] + hold_expected
+    LAST_SETTLE = settle_card(card, expected, ui, nova=(purpose == "final" and bool(nova_zip)))
     ui.say("Card ready. " + ("It was flushed, checked again and ejected: take it out of the computer."
                              if LAST_SETTLE == "ejected" else
                              "Eject it safely before removing it from the computer."))
@@ -566,20 +648,43 @@ def nova_release_matches(prof: dict, nova_zip: Path) -> None:
                              f"{prof['label']}, then start the installer again. Nothing was changed.", EXIT_START)
 
 
-def check_card(t: Targets, prof: dict, card: Path, purpose: str, ui) -> int:
+def check_card(t: Targets, prof: dict, card: Path, purpose: str, ui, nova_zip: Optional[Path] = None) -> int:
     """Re-verify the card (e.g. after ejecting and re-inserting it, so the data comes from the card, not a cache)."""
     nc = _nova_card()
+    card = Path(card)
+    if not card.is_dir():
+        raise InstallerError(f"The card folder {card} was not found. Put the card in the card reader and try again.",
+                             EXIT_START)
     writes, _ = plan_files(t, prof, purpose)
     bad = []
     for name, what, _, digest, _ in writes:
-        p = nc.card_path_of(Path(card), name)
-        if p is None:
-            bad.append(f"{name} missing")
-        elif sha_file(p) != digest:
-            bad.append(f"{name} differs")
-        else:
-            ui.say(f"  OK  {name} ({what})")
-    others = [f.name for f in root_files(Path(card)) if f.name.upper() not in {w[0].upper() for w in writes}]
+        try:
+            p = nc.card_path_of(card, name)
+            if p is None:
+                bad.append(f"{name} missing")
+            elif not p.is_file() or sha_file(p) != digest:
+                bad.append(f"{name} differs")
+            else:
+                ui.say(f"  OK  {name} ({what})")
+        except OSError as e:
+            bad.append(f"{name} cannot be read ({e})")
+    if purpose == "final":
+        if nova_zip:
+            try:
+                nova_release_matches(prof, nova_zip)
+                rel = nc.Release(nova_zip)
+            except InstallerError as e:
+                bad.append(str(e))
+            except (nc.NovaError, OSError, ValueError, KeyError) as e:
+                bad.append(f"NOVA release {nova_zip} cannot be read ({e})")
+            else:
+                for prob in _nova_release_card_problems(card, rel, nc):
+                    if prob not in bad:
+                        bad.append(prob)
+        for prob in _nova_status_problems(card, nc):
+            if prob not in bad:
+                bad.append(prob)
+    others = [f.name for f in root_files(card) if f.name.upper() not in {w[0].upper() for w in writes}]
     if others and purpose != "final":
         ui.warn("other files in the card root: " + ", ".join(others) + " (the owner flashed with none)")
     if bad:

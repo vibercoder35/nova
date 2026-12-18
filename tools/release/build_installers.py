@@ -12,7 +12,7 @@ Nothing here talks to a camera.
 Downloads are cached in tools/release/.cache and verified: python-build-standalone against pinned per-file
 SHA-256 values, the libusb wheels against the hashes pinned in installer/libusb-pins.txt.
 
-Output (dist/release/):
+Output (tools/release/out/installers/ in the repository; release/ in the maintainer's tree):
     NOVA-Installer-<ver>-linux-x64.tar.gz
     NOVA-Installer-<ver>-windows-x64.zip
     NOVA-Installer-<ver>-macos-arm64.zip      (contains "NOVA Installer.app")

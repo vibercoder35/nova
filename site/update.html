@@ -37,16 +37,16 @@
   <h1>Update NOVA</h1>
   <p class="sub">Updating is just copying files. You never need the first-time installer again.</p>
   <div class="steps">
-    <div class="card step"><h3>Download</h3><p>Get the latest <code>NOVA-1.0.0.zip</code> from the <a href="https://github.com/frxncyyy/nova/releases/latest">releases page</a>. One archive covers both firmware 1.2 and 1.3.</p></div>
+    <div class="card step"><h3>Download</h3><p>Get the latest <code>NOVA-X.Y.Z.zip</code> (use the version shown there) from the <a href="https://github.com/frxncyyy/nova/releases/latest">releases page</a>. One archive covers both firmware 1.2 and 1.3.</p></div>
     <div class="card step"><h3>Drag onto the card</h3><p>Unpack it and drag the files onto the top level of the SD card (<code>GX80LDR.BIN</code>, <code>NOVA12.BIN</code>, <code>NOVA13.BIN</code> and the data files). Let the computer replace the old files.</p></div>
     <div class="card step"><h3>Switch on</h3><p>Done. Your settings (<code>NOVA.CFG</code>) and your own LUTs (<code>LUTS</code>) are kept – they are not in the release.</p></div>
   </div>
   <h2 style="margin-top:44px">Prefer a careful check?</h2>
-  <p>The small helper <code>nova_card.py</code> (standard Python, no extra installs) checks every file, backs up the old ones on the card and reads each new file back:</p>
-<pre><code>python nova_card.py verify  NOVA-1.0.0.zip
-python nova_card.py install NOVA-1.0.0.zip E:\              (Windows)
-python nova_card.py install NOVA-1.0.0.zip /Volumes/LUMIX   (macOS)
-python nova_card.py install NOVA-1.0.0.zip /media/you/LUMIX (Linux)
+  <p>The small helper <code>nova_card.py</code> (standard Python, no extra installs) checks every file, backs up the old ones on the card and reads each new file back. Replace <code>X.Y.Z</code> in the examples with the version you downloaded:</p>
+<pre><code>python nova_card.py verify  NOVA-X.Y.Z.zip
+python nova_card.py install NOVA-X.Y.Z.zip E:\              (Windows)
+python nova_card.py install NOVA-X.Y.Z.zip /Volumes/LUMIX   (macOS)
+python nova_card.py install NOVA-X.Y.Z.zip /media/you/LUMIX (Linux)
 python nova_card.py status  E:\</code></pre>
   <div class="note">Each release lists the SHA-256 checksum of its archive. Only use official releases: a <code>GX80LDR.BIN</code> on the card runs with full access to the camera. To update the standalone <a href="webcam.html">NOVA Webcam</a> app, simply download the new archive and replace its folder.</div>
 </div></section>

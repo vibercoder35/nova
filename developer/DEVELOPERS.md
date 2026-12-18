@@ -50,7 +50,7 @@ developer/
   docs/ENGINEERING-NOTES.md   my build-by-build engineering notebook (memory maps, hook sites, decisions)
 installer/            installer engine (Python, standard library only), project files, tests: see INSTALLER.md
 app/                  native installer app (C# / Avalonia 11, .NET 8; Windows, macOS, Linux)
-tools/release/        make_release.py, build_installers.py, nova_card.py, test_dist.py, RELEASING.md, CHANGELOG.md
+tools/release/        make_release.py, build_installers.py, build_webcam.py, nova_card.py, test_dist.py, test_site.py, tests/, RELEASING.md, CHANGELOG.md
 docs/                 user guide and images
 site/                 static project website
 ```
@@ -302,7 +302,8 @@ are git-ignored there. `emu.py` and the tests look in `GX80_ROOT` first, then wa
 |---|---|---|---|
 | `python3 test/lut/compose_check.py` | LUT maths of `lutc.c` against a float reference | numpy, `out/NOVALUTS.BIN` | seconds |
 | `python3 test/lut/vlog_check.py` | V-Log base composition of `cube.c` | numpy | seconds |
-| `cd ../tools/release && python3 -m unittest` | release archive, card helper, website and user-doc checks | – | seconds |
+| `cd ../tools/release && python3 -m unittest discover -s . -t .` | release archive, installer and webcam build tools, card helper, website and user-doc checks | – | seconds |
+| `dotnet run --project ../app/tests/Gx80Installer.Tests.csproj -c Release`, `dotnet run --project ../webcam/app/tests/NovaWebcam.Tests.csproj -c Release`, `sh ../app/tests/test_dev_scripts.sh` | installer app, webcam app and development-script checks (run from `developer/`) | .NET 8 SDK, `sh` | seconds |
 | `cd ../webcam/tests && python3 -m unittest discover -s . -t .` | NOVA Webcam engine and protocol tests (need numpy + Pillow; those tests skip cleanly without them) | numpy, Pillow | seconds |
 | `python3 test/host/test_firmware_fixes.py` | host tests of the on-camera C fixes: NOVA.CFG number parsing, `.cube` parser (domains, long lines, work size), `NOVALANG.BIN` validation (with ASan/UBSan when available), USB webcam stall/slot logic, `build.sh` compile-failure handling | `cc` | seconds |
 | `cd ../installer/tests && python3 -m unittest discover -s . -t .` | installer engine: flow, protocol, card handling, Remove NOVA, codec (simulated camera; 150+ tests) | Panasonic's firmware / workspace for the package tests (`GX80_REPO`), otherwise those skip | ~1½ min |
@@ -390,9 +391,9 @@ REFUSE – it never guesses), re-takes the original-byte checks from the v1.3 im
 install anything on a firmware it was not built for (`src/fwid.h`).
 
 `FW=13` needs `decrypted_v12/` and `decrypted_v13/` in the [firmware workspace](#61-the-firmware-workspace-bring-your-own)
-and builds a model cache (`tools/port13/cache/`, git-ignored) on first use. Status: **verified statically, in the
-emulator, and fully tested on my Lumix GX80 (region EG) on firmware 1.3 (installer, Remove NOVA, all camera features,
-and 1080p USB webcam on Linux and Windows).**
+and builds a model cache (`tools/port13/cache/`, git-ignored) on first use. Status: verified statically and in the
+emulator. On a real **Lumix GX80 (region EG)** running firmware 1.3, installation, startup and Remove NOVA were tested;
+not every NOVA feature was checked. The current test table is in [INSTALLER.md §16](INSTALLER.md#16-what-has-been-tested).
 Details and the checklist after a source change: [tools/port13/README.md](tools/port13/README.md).
 
 ## 11. Publishing the website

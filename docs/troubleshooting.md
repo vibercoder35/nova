@@ -90,7 +90,7 @@ the installer and choose **Remove NOVA**: see [Removing NOVA](installation-first
 ## The installer says it needs Panasonic's firmware file
 
 It builds the update files from Panasonic's own firmware, which I cannot distribute directly. Download the file for
-your camera model and version from [Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/):
+your camera model and version from [Panasonic's support page](https://av.jpn.support.panasonic.com/support/global/cs/dsc/):
 DMC-GX80 uses `GX80_V12.bin` / `GX80_V13.bin`, DMC-GX85 uses `GX85_V12.bin` / `GX85_V13.bin`, and DMC-GX7 Mark II
 uses `GX7M2V12.bin` / `GX7M2V13.bin`. The 1.3 download is a `.zip` that works as it is; for 1.2, unpack the download
 for your model to get the `.bin`. Save it in **Downloads** and press *Choose the file…* (or drop it on the window).

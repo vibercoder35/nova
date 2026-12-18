@@ -2,8 +2,10 @@
 
 [Home](../README.md) · [First-time installation](installation-first-time.md) · [Using NOVA](using-nova.md) · **Features** · [Webcam](webcam.md) · [Languages](languages.md) · [Troubleshooting](troubleshooting.md)
 
-All screenshots come from NOVA's PC simulator, which runs the same menu code as the camera. All features listed below
-have been tested on my **Lumix GX80 (region EG)** running firmware **1.2 and 1.3**.
+All screenshots come from NOVA's PC simulator, which runs the same menu code as the camera. Most features listed below have
+been tested on my **Lumix GX80 (region EG)** running firmware **1.2**. Installation, startup and Remove NOVA were
+tested on firmware **1.3**, but not every NOVA feature was checked on 1.3. The full test status is in
+[What has been tested](../developer/INSTALLER.md#16-what-has-been-tested).
 
 ---
 
@@ -202,10 +204,11 @@ row.
 - **Reset NOVA settings** – everything back to default (asks first).
 - **USB webcam (1080p, 30 fps)** – streams crisp 1920×1080 MJPEG over the camera's USB cable (virtual HDMI path,
   no capture card needed) using the standalone **NOVA Webcam** app for Windows, macOS and Linux. Tested on my Lumix
-  GX80 (region EG) on Linux and Windows (firmware 1.2 and 1.3). Optional **Camera HUD** overlay *(experimental, off by
-  default)*. Full guide: **[docs/webcam.md](webcam.md)**.
-- **Save / restore camera settings** – save the camera's settings to the card (`NOVACSnn.BIN`), check or delete a saved
-  file. Restoring from the card is not in this build.
+  GX80 (region EG) with firmware 1.2 on Linux and Windows, and with firmware 1.3 on Linux. Optional **Camera HUD** overlay
+  *(experimental, off by default)*. Full guide: **[docs/webcam.md](webcam.md)**.
+- **Save / reload camera settings** – keep up to 10 camera-settings files on the card (`NOVACSnn.BIN`): save the
+  camera's settings, check or delete a file. With **Auto save + reload** on, NOVA saves settings to the file when they
+  change (never while recording) and loads the saved file when NOVA starts.
 - **About** – NOVA version, firmware and the camera's **shutter count**.
 
 <p>

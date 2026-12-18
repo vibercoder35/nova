@@ -279,6 +279,9 @@ def run_engine(t, a, fn, help_screen) -> int:
     log_dir = Path(a.log_dir) if getattr(a, "log_dir", None) else paths.log_dir()
     ui = EngineUI(None if demo else default_log_path(log_dir, "engine"), out=wire)
     ui.send({"t": "hello", "version": __version__, "protocol": PROTOCOL})
+    if getattr(ui, "log_error", None):
+        ui.send({"t": "say", "text": f"WARNING: the log file could not be opened ({ui.log_error}); continuing "
+                                      "without a log file.", "level": "warn"})
     ui.start_progress_watch()
 
     def reader():

@@ -57,6 +57,35 @@ int main(void)
     CHECK(memcmp(m_ecapp, "\x99\x88\x77\x66", 4) == 0, "g9_ae_remove leaves a foreign EC hook untouched");
     CHECK(memcmp(m_ofs76, o_ofs76, 4) == 0 && g_hook == 0 && g_on == 0, "g9_ae_remove restores its offset patch and clears state");
 
+    /* after a foreign overwrite, apply must refuse instead of writing over it */
+    memset(&c, 0, sizeof c); c.minss_photo = 19; c.minss_flash = 1; c.expo_ofs[0] = 1;
+    r = g9_ae_apply(&c);
+    CHECK(r == G9P_ERR_STATE && memcmp(m_flash1, "\xAA\xBB\xCC\xDD\xEE\x01", 6) == 0 &&
+          memcmp(m_ecapp, "\x99\x88\x77\x66", 4) == 0 && memcmp(m_entry, o_entry, 6) == 0,
+          "g9_ae_apply refuses when a foreign patch remains");
+
+    /* foreign stock-data site before writing anything: no partial apply */
+    stock(); g_ok = 1; memset(&c, 0, sizeof c); c.minss_photo = 19; c.minss_flash = 1;
+    memcpy(m_flash2, "\x11\x22\x33\x44\x55\x66", 6);
+    r = g9_ae_apply(&c);
+    CHECK(r == G9P_ERR_STATE && memcmp(m_entry, o_entry, 6) == 0 && memcmp(m_flash1, o_flash1, 6) == 0 &&
+          memcmp(m_flash2, "\x11\x22\x33\x44\x55\x66", 6) == 0,
+          "g9_ae_apply refuses before writing when a needed site is foreign");
+
+    /* foreign EC hook site: expo-only apply refuses */
+    stock(); g_ok = 1; memset(&c, 0, sizeof c); c.expo_ofs[1] = -2;
+    memcpy(m_ecapp, "\x44\x33\x22\x11", 4);
+    r = g9_ae_apply(&c);
+    CHECK(r == G9P_ERR_STATE && memcmp(m_ecapp, "\x44\x33\x22\x11", 4) == 0,
+          "g9_ae_apply refuses to overwrite a foreign EC hook");
+
+    /* a foreign overwrite found by g9_ae_remove during re-apply also blocks the new apply */
+    stock(); g_ok = 1; memset(&c, 0, sizeof c); c.minss_photo = 19; c.minss_flash = 1; c.expo_ofs[0] = 1;
+    CHECK(g9_ae_apply(&c) == 0, "g9_ae_apply sets up a patch set for the re-apply ownership test");
+    m_entry[1] = 0x5a;
+    r = g9_ae_apply(&c);
+    CHECK(r == G9P_ERR_STATE && m_entry[1] == 0x5a, "g9_ae_apply refuses after remove skips a foreign patch");
+
     /* a fresh apply with the video ISO ceiling only: the EC hook plus movw patch restore cleanly */
     stock(); g_ok = 1; memset(&c, 0, sizeof c); c.iso_hi_video = 4000; c.expo_ofs[1] = -2;
     r = g9_ae_apply(&c);

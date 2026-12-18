@@ -306,6 +306,22 @@ class TestLoopbackDetection(unittest.TestCase):
             self.assertIsNone(plan.primary)
             self.assertIn("video", plan.why_no_primary)
 
+    def test_unreadable_loopback_uses_sysfs_and_shows_permission_help(self):
+        with tmpdir() as d:
+            root = Path(d)
+            (root / "dev").mkdir()
+            (root / "dev" / "video10").touch()
+            info = root / "sys/class/video4linux/video10"
+            info.mkdir(parents=True)
+            (info / "name").write_text("GX80 Webcam\n")
+            st = checks.find_loopback(str(root), lambda dev: None, lambda p, m: False)
+            self.assertEqual(os.path.basename(st.device), "video10")
+            self.assertFalse(st.writable)
+            plan = core.plan_outputs("linux", loopback=st)
+            self.assertIsNone(plan.primary)
+            self.assertIn("video", plan.why_no_primary)
+            self.assertIn("group", plan.why_no_primary)
+
     def test_querycap_ioctl_mocked(self):
         def fake_ioctl(fd, req, cap):
             self.assertEqual(req, checks.VIDIOC_QUERYCAP)
@@ -524,6 +540,30 @@ class TestHudCompositorTiles(unittest.TestCase):
                 self.assertTrue(any(y0 + pre.shape[0] == h for y0, x0, x1, pre, inv in tiles))
                 f = np.zeros((h, w, 3), np.uint8)
                 comp._blend_tiles(f, tiles)                    # must not raise on partial edge tiles
+
+
+class TestTvHudOrderAndSignature(unittest.TestCase):
+    def test_tv_sample_reads_alpha_from_the_configured_byte_order(self):
+        hdr = types.SimpleNamespace(tvosd_wh=(64 << 16) | 64, tvosd_stride=256, tvosd_addr=0x05000000)
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.args = types.SimpleNamespace(hud_order="rgba", hud="on")
+        src.ring = types.SimpleNamespace(hdr=lambda: hdr)
+        src._tv_slot0 = lambda h, size: 0x06000000
+        src._tv_t_sample = 0.0
+        row = bytes([255, 255, 255, 0]) * 64            # rgba: alpha is byte 3, not byte 0
+        src.tr = types.SimpleNamespace(read=lambda a, l: row * (l // 256))
+        src._read_osd_tv_chunk(hdr)
+        self.assertIsNotNone(getattr(src, "_tv_job", None), "transparent rgba sample must be accepted")
+
+    def test_tv_finish_failure_does_not_remember_the_failed_signature(self):
+        class Hud:
+            def set_osd(self, rgba, size=None):
+                raise RuntimeError("set_osd failed")
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.args = types.SimpleNamespace(hud_order="abgr", hud_dump="")
+        src.hud, src._hud_sig, src._tv_smp = Hud(), 42, None
+        src._tv_finish(bytes(8 * 8 * 4), (8, 8, 32), 0x05000000, 0, (64, 64))
+        self.assertEqual(src._hud_sig, 42)
 
 
 class TestReadOsdBounds(unittest.TestCase):

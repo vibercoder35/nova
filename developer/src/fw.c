@@ -65,7 +65,7 @@ static void nj_note(u32 a, const u8 *b, u32 n, int code)
     }
     if (j->n) { volatile nj_ent *e = &j->e[j->n - 1];                     /* coalesce sequential small writes (byte-wise tables) */
         if (!code && !e->code && e->addr + e->len == a && e->len + n <= 8) { for (u32 k = 0; k < n; k++) { e->orig[e->len + k] = ((volatile u8 *)a)[k]; e->mine[e->len + k] = b[k]; } e->len = (u8)(e->len + n); irq_restore(st); return; } }
-    if (j->n >= NJ_CAP - (code ? 0 : 48)) { j->overflow++; irq_restore(st); return; }   /* the last 48 entries are kept for code patches */
+    if (j->n >= NJ_CAP - (code == 1 ? 0 : 48)) { j->overflow++; irq_restore(st); return; }   /* reserve the last 48 entries for code patches only */
     volatile nj_ent *e = &j->e[j->n];
     e->addr = a; e->len = (u8)n; e->code = (u8)code; for (u32 k = 0; k < 8; k++) { e->orig[k] = k < n ? ((volatile u8 *)a)[k] : 0; e->mine[k] = k < n ? b[k] : 0; }
     j->n++; irq_restore(st);
@@ -188,7 +188,7 @@ int p_screenshot(void)                       /* slim: developer tool, TEST build
 extern void key_tramp(void);
 #define QN 32
 static volatile u32 q_keys[QN]; static volatile u32 q_head, q_tail;
-static void q_push(u32 k) { if (q_head - q_tail < QN) { q_keys[q_head % QN] = k; q_head++; } }
+static void q_push(u32 k) { u32 st = irq_lock(); if (q_head - q_tail < QN) { q_keys[q_head % QN] = k; q_head++; } irq_restore(st); }
 static u32 prev_raw, hold_scans, replay_bits, replay_scans, wait_release, rep_scans, combo_fired;
 static volatile u32 inject_mask;
 static volatile u32 bd_bits, bd_scans;                /* a short key press for the camera while NOVA is open */
@@ -273,6 +273,8 @@ static void sleep_ms(u32 ms);
 extern void ip_tramp(void); static int ip_hooked; volatile u32 nova_ip_calls, nova_ip_types;
 void feat_ip_edit(u8 *image, u32 type);
 void ip_edit(u8 *image, u32 type) { nova_ip_calls++; nova_ip_types |= 1u << (type & 31); if (image) feat_ip_edit(image, type); }
+static int site_is4(u32 a, const u8 *b) { for (int i = 0; i < 4; i++) if (p_peek8(a + (u32)i) != b[i]) return 0; return 1; }
+static u8 ip_patch[4], touch_patch[4];
 int p_ip_hook(int on)
 {
     static const u8 ORIG[4] = {0x10, 0xf0, 0xef, 0xfb};                 /* bl 0xf7024 */
@@ -281,8 +283,8 @@ int p_ip_hook(int on)
         u32 dst = (u32)&ip_tramp & ~1u, off = dst - (0xe6842 + 4);
         u32 s = (off >> 24) & 1, i1 = (off >> 23) & 1, i2 = (off >> 22) & 1; u8 b[4];
         u16 h1 = (u16)(0xf000 | (s << 10) | ((off >> 12) & 0x3ff)), h2 = (u16)(0xd000 | (((~(i1 ^ s)) & 1) << 13) | (((~(i2 ^ s)) & 1) << 11) | ((off >> 1) & 0x7ff));
-        b[0] = (u8)h1; b[1] = (u8)(h1 >> 8); b[2] = (u8)h2; b[3] = (u8)(h2 >> 8); p_code_patch(0xe6842, b, 4); ip_hooked = 1;
-    } else if (!on && ip_hooked) { p_code_patch(0xe6842, ORIG, 4); ip_hooked = 0; }
+        b[0] = (u8)h1; b[1] = (u8)(h1 >> 8); b[2] = (u8)h2; b[3] = (u8)(h2 >> 8); for (int i = 0; i < 4; i++) ip_patch[i] = b[i]; p_code_patch(0xe6842, b, 4); ip_hooked = 1;
+    } else if (!on && ip_hooked) { if (site_is4(0xe6842, ip_patch)) p_code_patch(0xe6842, ORIG, 4); ip_hooked = 0; }
     return ip_hooked;
 }
 u32 p_ip_calls(void) { return nova_ip_calls; }
@@ -321,8 +323,8 @@ int p_touch_enable(int on)
         u32 dst = (u32)&touch_tramp & ~1u, off = dst - (0x182408 + 4);
         u32 s = (off >> 24) & 1, i1 = (off >> 23) & 1, i2 = (off >> 22) & 1; u8 b[4];
         u16 h1 = (u16)(0xf000 | (s << 10) | ((off >> 12) & 0x3ff)), h2 = (u16)(0xd000 | (((~(i1 ^ s)) & 1) << 13) | (((~(i2 ^ s)) & 1) << 11) | ((off >> 1) & 0x7ff));
-        b[0] = (u8)h1; b[1] = (u8)(h1 >> 8); b[2] = (u8)h2; b[3] = (u8)(h2 >> 8); p_code_patch(0x182408, b, 4); touch_hooked = 1;
-    } else if (!on && touch_hooked) { p_code_patch(0x182408, ORIG, 4); touch_hooked = 0; touch_hold = 0; }
+        b[0] = (u8)h1; b[1] = (u8)(h1 >> 8); b[2] = (u8)h2; b[3] = (u8)(h2 >> 8); for (int i = 0; i < 4; i++) touch_patch[i] = b[i]; p_code_patch(0x182408, b, 4); touch_hooked = 1;
+    } else if (!on && touch_hooked) { if (site_is4(0x182408, touch_patch)) p_code_patch(0x182408, ORIG, 4); touch_hooked = 0; touch_hold = 0; }
     return touch_hooked;
 }
 /* camera-menu theme (theme2.c): level 0 stock, 1 colours, 2 + images, 3 + black background, 4 + typeface, 5 + S9 row layout */

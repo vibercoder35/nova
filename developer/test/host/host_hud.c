@@ -35,7 +35,12 @@ int disp_setsrc(u32 *s, u32 cb, u32 site) { (void)s; (void)cb; (void)site; retur
 volatile u32 disp_sync_on = 1;
 volatile u32 disp_release_wait_ms = 0;
 
-static int fails;
+static int fails, draws;
+static void draw_cb(hud_elem *e, u32 *px, int w, int h, void *user)
+{
+    (void)e; (void)user; draws++;
+    if (w > 0 && h > 0) px[0] = 0x11223344u;
+}
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL %s\n", m); fails++; } } while (0)
 int main(void)
 {
@@ -52,6 +57,18 @@ int main(void)
     CHECK(gui_got == 1 && hlock == 1 && ST.skipped_nolock == 1, "hud_swap_begin takes a free lock");
     hud_swap_end(0);
     CHECK(gui_got == 0 && hlock == 0 && hook_busy == 0, "hud_swap_end releases our lock");
+    /* single-buffer sprites (nbuf=1) must not be drawn while the compositor lock is held */
+    memset(E, 0, sizeof E); n_elem = 0; installed = 1; cur_style = 0; hlock = 0; draws = 0;
+    static u32 spr[16];
+    hud_elem *e = hud_add(7, HUD_SLOT_FIXED, 4, 4, spr, 0, draw_cb, 0);
+    CHECK(e != 0, "single-buffer HUD element added");
+    if (e) { hud_show(e, 1); hud_place(e, 0, 0); }
+    hlock = 1;
+    hud_tick(0);
+    CHECK(draws == 0 && e && e->dirty == 1 && e->seq == 0, "hud_tick skips single-buffer draw while lock is held");
+    hlock = 0;
+    hud_tick(0);
+    CHECK(draws == 1 && e && e->dirty == 0 && e->seq == 1 && spr[0] == 0x11223344u, "hud_tick draws single-buffer sprite under lock");
     if (!fails) printf("PASS hud\n");
     return fails ? 1 : 0;
 }

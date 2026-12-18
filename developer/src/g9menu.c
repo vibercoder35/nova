@@ -50,7 +50,7 @@ int g9p_fn_id(int i)
 }
 
 /* ------------------------------------------------------------------ state */
-static int ae_init = 1, night_init = 1, fn_init = 1;        /* 1 = not tried yet, 0 ok, <0 refused */
+static int ae_init = 1, night_init = 1, fn_init = 1, af_init = 1;   /* 1 = not tried yet, 0 ok, <0 refused */
 static int ae_on, night_on, fn_on_any, booted;
 char g9p_status_text[64];   /* last G9 action result (read by emu.py) */
 #define status g9p_status_text
@@ -143,15 +143,23 @@ int g9p_fn_code(int code)                                    /* UI task */
 }
 static int fn_apply(void)
 {
-    int need = 0, r = 0;
-    for (int k = 0; k < 2; k++) if (*FN_FN_V[k] && *FN_BTN_V[k]) need = 1;
+    int need = 0, af_need = 0, r = 0;
+    for (int k = 0; k < 2; k++) if (*FN_FN_V[k] && *FN_BTN_V[k]) {
+        need = 1;
+        if (g9p_fn_id(*FN_FN_V[k]) == G9FN_AF_SCOPE) af_need = 1;
+    }
     if (need) {
         if (once(&fn_init, g9_fnx_init) < 0) { st("NOVA Fn: ", err_text(fn_init)); return fn_init; }
-        g9_afscope_init();
         g9_fnx_cfg x = { 1, (u8)!!cfg.g9_lock_cursor, (u8)!!cfg.g9_lock_dial, (u8)!!cfg.g9_lock_disp, (u8)!!cfg.g9_rec_wb };
         g9_afscope_cfg a = { 1, (u8)cfg.g9_af_mag, (u8)!!cfg.g9_af_hold, (u8)cfg.g9_af_disp, (u8)!!cfg.g9_af_force };
-        g9_fnx_apply(&x); g9_afscope_apply(&a);
-    }
+        r = g9_fnx_apply(&x);
+        if (r < 0) { st("NOVA Fn: ", err_text(r)); return r; }
+        if (af_need) {
+            int ar = once(&af_init, g9_afscope_init);
+            if (ar == 0) ar = g9_afscope_apply(&a);
+            if (ar < 0) { slot_release(0); slot_release(1); g9_fnx_remove(); fn_on_any = 0; st("NOVA Fn: AF scope: ", err_text(ar)); return ar; }
+        } else if (af_init == 0) { g9_afscope_remove(); af_init = 1; }
+    } else if (af_init == 0) { g9_afscope_remove(); af_init = 1; }
     u32 hold = 0;
     for (int k = 0; k < 2; k++) {
         int want = (*FN_FN_V[k] && *FN_BTN_V[k]) ? *FN_BTN_V[k] - 1 : -1;

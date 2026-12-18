@@ -210,10 +210,10 @@
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
-              <TextBlock Classes="muted" TextWrapping="Wrap" FontSize="12.5" Text="{Binding LogPath, StringFormat='Log file: {0}'}" />
+              <TextBlock Classes="muted" TextWrapping="Wrap" FontSize="12.5" IsVisible="{Binding HasLogPath}" Text="{Binding LogPath, StringFormat='Log file: {0}'}" />
               <StackPanel Orientation="Horizontal" Spacing="14">
                 <Button Classes="primary big" Content="Close" Command="{Binding CloseCommand}" />
-                <Button Classes="secondary" Content="Open the log folder" Command="{Binding OpenLogCommand}" />
+                <Button Classes="secondary" IsVisible="{Binding HasLogPath}" Content="Open the log folder" Command="{Binding OpenLogCommand}" />
               </StackPanel>
             </StackPanel>
           </Border>

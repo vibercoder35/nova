@@ -20,9 +20,15 @@ class UI:
         self.width = width
         self.log_path = log_path
         self._log = None
+        self.log_error: Optional[str] = None
         if log_path is not None:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log = open(log_path, "a", encoding="utf-8")
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log = open(log_path, "a", encoding="utf-8")
+            except OSError as e:
+                self.log_error = str(e)
+                self.log_path = None
+                return
             self.log(f"gx80 installer {__version__} | python {sys.version.split()[0]} | "
                      f"{platform.system()} {platform.release()} {platform.machine()} | argv {sys.argv[1:]}")
 

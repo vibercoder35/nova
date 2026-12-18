@@ -49,17 +49,26 @@ def main() -> int:
     image = PROGRAM_V12.read_bytes()
     ref = image[BLOCK - SERVICE - BASE: BLOCK - SERVICE - BASE + 1024]
     official = ref[OFF:OFF + 64]
-    custom = pub_le(keyfile(args.key))
-    want_custom = ref[:OFF] + custom + ref[OFF + 64:]
+    key_path = Path(args.key)
+    custom = None
+    if args.apply or key_path.exists():          # read-only modes must never create a new private key
+        try:
+            custom = pub_le(keyfile(key_path))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"error: cannot read key {key_path}: {e}", file=sys.stderr)
+            return 2
+    want_custom = ref[:OFF] + custom + ref[OFF + 64:] if custom is not None else None
     log = {"time": time.strftime("%F %T"), "block": hex(BLOCK),
            "official_pub_sha256": hashlib.sha256(official).hexdigest(),
-           "custom_pub_sha256": hashlib.sha256(custom).hexdigest()}
+           "custom_pub_sha256": hashlib.sha256(custom).hexdigest() if custom is not None else None}
     usb = LibUSB()
     try:
         usb.open(0x04DA, 0x2370)
         before = read_block(usb, BLOCK)
         state = ("official" if before == ref else
-                 "custom" if before == want_custom else "UNKNOWN")
+                 "custom" if want_custom is not None and before == want_custom else "UNKNOWN")
+        if args.restore and state == "UNKNOWN" and before[:OFF] == ref[:OFF] and before[OFF + 64:] == ref[OFF + 64:]:
+            state = "custom"                     # only the key slot differs: restore needs no private key
         log["state_before"] = state
         print(f"block {BLOCK:#x}: {state}")
         if state == "UNKNOWN":
@@ -94,9 +103,17 @@ def main() -> int:
             return 1
         return 0
     finally:
-        usb.close()
-        out = HERE / "dumps" / f"pubkey_patch_{time.strftime('%Y%m%d_%H%M%S')}.json"
-        out.write_text(json.dumps(log, indent=1) + "\n")
+        try:
+            usb.close()
+        except OSError:
+            pass
+        try:
+            dumps = HERE / "dumps"
+            dumps.mkdir(parents=True, exist_ok=True)
+            out = dumps / f"pubkey_patch_{time.strftime('%Y%m%d_%H%M%S')}.json"
+            out.write_text(json.dumps(log, indent=1) + "\n")
+        except OSError:
+            pass
 
 if __name__ == "__main__":
     raise SystemExit(main())

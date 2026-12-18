@@ -216,10 +216,10 @@ def package(key: str, ver: str) -> Path:
     return dest
 
 
-def write_checksums(made: list[Path]) -> Path:
-    """Update OUT/SHA256SUMS-webcam for the archives built now; keep the other targets' entries, drop stale ones."""
+def write_checksums(made: list[Path], ver: str | None = None) -> Path:
+    """Update OUT/SHA256SUMS-webcam for the archives built now; keep other targets of this version, drop stale ones."""
     sums = OUT / "SHA256SUMS-webcam"
-    bi.merge_checksums(sums, made)
+    bi.merge_checksums(sums, made, match_prefix=f"NOVA-Webcam-{ver}-" if ver else None)
     return sums
 
 
@@ -228,13 +228,20 @@ def main() -> int:
     ap.add_argument("--only", help="comma list of: " + ", ".join(bi.TARGETS))
     ap.add_argument("--version", default=None, help="default: gx80webcam.__version__")
     a = ap.parse_args()
-    ver = a.version or re.search(r'__version__ = "([^"]+)"', (ENGINE / "gx80webcam" / "__init__.py").read_text()).group(1)
+    if a.version:
+        ver = a.version
+    else:
+        m = re.search(r'__version__ = "([^"]+)"', (ENGINE / "gx80webcam" / "__init__.py").read_text())
+        if not m:
+            raise SystemExit("cannot read __version__ from webcam/engine/gx80webcam/__init__.py")
+        ver = m.group(1)
+    ver = bi.validate_version(ver)
     keys = [k.strip() for k in a.only.split(",")] if a.only else list(bi.TARGETS)
     for k in keys:
         if k not in bi.TARGETS:
             raise SystemExit(f"unknown target {k}")
     made = [package(k, ver) for k in keys]
-    write_checksums(made)
+    write_checksums(made, ver)
     log("done:", ", ".join(p.name for p in made))
     return 0
 

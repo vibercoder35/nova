@@ -88,9 +88,10 @@ class TestBackupCompleteness(ReleaseCase):
         calls = []
 
         def flaky(dst, data):
-            calls.append(dst.name)
-            if len(calls) == 2:
-                raise OSError("disk full")
+            if "NOVA-backup" not in dst.parts:
+                calls.append(dst.name)
+                if len(calls) == 2:
+                    raise OSError("disk full")
             real_write(dst, data)
 
         with mock.patch.object(nc, "write_file", side_effect=flaky):

@@ -390,7 +390,9 @@ The packages are **not claimed to be byte-reproducible** (zip metadata, the .NET
 |---|---|
 | `cd installer/tests && python3 -m unittest discover -s . -t .` | everything below (~1½ min) |
 | `test_core.py` | the target data, the packages of both versions, the v1.3 derivation, the decision for every region and model; **the rebuild is bit-identical** (needs Panasonic's files: `GX80_OFFICIAL_V12` / `GX80_OFFICIAL_V13` or the workspace) |
+| `test_package.py` | firmware package handling: truncated files, atomic writes, atomic package build, command-line build checks and official zip safety |
 | `test_flow.py` | the whole flow against a simulated camera for both versions: dry run, every confirmation, every "idiot-proof" situation, resume, the RAM-key step, the quick calibration copy, the card choice, loader repair, Remove NOVA |
+| `test_hardening.py` | backup script validation, signing exit codes, card command options, demo state rules and engine warning level |
 | `test_engine.py` | the protocol: a real engine process in demo mode, answered like a user; stdout is only JSON (also with a legacy console encoding); stages in order; screens structured; the update confirmation needs a tick and locks the window; declining writes nothing; Remove NOVA |
 | `test_card_platform.py` | card finding per system, the libusb lookup, USB hints, the card drop-down and its filters, `settle_card` against fake `udisksctl`/`findmnt` (including "never unmount a non-card") |
 | `test_cli.py` | command line, one-line results, byte-compilation under every interpreter on the machine, Python 3.8 syntax, the standard-library-only audit |

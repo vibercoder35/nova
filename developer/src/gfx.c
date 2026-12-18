@@ -127,10 +127,20 @@ static const comp *comp_of(const font *f, unsigned cp)
 static unsigned next_cp(const char **s)
 {
     const u8 *p = (const u8 *)*s; unsigned c = *p++;
-    if (c >= 0xf0) { c = ((c & 7) << 18) | ((p[0] & 63) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); p += 3; }
-    else if (c >= 0xe0) { c = ((c & 15) << 12) | ((p[0] & 63) << 6) | (p[1] & 63); p += 2; }
-    else if (c >= 0xc0) { c = ((c & 31) << 6) | (p[0] & 63); p += 1; }
+    if (c >= 0xf0) {
+        if (!p[0] || !p[1] || !p[2] || (p[0] & 0xc0) != 0x80 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80) goto bad;
+        c = ((c & 7) << 18) | ((p[0] & 63) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); p += 3;
+    } else if (c >= 0xe0) {
+        if (!p[0] || !p[1] || (p[0] & 0xc0) != 0x80 || (p[1] & 0xc0) != 0x80) goto bad;
+        c = ((c & 15) << 12) | ((p[0] & 63) << 6) | (p[1] & 63); p += 2;
+    } else if (c >= 0xc0) {
+        if (!p[0] || (p[0] & 0xc0) != 0x80) goto bad;
+        c = ((c & 31) << 6) | (p[0] & 63); p += 1;
+    }
     *s = (const char *)p; return c;
+bad:
+    while (*p && (*p & 0xc0) == 0x80) p++;
+    *s = (const char *)p; return 0xfffdu;
 }
 static int kern_of(const font *f, int a, int b)
 {

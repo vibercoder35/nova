@@ -4,6 +4,18 @@
  * words (each inside one 64-byte line) at addresses whose stock bytes are verified first; restore puts back only what
  * still holds our value. */
 #include "theme2.h"
+#ifndef T2_HOST
+#include "gx80.h"                                  /* dly_tsk (port13 rewrites the SDK header) */
+#endif
+int ui_wait(int ticket, u32 timeout_ms, u32 *ret, void (*sleep_ms)(u32));   /* native.c */
+static void t2_sleep(u32 ms)
+{
+#ifdef T2_HOST
+    (void)ms;
+#else
+    dly_tsk(ms ? ms : 1);
+#endif
+}
 
 /* ------------------------------------------------------------------ firmware addresses (v1.2) */
 #define PAL_SRC      0x006b3fa8u   /* palette id 0 (303 x 0xAARRGGBB), descriptor 0x6b4464            CERTAIN */
@@ -210,6 +222,33 @@ __attribute__((naked)) static int orig_measure(const u8 *a, const u16 *c, u32 n,
 
 static inline u16 r16a(const u8 *p) { return *(const u16 *)p; }
 static inline u32 r32a(const u8 *p) { return *(const u32 *)p; }
+/* Validate the complete DynaComware font blob (THEMEDCW.BIN) against its real byte length before any pointer
+ * is used by glyph()/t2_dcw_path(). Two style tables (regular/bold) share the code range lo..hi; every non-zero
+ * glyph offset must fit an 8-byte header, ns segment bytes (plus alignment), and 2*nc coordinate bytes (the
+ * path builder reads an extra word for an odd nc). */
+static int dcw_ok(const u8 *b, u32 len)
+{
+    if (!b || len < 0x20 || len > T2_POOL_BYTES) return 0;
+    if (r32a(b) != 0x46574344u || r16a(b + 4) != 1 || r32a(b + 0x1c) != len) return 0;
+    u16 lo = r16a(b + 0x0c), hi = r16a(b + 0x0e);
+    if (lo > hi) return 0;
+    if (r16a(b + 0x10) > MAXC || r16a(b + 0x12) > sizeof g_seg) return 0;
+    u32 count = (u32)hi - (u32)lo + 1u;
+    for (u32 st = 0; st < 2; st++) {
+        u32 toff = r32a(b + 0x14 + 4u * st);
+        if (toff < 0x20 || (toff & 3u) || toff > len || count > (len - toff) / 4u) return 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 goff = r32a(b + toff + 4u * i);
+            if (!goff) continue;
+            if ((goff & 1u) || goff > len || len - goff < 8u) return 0;
+            u32 ns = r16a(b + goff + 2u), nc = r16a(b + goff + 4u);
+            if (ns > sizeof g_seg || nc > MAXC) return 0;
+            u32 need = 8u + ns + (ns & 1u) + 2u * nc + ((nc & 1u) ? 2u : 0u);
+            if (need > len - goff) return 0;
+        }
+    }
+    return 1;
+}
 static const u8 *glyph(u32 style, u32 code)
 {
     u32 lo = r16a(g_dcw + 0x0c), hi = r16a(g_dcw + 0x0e), off;
@@ -274,11 +313,11 @@ static u32 bw(u32 from, u32 to)
     return (0xf000 | (s << 10) | ((off >> 12) & 0x3ff)) | ((0x9000 | (j1 << 13) | (j2 << 11) | ((off >> 1) & 0x7ff)) << 16);
 }
 /* runs in the UI task (queued by p_ui_call): no text draw can be in progress */
-static u32 font_install_ui(u32 blob, u32 a1, u32 a2, u32 a3)
+static u32 font_install_ui(u32 blob, u32 len, u32 a2, u32 a3)
 {
     const u8 *b = (const u8 *)blob;
-    (void)a1; (void)a2; (void)a3;
-    if (r32a(b) != 0x46574344u || r16a(b + 4) != 1 || r16a(b + 0x10) > MAXC || r16a(b + 0x12) > sizeof g_seg) { g_font_state = -1; return 0; }
+    (void)a2; (void)a3;
+    if (!b || len < 0x20 || len > T2_POOL_BYTES || !dcw_ok(b, len)) { g_font_state = -1; return 0; }
     if (p_peek32(ENTRY_PATH) != ORIG_PATH_W || p_peek32(ENTRY_MEASURE) != ORIG_MEAS_W) { g_font_state = -3; return 0; }
     if (nj + 2 > T2_MAX_PATCH) { g_font_state = -4; return 0; }
     u32 m1 = bw(ENTRY_PATH, (u32)t2_dcw_path), m2 = bw(ENTRY_MEASURE, (u32)t2_dcw_measure);
@@ -314,10 +353,16 @@ static int apply_font(void)
     int n = p_file_read(T2_DCW_PATH, buf, room);
     if (n < 0x20) return -2;
     if ((u32)n >= room) return -3;
-    if (rd32(buf) != 0x46574344u || rd32(buf + 0x1c) != (u32)n) return -2;
+    if (!dcw_ok(buf, (u32)n)) return -2;
     pool_used = (pool_used + (u32)n + 15) & ~15u;
     g_font_state = 1;
-    if (p_ui_call((u32)font_install_ui | 1, (u32)buf, 0, 0, 0) < 0) { g_font_state = 0; return -5; }
+    int t = p_ui_call((u32)font_install_ui | 1, (u32)buf, (u32)n, 0, 0);
+    if (t < 0) { g_font_state = 0; return -5; }
+    u32 ret = 0;
+    int w = ui_wait(t, 3000u, &ret, t2_sleep);                  /* NOVA's task: wait for the real result */
+    if (w != 0) return -5;                                     /* pending/unknown: keep state and pool; restore queues removal */
+    if (g_font_state < 0) return g_font_state == -4 ? -4 : -5;
+    if (g_font_state != 2) return -5;
     return 0;
 }
 
@@ -346,15 +391,30 @@ static int apply_words(u32 which)
 /* ================================================================== top level */
 static void restore_all(void)
 {
-    if (g_font_state > 0) p_ui_call((u32)font_remove_ui | 1, 0, 0, 0, 0);
-    while (nj) {
-        jent *e = &J[--nj];
+    int keep_font = 0;
+    if (g_font_state > 0) {
+        int t = p_ui_call((u32)font_remove_ui | 1, 0, 0, 0, 0);
+        if (t < 0) keep_font = 1;              /* UI task unavailable: hooks stay active and journalled */
+        else {
+            u32 ret = 0;
+            int w = ui_wait(t, 3000u, &ret, t2_sleep);
+            if (w == 0) keep_font = g_font_state > 0;   /* job ran: only drop entries if hooks are really off */
+            else keep_font = 1;                /* timeout/lost ticket: keep hooks journalled and pool reserved */
+        }
+    }
+    for (u32 i = nj; i-- > 0; ) {
+        jent *e = &J[i];
         if (e->addr == ENTRY_PATH || e->addr == ENTRY_MEASURE) continue;   /* removed in the UI task */
         if (p_peek32(e->addr) != e->mine) continue;
         if (e->code) p_code_patch(e->addr, (const u8 *)&e->orig, 4);
         else p_poke32(e->addr, e->orig);
     }
-    cur_flags = 0;
+    if (keep_font) {                          /* keep only the two pending font hook entries */
+        u32 w = 0;
+        for (u32 i = 0; i < nj; i++) if (J[i].addr == ENTRY_PATH || J[i].addr == ENTRY_MEASURE) J[w++] = J[i];
+        nj = w;
+    } else nj = 0;
+    cur_flags = keep_font ? T2_F_FONT : 0;
     if (g_font_state <= 0) pool_used = 0;   /* keep the pool while the UI task may still use the DCW blob */
 }
 void theme2_restore(void) { restore_all(); }

@@ -9,7 +9,9 @@ from __future__ import annotations
 import io
 import json
 import queue
+import socket
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -674,6 +676,269 @@ class TestSingleEngineCopy(unittest.TestCase):
     def test_only_the_canonical_gx80cam_exists(self):
         self.assertTrue((ROOT / "webcam/engine/gx80cam.py").is_file())
         self.assertFalse((ROOT / "tools/webcam/gx80cam.py").exists())
+
+
+class TestHudFrameErrors(unittest.TestCase):
+    def test_blend_error_returns_original_frame_and_counts(self):
+        class BadHud:
+            def blend(self, data, size):
+                raise ValueError("bad jpeg")
+        f0, stats = frame(7, b"original"), {}
+        out = gx80cam._hud_thread_job(BadHud(), f0, stats)
+        self.assertIs(out, f0)
+        self.assertEqual(stats.get("hud_errors"), 1)
+
+    def test_future_exception_drops_only_that_frame(self):
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.q, src.layer, src.stats = queue.Queue(), False, {}
+
+        class BadFuture:
+            def result(self):
+                raise ValueError("blend failed")
+        src.q.put(BadFuture())
+        src.q.put(frame(3, b"good"))
+        got = src.__next__()
+        self.assertEqual(got.seq, 3)
+        self.assertEqual(src.stats.get("hud_errors"), 1)
+        self.assertIs(src.last, got)
+
+    def test_osd_signature_updates_only_after_success(self):
+        class Hud:
+            fail = True
+
+            def set_osd(self, rgba, size=None):
+                if self.fail:
+                    raise RuntimeError("osd failed")
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.hud, src._hud_sig = Hud(), 5
+        with self.assertRaises(RuntimeError):
+            src._hud_apply_osd(None, None, 99)
+        self.assertEqual(src._hud_sig, 5)
+        src.hud.fail = False
+        src._hud_apply_osd(None, None, 99)
+        self.assertEqual(src._hud_sig, 99)
+
+
+class TestRingInvalidSlot(unittest.TestCase):
+    def test_invalid_slot_backs_off_instead_of_busy_loop(self):
+        class Hdr:
+            state, last_err, latest, nslots, seq, now, slot_size = 1, 0, 0, 1, 9, 0, 1000
+            slots = [(0, 10, 0x1000, 0)]
+
+            def ok(self):
+                return True
+
+            def diag(self):
+                return ""
+
+            def diag2(self):
+                return ""
+        ring = gx80cam.Ring(types.SimpleNamespace(read=lambda a, n: b"\0" * n), 0x800000)
+        ring.hdr = lambda: Hdr()
+        clock, sleeps = {"t": 0.0}, []
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock["t"] += dt
+            if len(sleeps) >= 300:
+                ring.stop.set()
+        with mock.patch.object(gx80cam.time, "time", side_effect=lambda: clock["t"]), \
+                mock.patch.object(gx80cam.time, "sleep", side_effect=fake_sleep):
+            self.assertEqual(list(ring.frames()), [])
+        self.assertGreaterEqual(len(sleeps), 300)
+        self.assertTrue(all(dt > 0 for dt in sleeps))
+        self.assertIn(0.1, sleeps)
+
+
+class TestWifiSourceStop(unittest.TestCase):
+    def make(self):
+        src = gx80cam.WifiSource.__new__(gx80cam.WifiSource)
+        src.stop, src.alive, src.stop_evt = threading.Event(), True, None
+        src.port, src.base, src.cgi = 49199, "http://x", lambda **kw: ""
+
+        class Sock:
+            closed = False
+
+            def recvfrom(self, n):
+                time.sleep(0.01)
+                raise socket.timeout()
+
+            def close(self):
+                self.closed = True
+        src.sock = Sock()
+        return src
+
+    def test_next_stops_after_close(self):
+        src = self.make()
+        threading.Timer(0.05, src.stop.set).start()
+        t0 = time.monotonic()
+        with self.assertRaises(StopIteration):
+            next(src)
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_external_stop_event_interrupts_next(self):
+        src = self.make()
+        ev = threading.Event()
+        src.stop_evt = ev
+        threading.Timer(0.05, ev.set).start()
+        with self.assertRaises(StopIteration):
+            next(src)
+
+    def test_close_stops_keepalive_and_closes_socket(self):
+        src = self.make()
+        src.keep = threading.Thread(target=src._keepalive, args=(10, 0), daemon=True)
+        src.keep.start()
+        time.sleep(0.05)
+        src.close()
+        self.assertFalse(src.keep.is_alive())
+        self.assertTrue(src.sock.closed)
+        self.assertTrue(src.stop.is_set())
+
+    def test_make_source_passes_stop_event(self):
+        ev = threading.Event()
+        captured = {}
+
+        class W:
+            def __init__(self, *a, **kw):
+                captured.update(kw)
+        args = types.SimpleNamespace(source="wifi:192.168.54.1", udp_port=49199, restream=0.0,
+                                     wifi_size="vga", stop_evt=ev)
+        with mock.patch.object(gx80cam, "WifiSource", W):
+            gx80cam.make_source(args)
+        self.assertIs(captured.get("stop_evt"), ev)
+
+
+class TestCapwinScanStop(unittest.TestCase):
+    def test_capwin_scan_enables_stop_on_exit_and_closes(self):
+        seen = {}
+
+        class FakeSrc:
+            def __init__(self, args):
+                seen["stop"] = args.stop_on_exit
+                self.ring = types.SimpleNamespace(hdr=lambda: types.SimpleNamespace(state=0, last_err=0))
+
+            def close(self):
+                seen["closed"] = True
+        with mock.patch.object(gx80cam, "UsbSource", FakeSrc):
+            with self.assertRaises(gx80cam.UsbError):
+                gx80cam.capwin_scan(types.SimpleNamespace(stop_on_exit=False))
+        self.assertTrue(seen.get("stop"))
+        self.assertTrue(seen.get("closed"))
+
+    def test_stop_stream_without_header_is_clean_error(self):
+        class FakeU:
+            closed = False
+
+            def open(self):
+                pass
+
+            def close(self):
+                self.closed = True
+        u, logs = FakeU(), []
+        with mock.patch.object(gx80cam, "LibUsb", lambda: u), \
+                mock.patch.object(gx80cam, "E2Transport", lambda *a, **k: object()), \
+                mock.patch.object(gx80cam.Ring, "locate", return_value=None), \
+                mock.patch.object(gx80cam, "log", side_effect=lambda *a: logs.append(" ".join(map(str, a)))):
+            rc = gx80cam.main(["--stop-stream"])
+        self.assertEqual(rc, 2)
+        self.assertTrue(u.closed)
+        self.assertTrue(any("not found" in s for s in logs))
+
+
+class TestDumpPaths(unittest.TestCase):
+    def test_dump_dir_is_created(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "engine"
+            engine.mkdir()
+            with mock.patch.object(gx80cam, "__file__", str(engine / "gx80cam.py")):
+                p = gx80cam._dump_path("x.json")
+            self.assertEqual(Path(p), Path(d) / "dumps" / "x.json")
+            self.assertTrue(Path(p).parent.is_dir())
+
+    def test_unwritable_dump_dir_falls_back_to_temp(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine, alt = Path(d) / "engine", Path(d) / "alt"
+            engine.mkdir()
+            alt.mkdir()
+            (Path(d) / "dumps").write_text("a file, not a folder")
+            with mock.patch.object(gx80cam, "__file__", str(engine / "gx80cam.py")), \
+                    mock.patch.object(gx80cam.tempfile, "gettempdir", return_value=str(alt)):
+                p = gx80cam._dump_path("x.json")
+            self.assertEqual(Path(p), alt / "nova-webcam-dumps" / "x.json")
+            self.assertTrue(Path(p).parent.is_dir())
+
+
+class TestFfmpegSinkClose(unittest.TestCase):
+    class Stdin:
+        def close(self):
+            raise BrokenPipeError()
+
+    class Proc:
+        def __init__(self, fail_waits):
+            self.stdin, self.fail_waits = TestFfmpegSinkClose.Stdin(), fail_waits
+            self.waits, self.terminated, self.killed = [], False, False
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            if len(self.waits) <= self.fail_waits:
+                raise gx80cam.subprocess.TimeoutExpired("ffmpeg", timeout)
+            return 0
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+    def test_close_handles_broken_pipe_and_terminates_on_timeout(self):
+        sink = gx80cam.FfmpegSink([], 30)
+        p = self.Proc(fail_waits=1)
+        sink.p = p
+        sink.close()
+        self.assertIsNone(sink.p)
+        self.assertTrue(p.terminated)
+        self.assertFalse(p.killed)
+        self.assertEqual(p.waits, [10, 2])
+
+    def test_close_kills_when_terminate_times_out(self):
+        sink = gx80cam.FfmpegSink([], 30)
+        p = self.Proc(fail_waits=2)
+        sink.p = p
+        sink.close()
+        self.assertTrue(p.terminated)
+        self.assertTrue(p.killed)
+        self.assertEqual(p.waits, [10, 2, 2])
+
+
+class TestMjpegFileSourceClose(unittest.TestCase):
+    def test_file_is_closed_and_close_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "a.mjpg"
+            path.write_bytes(b"\xff\xd8\xff\xd9")
+            src = gx80cam.MjpegFileSource(str(path))
+            f = src.f
+            self.assertFalse(f.closed)
+            src.close()
+            self.assertTrue(f.closed)
+            self.assertIsNone(src.f)
+            src.close()
+
+
+class TestHttpOutputClose(unittest.TestCase):
+    def test_http_output_close_does_not_server_close_twice(self):
+        calls = []
+
+        class Sink:
+            closed = 0
+
+            def close(self):
+                self.closed += 1
+            srv = types.SimpleNamespace(server_close=lambda: calls.append(1))
+        out = core.HttpOutput.__new__(core.HttpOutput)
+        out.sink = Sink()
+        out.close()
+        self.assertEqual(out.sink.closed, 1)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

@@ -216,7 +216,6 @@ class HttpOutput(Output):
 
     def close(self):
         self.sink.close()
-        self.sink.srv.server_close()
 
 
 @dataclass

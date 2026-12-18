@@ -402,9 +402,10 @@ class TestCardChoice(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             self.assertEqual(cmd[:2], ["diskutil", "info"])
+            target = cmd[-1]
             body = ("   Device Node:               /dev/disk4s1\n"
-                    "   File System Personality:   " + ("APFS" if cmd[2] == str(disk) else "ExFAT") + "\n"
-                    "   Type (Bundle):             " + ("apfs" if cmd[2] == str(disk) else "exfat") + "\n")
+                    "   File System Personality:   " + ("APFS" if target == str(disk) else "ExFAT") + "\n"
+                    "   Type (Bundle):             " + ("apfs" if target == str(disk) else "exfat") + "\n")
             return subprocess.CompletedProcess(cmd, 0, body, "")
 
         with mock.patch.object(cardmod.subprocess, "run", side_effect=fake_run):
@@ -443,6 +444,8 @@ class TestSettleCard(unittest.TestCase):
         def run(cmd, **kw):
             calls.append(cmd)
             if cmd[0] == "findmnt":
+                if "--source" in cmd:
+                    return self.R(f'SOURCE="/dev/sdz1" TARGET="{post}" FSTYPE="{fstype}"')
                 return self.R(f'SOURCE="/dev/sdz1" TARGET="{target or card}" FSTYPE="{fstype}"')
             if cmd[0] == "lsblk":
                 return self.R("sdz")
@@ -600,7 +603,7 @@ class TestSettleCard(unittest.TestCase):
         calls = []
         got = self.settle_sys(card, expected, self.darwin_runner(calls, info=None), "Darwin")
         self.assertEqual(got, "synced", "no verification, so no 'checked again / ejected' claim")
-        self.assertEqual(calls, [["diskutil", "info", str(card)], ["diskutil", "eject", str(card)]])
+        self.assertEqual(calls, [["diskutil", "info", "-plist", str(card)], ["diskutil", "eject", str(card)]])
 
     def test_macos_unmount_failure_only_syncs(self):
         card, post, expected = self.setup_card()

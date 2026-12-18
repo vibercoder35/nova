@@ -310,7 +310,7 @@ def test_source_checks(tmp):
     ok('g9cs_scratch_busy()' in reset and reset.find("g9cs_scratch_busy") < reset.find("cfg_serialize(nova_scratch)")
        and 'as_init = 0' in reset, "feat.c reset skips nova_scratch while the UI restore job owns it")
     ex = (SRC / "expo.c").read_text()
-    i_poll = ex.find("int c24_fix_poll(void)")
+    i_poll = ex.find("int c24_fix_poll(int open)")
     poll = ex[i_poll:i_poll + 2000]
     ok('g9cs_scratch_busy()' in poll and poll.find("g9cs_scratch_busy") < poll.find("c24_fix_file()"),
        "expo.c c24_fix_poll skips nova_scratch while the UI restore job owns it")

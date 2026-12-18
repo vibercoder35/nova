@@ -129,6 +129,7 @@ class TestBackupAreaScript(unittest.TestCase):
         out = self.work / "eep_area20.bin"
         data = calibration()
         out.write_bytes(data[:1000])
+        self.mod.write_sidecar(out, data[:1000], 0x20, 0, partial=True, total_bytes=49152)
         rc, _, err = self.run_main("0x20", "0", "24576", str(out), "--resume")
         self.assertEqual(rc, 0, err)
         self.assertEqual(FakeUSB.opened, 1)
@@ -209,7 +210,7 @@ class TestCliHardening(unittest.TestCase):
             captured.append(("prepare", prof["id"]))
             return 0
 
-        def check(t, prof, card, purpose, ui):
+        def check(t, prof, card, purpose, ui, **kw):
             captured.append(("check", prof["id"]))
             return 0
 

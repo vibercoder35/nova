@@ -1,7 +1,12 @@
-# NOVA menu restyle: M-Film port (19 Nov 2026)
+# NOVA menu restyle: M-Film port (19 Nov 2026) — historical design note
+
+> **Historical document.** This records the menu restyle port as of 19 November 2026. Some details are now outdated
+> (for example the payload link, `ui_lut_strength`, simulator build lines and test status). For current test status see
+> [INSTALLER.md §16](../INSTALLER.md#16-what-has-been-tested); for current build and test commands see
+> [DEVELOPERS.md](../DEVELOPERS.md).
 
 Screenshots: `tmp/dayUI/shots/` (47 PNGs, including side-by-side comparisons `compare_*_mfilm_vs_nova.png`).
-Tested in the simulator only. Nothing has run on the camera yet.
+At the time of writing it was tested in the simulator only; nothing had run on the camera yet.
 
 ## What was ported from M-Film (ml-dev/filmos)
 | M-Film | NOVA | Faithfulness |

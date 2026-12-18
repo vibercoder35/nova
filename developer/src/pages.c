@@ -24,7 +24,11 @@ static int wrap(const char *s, int x, int y, int w, u32 c)
     char line[64]; int n = 0, lines = 0; s = tr(s);
     while (*s) {
         const char *e = s; while (*e && *e != ' ') e++;
-        int wl = (int)(e - s); char t[64]; int k = 0; for (int i = 0; i < n; i++) t[k++] = line[i]; if (n) t[k++] = ' '; for (int i = 0; i < wl && k < 62; i++) t[k++] = s[i]; t[k] = 0;
+        int wl = (int)(e - s); char t[64]; int k = 0;
+        for (int i = 0; i < n && k < (int)sizeof t - 1; i++) t[k++] = line[i];
+        if (n && k < (int)sizeof t - 1) t[k++] = ' ';
+        for (int i = 0; i < wl && k < (int)sizeof t - 1; i++) t[k++] = s[i];
+        t[k] = 0;
         if (n && g_text_w(&F_SMALL, t) > w) { line[n] = 0; g_text(&F_SMALL, x, y + lines * 19, line, c); lines++; n = 0; continue; }
         for (int i = 0; i < k; i++) line[i] = t[i]; n = k; s = *e ? e + 1 : e;
     }

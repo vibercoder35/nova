@@ -9,7 +9,9 @@ static u8 file_buf[8192]; static u32 file_len;
 static u8 site_path[4] = {0x2d, 0xe9, 0xff, 0x4f};
 static u8 site_meas[4] = {0x2d, 0xe9, 0xf0, 0x4f};
 static u32 tab[2] = {0x11111111u, 0x22222222u};
-static int writes, code_patches, fails;
+static int writes, code_patches, fails, ui_call_fail;
+static int ui_async, ui_wait_fail, ui_pending;
+static u32 ui_req, ui_a0, ui_a1, ui_a2, ui_a3;
 
 int p_file_read(const char *path, void *dst, u32 max)
 {
@@ -74,8 +76,25 @@ void p_code_patch(u32 a, const u8 *b, u32 n)
 u32 p_call(u32 fn, u32 a0, u32 a1, u32 a2, u32 a3) { (void)fn; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
 int p_ui_call(u32 fn, u32 a0, u32 a1, u32 a2, u32 a3)
 {
+    if (ui_call_fail) return -1;
+    if (ui_async) { ui_req = fn; ui_a0 = a0; ui_a1 = a1; ui_a2 = a2; ui_a3 = a3; ui_pending = 1; return 1; }
+    ui_pending = 0;
     u32 (*f)(u32, u32, u32, u32) = (u32 (*)(u32, u32, u32, u32))(fn & ~1u);
-    return (int)f(a0, a1, a2, a3), 0;
+    return (int)f(a0, a1, a2, a3), 1;
+}
+int ui_wait(int ticket, u32 timeout_ms, u32 *ret, void (*sleep_ms)(u32))
+{
+    (void)ticket; (void)timeout_ms; (void)sleep_ms;
+    if (ui_wait_fail) return ui_wait_fail;
+    if (ui_async && ui_pending) {
+        ui_pending = 0;
+        u32 (*f)(u32, u32, u32, u32) = (u32 (*)(u32, u32, u32, u32))(ui_req & ~1u);
+        u32 r = f(ui_a0, ui_a1, ui_a2, ui_a3);
+        if (ret) *ret = r;
+        return 0;
+    }
+    if (ret) *ret = 0;
+    return 0;
 }
 
 static u32 tcrc(const u8 *p, u32 n)
@@ -85,9 +104,29 @@ static u32 tcrc(const u8 *p, u32 n)
     return ~c;
 }
 static void put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
+static void put16(u8 *p, u16 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL %s\n", m); fails++; } } while (0)
 
 static int blob_ok(u8 *b, u32 len) { file_len = len; memcpy(file_buf, b, len); pool_used = 0; writes = 0; return apply_blob(T2_UI_PATH); }
+/* minimal valid DCWF: 1 glyph ('A'), two styles, ns=2, nc=2 */
+static u32 make_dcw(u8 *b, u16 lo, u16 hi, u32 table0, u32 glyph_off)
+{
+    memset(b, 0, 0x40);
+    put32(b, 0x46574344u); put16(b + 4, 1);
+    put16(b + 0x0c, lo); put16(b + 0x0e, hi); put16(b + 0x10, 2); put16(b + 0x12, 2);
+    put32(b + 0x14, table0); put32(b + 0x18, 0x28); put32(b + 0x1c, 0x3e);
+    put32(b + 0x20, glyph_off); put32(b + 0x28, glyph_off);
+    put16(b + 0x30, 160); put16(b + 0x32, 2); put16(b + 0x34, 2);
+    b[0x38] = 1; b[0x39] = 2;
+    return 0x3e;
+}
+static int dcw_apply(u8 *b, u32 len)
+{
+    file_len = len; memcpy(file_buf, b, len); pool_used = 0; writes = 0; code_patches = 0; nj = 0; g_font_state = 0; g_dcw = 0;
+    ui_async = 0; ui_wait_fail = 0; ui_pending = 0;
+    memcpy(site_path, "\x2d\xe9\xff\x4f", 4); memcpy(site_meas, "\x2d\xe9\xf0\x4f", 4);
+    return apply_font();
+}
 static void make_valid(u8 *b, u32 *plen, u32 o4, u32 o8)
 {
     memset(b, 0, 64);
@@ -135,16 +174,75 @@ int main(void)
     CHECK(r == 0 && writes == 2 && tab[0] == base + 4 && tab[1] == base + 8, "theme2 valid blob re-points both table words");
     CHECK(pool_used >= 60, "theme2 valid blob reserves pool bytes");
     CHECK(le32(pool + 52) == base, "theme2 relocation adds the blob base to the data word");
-    /* font install: journal full must not claim success */
-    static u8 fb[0x20]; memset(fb, 0, sizeof fb); put32(fb, 0x46574344u); fb[4] = 1;
-    memcpy(site_path, "\x2d\xe9\xff\x4f", 4); memcpy(site_meas, "\x2d\xe9\xf0\x4f", 4);
-    nj = T2_MAX_PATCH; g_font_state = 0; g_dcw = 0; code_patches = 0;
-    font_install_ui((u32)fb, 0, 0, 0);
-    CHECK(g_font_state == -4 && code_patches == 0 && memcmp(site_path, "\x2d\xe9\xff\x4f", 4) == 0, "theme2 font install refuses when journal is full");
-    nj = 0;
-    font_install_ui((u32)fb, 0, 0, 0);
-    CHECK(g_font_state == 2 && nj == 2 && code_patches == 2 && g_dcw == fb, "theme2 font install patches both sites and journals them");
+    /* font blob: complete DCWF validation and font-hook state/removal */
+    static u8 fb[0x40], bad[0x40]; u32 flen = make_dcw(fb, 'A', 'A', 0x20, 0x30);
+    CHECK(dcw_ok(fb, flen) == 1, "theme2 valid minimal DCWF accepted");
+    memcpy(bad, fb, flen);
+    bad[4] = 2; CHECK(!dcw_ok(bad, flen), "theme2 bad DCWF version rejected");
+    memcpy(bad, fb, flen); put32(bad + 0x1c, flen - 1); CHECK(!dcw_ok(bad, flen), "theme2 DCWF declared length mismatch rejected");
+    memcpy(bad, fb, flen); put16(bad + 0x0c, 'B'); CHECK(!dcw_ok(bad, flen), "theme2 DCWF reversed code range rejected");
+    memcpy(bad, fb, flen); put16(bad + 0x0e, 0xffff); CHECK(!dcw_ok(bad, flen), "theme2 DCWF huge code range rejected");
+    memcpy(bad, fb, flen); put32(bad + 0x14, 0xfffffff0u); CHECK(!dcw_ok(bad, flen), "theme2 DCWF style table offset wrap rejected");
+    memcpy(bad, fb, flen); put32(bad + 0x20, flen); CHECK(!dcw_ok(bad, flen), "theme2 DCWF glyph offset past file rejected");
+    memcpy(bad, fb, flen); put32(bad + 0x28, flen); CHECK(!dcw_ok(bad, flen), "theme2 DCWF second style table bad offset rejected");
+    memcpy(bad, fb, flen); put32(bad + 0x20, 0x31); CHECK(!dcw_ok(bad, flen), "theme2 DCWF odd glyph offset rejected");
+    memcpy(bad, fb, flen); put16(bad + 0x32, 300); CHECK(!dcw_ok(bad, flen), "theme2 DCWF ns > segment buffer rejected");
+    memcpy(bad, fb, flen); put16(bad + 0x34, 513); CHECK(!dcw_ok(bad, flen), "theme2 DCWF nc > coordinate buffer rejected");
+    memcpy(bad, fb, flen); put16(bad + 0x32, 4); put32(bad + 0x1c, flen); CHECK(!dcw_ok(bad, flen), "theme2 DCWF glyph extent past file rejected");
+    memcpy(bad, fb, flen); put16(bad + 0x32, 1); put16(bad + 0x34, 1); put32(bad + 0x1c, flen - 2); CHECK(!dcw_ok(bad, flen - 2), "theme2 DCWF odd nc extra word bound rejected");
+    /* malformed blobs fail before queueing or patching */
+    memcpy(bad, fb, flen); put32(bad + 0x20, flen);
+    CHECK(dcw_apply(bad, flen) == -2 && g_font_state == 0 && code_patches == 0 && nj == 0 && pool_used == 0,
+          "theme2 apply_font rejects bad DCWF without patch");
+    memcpy(bad, fb, flen); put32(bad + 0x20, flen);
+    font_install_ui((u32)bad, flen, 0, 0);
+    CHECK(g_font_state == -1 && code_patches == 0 && nj == 0, "theme2 font_install_ui re-checks DCWF before patching");
+    /* valid blob installs, then removal failure keeps hooks and journal entries */
+    int fr = dcw_apply(fb, flen);
+    CHECK(fr == 0 && g_font_state == 2 && nj == 2 && code_patches == 2 && g_dcw == pool, "theme2 valid DCWF installs both font hooks");
     CHECK(le32((const u8 *)site_path) != ORIG_PATH_W && le32((const u8 *)site_meas) != ORIG_MEAS_W, "theme2 font install changes both code words");
+    cur_flags = T2_F_FONT; ui_call_fail = 1;
+    restore_all();
+    CHECK(g_font_state == 2 && nj == 2 && cur_flags == T2_F_FONT && pool_used > 0 && le32((const u8 *)site_path) != ORIG_PATH_W,
+          "theme2 failed font removal keeps hooks, journal and pool");
+    ui_call_fail = 0;
+    restore_all();
+    CHECK(g_font_state == 0 && nj == 0 && cur_flags == 0 && pool_used == 0 && le32((const u8 *)site_path) == ORIG_PATH_W
+          && le32((const u8 *)site_meas) == ORIG_MEAS_W, "theme2 next removal restores both font hooks and clears state");
+    /* asynchronous UI-task queue: install and removal must wait for the real job result */
+    {
+        ui_async = 0; ui_wait_fail = 0; ui_pending = 0;
+        file_len = flen; memcpy(file_buf, fb, flen); pool_used = 0; writes = 0; code_patches = 0; nj = 0; g_font_state = 0; g_dcw = 0;
+        memcpy(site_path, "\x2d\xe9\xff\x4f", 4); memcpy(site_meas, "\x2d\xe9\xf0\x4f", 4);
+        ui_async = 1;
+        CHECK(apply_font() == 0 && g_font_state == 2 && nj == 2 && code_patches == 2 && g_dcw == pool,
+              "theme2 async queued install waits and succeeds");
+        cur_flags = T2_F_FONT;
+        restore_all();
+        CHECK(g_font_state == 0 && nj == 0 && cur_flags == 0 && le32((const u8 *)site_path) == ORIG_PATH_W
+              && le32((const u8 *)site_meas) == ORIG_MEAS_W, "theme2 async removal restores hooks and clears state");
+    }
+    {
+        ui_async = 0; ui_wait_fail = 0; ui_pending = 0;
+        file_len = flen; memcpy(file_buf, fb, flen); pool_used = 0; writes = 0; code_patches = 0; nj = T2_MAX_PATCH - 1; g_font_state = 0; g_dcw = 0;
+        memcpy(site_path, "\x2d\xe9\xff\x4f", 4); memcpy(site_meas, "\x2d\xe9\xf0\x4f", 4);
+        ui_async = 1;
+        CHECK(apply_font() == -4 && g_font_state == -4 && code_patches == 0 && le32((const u8 *)site_path) == ORIG_PATH_W,
+              "theme2 async queued install reports the UI job failure");
+    }
+    {
+        int r = dcw_apply(fb, flen);
+        CHECK(r == 0 && g_font_state == 2, "theme2 pre-timeout install ready");
+        ui_async = 1; ui_wait_fail = -1; ui_pending = 0; cur_flags = T2_F_FONT;
+        restore_all();
+        CHECK(g_font_state == 2 && nj == 2 && cur_flags == T2_F_FONT && pool_used > 0 && le32((const u8 *)site_path) != ORIG_PATH_W,
+              "theme2 removal timeout keeps font hooks journalled and pool reserved");
+        ui_wait_fail = 0;
+        restore_all();
+        CHECK(g_font_state == 0 && nj == 0 && cur_flags == 0 && pool_used == 0
+              && le32((const u8 *)site_path) == ORIG_PATH_W && le32((const u8 *)site_meas) == ORIG_MEAS_W,
+              "theme2 removal after timeout restores hooks and clears journal");
+    }
     if (!fails) printf("PASS theme2\n");
     return fails ? 1 : 0;
 }

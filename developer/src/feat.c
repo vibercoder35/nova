@@ -395,7 +395,7 @@ int br_dbg[4];
 /* open gate and full-width 4K (opengate.c, map/open-gate.md): readout row of 4K Photo, engine key, "normal movie" file
  * marking, 4:3 aspect. The sensor window follows the camera's own Aspect Ratio setting, which must match. */
 int og_state(void); int og_set(int mode); int og_is24(void);
-int c24_set(int mode); int c24_state_get(void); void c24_poll(void); int c24_reason_get(void); int c24_fix_poll(void);   /* expo.c (map/expo-timing.md, map/video-fix.md) */
+int c24_set(int mode); int c24_state_get(void); void c24_poll(void); int c24_reason_get(void); int c24_fix_poll(int open);   /* expo.c (map/expo-timing.md, map/video-fix.md) */
 int sscan_set(u32 hz_x100); void sscan_off(void); void sscan_poll(void);
 void ecm_set(int on, int autoiso_only); void ecm_poll(void);
 static void gate_apply(void)
@@ -1406,7 +1406,7 @@ void feat_tick(u32 now, int open)
           if (rec && !br_rec_was) br_rec_t0 = now;
           if (!rec && br_rec_was && cfg.br4k && now - br_rec_t0 < 3000u) { cfg.br4k = 0; br_apply(); feat_note(tr("4K bitrate: the recording failed, back to Camera"), 6000); }
           br_rec_was = rec; }
-        { u32 tf = p_ticks(); int fx = c24_fix_poll(); step_max(5, tf);                      /* [video-fix 7] make our 24.00p file playable in camera */
+        { u32 tf = p_ticks(); int fx = c24_fix_poll(open); step_max(5, tf);                      /* [video-fix 7] make our 24.00p file playable in camera */
           if (fx) { extern char c24_fix_path[], c24_fixed[]; const char *pp = fx > 0 ? c24_fixed : c24_fix_path; static char m[80]; m[0] = 0;
                     char *q = s_cat(m, fx > 0 ? "24.00p file marked playable: " : "24.00p playback mark FAILED: ");
                     s_cat(q, pp + (pp[0] ? 8 : 0)); set_status(m); menu_toast(feat_status(), 4000); } }

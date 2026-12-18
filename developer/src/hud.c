@@ -12,6 +12,22 @@
 #define DMB() ((void)0)
 #define DSB() ((void)0)
 #endif
+static u32 hud_irq_lock(void)
+{
+#ifdef __arm__
+    return irq_lock();
+#else
+    return 0;
+#endif
+}
+static void hud_irq_restore(u32 s)
+{
+#ifdef __arm__
+    irq_restore(s);
+#else
+    (void)s;
+#endif
+}
 
 /* ---------------- firmware facts (v1.2), evidence in map/native-overlays.md ---------------- */
 /* night 4: the compositing point moved from the present 0x966d08 to the swap funnel 0x964408 (disp.c): every buffer
@@ -219,15 +235,15 @@ void hud_present_hook(void) { hud_swap_begin(osd_back()); hud_swap_end(0); }
  * task never spins long with IRQs off: bounded tries, then give up for this tick (counted) */
 static int task_lock(u32 *irq)
 {
-    *irq = irq_lock();
+    *irq = hud_irq_lock();
     for (int i = 0; i < 4000; i++) if (lock_try()) return 1;
-    irq_restore(*irq); ST.task_lock_fail++; return 0;
+    hud_irq_restore(*irq); ST.task_lock_fail++; return 0;
 }
 static void cut(hud_elem *e, int b)        /* a swap interrupted our write into buffer b (task holds no lock here) */
 {
     u32 irq; while (!task_lock(&irq)) dly_tsk(1);
     e->bx[b] = e->x; e->by[b] = e->y; e->bw[b] = e->w; e->bh[b] = e->h; e->bunk[b] = 1; e->bseq[b] = 0;
-    lock_rel(); irq_restore(irq);
+    lock_rel(); hud_irq_restore(irq);
 }
 static void task_write(hud_elem *e, u32 now)
 {
@@ -241,7 +257,7 @@ static void task_write(hud_elem *e, u32 now)
     if (e->bw[b] && (!show || e->bx[b] != e->x || e->by[b] != e->y || e->bw[b] != e->w || e->bh[b] != e->h)) {
         u32 irq; if (!task_lock(&irq)) return;
         if (swaps == s0 && osd_front() == fb) erase_in(e, fb, b);
-        lock_rel(); irq_restore(irq);
+        lock_rel(); hud_irq_restore(irq);
     }
     if (!show) return;
     if (e->bw[b] && e->bseq[b] == e->seq && e->bx[b] == e->x && e->by[b] == e->y) return;   /* already current */
@@ -256,7 +272,7 @@ static void task_write(hud_elem *e, u32 now)
         u32 irq; if (!task_lock(&irq)) { if (r) cut(e, b); return; }
         int ok = swaps == s0 && osd_front() == fb;
         if (ok) hs = rows_write(fb, e->x, e->y, e->w, r, r1, e->solid ? 0 : s, hs, &any, e->solid);
-        lock_rel(); irq_restore(irq);
+        lock_rel(); hud_irq_restore(irq);
         if (!ok) { if (r) cut(e, b); return; }   /* buffer became the back buffer mid-element: 'ours, hash unknown'; the next hook rewrites it */
     }
     u32 irq; while (!task_lock(&irq)) dly_tsk(1);
@@ -266,7 +282,7 @@ static void task_write(hud_elem *e, u32 now)
         if (!any) e->bw[b] = 0;
         e->bunk[b] = 0; ST.task_writes++;
     } else { e->bx[b] = e->x; e->by[b] = e->y; e->bw[b] = e->w; e->bh[b] = e->h; e->bunk[b] = 1; e->bseq[b] = 0; }   /* same as cut(), lock already held */
-    lock_rel(); irq_restore(irq);
+    lock_rel(); hud_irq_restore(irq);
 }
 
 /* ---------------- layout (map/native-overlays.md §3) ---------------- */
@@ -431,7 +447,7 @@ void hud_set_sync(int on) { sync_on = on ? 1 : 0; }
 const hud_stats *hud_get_stats(void) { ST.last_front = osd_front(); ST.style = (u32)(cur_style < 0 ? 0 : cur_style); return &ST; }
 void hud_suspend(int on) { suspended = on ? 1u : 0u; DMB(); }
 void hud_lock(u32 *irq) { while (!task_lock(irq)) dly_tsk(1); }
-void hud_unlock(u32 irq) { lock_rel(); irq_restore(irq); }
+void hud_unlock(u32 irq) { lock_rel(); hud_irq_restore(irq); }
 void hud_show_sync(hud_elem *e, int on)  /* like hud_show, but when it returns the compositor no longer reads e's sprite */
 {
     if (!e) return;
@@ -456,10 +472,19 @@ void hud_tick(u32 now)
     if (st != cur_style) { cur_style = st; hud_layout(); }
     for (int i = 0; i < n_elem; i++) {
         hud_elem *e = &E[i];
-        if (e->dirty && e->want && e->draw) {                            /* render into the unpublished sprite buffer */
+        if (e->dirty && e->want && e->draw) {
             u32 k = e->nbuf == 2 ? (e->pub ^ 1) & 1 : 0;
-            e->draw(e, e->spr[k], e->w, e->h, e->user);
-            DMB(); e->pub = k; e->seq++; DMB(); e->dirty = 0;
+            if (e->nbuf == 2) {                                          /* render into the unpublished sprite buffer */
+                e->draw(e, e->spr[k], e->w, e->h, e->user);
+                DMB(); e->pub = k; e->seq++; DMB(); e->dirty = 0;
+            } else {                                                     /* single buffer: hold the compositor lock while drawing */
+                u32 irq;
+                if (task_lock(&irq)) {
+                    e->draw(e, e->spr[0], e->w, e->h, e->user);
+                    DMB(); e->pub = 0; e->seq++; DMB(); e->dirty = 0;
+                    lock_rel(); hud_irq_restore(irq);
+                }
+            }
         }
         task_write(e, now);
     }
@@ -480,7 +505,7 @@ void hud_remove(void)
     for (int i = 0; i < n_elem; i++) E[i].want = 0;
     u32 irq; while (!task_lock(&irq)) dly_tsk(1);
     for (int i = 0; i < n_elem; i++) { erase_in(&E[i], OSD0, 0); erase_in(&E[i], OSD1, 1); }
-    lock_rel(); irq_restore(irq);
+    lock_rel(); hud_irq_restore(irq);
     installed = 0;
     disp_remove();
 }

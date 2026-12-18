@@ -71,6 +71,30 @@ static u8 sim_arena[160 * 1024] __attribute__((aligned(64)));      /* PC simulat
 static u8 *arena(u32 *len) { *len = sizeof sim_arena; return sim_arena; }
 #endif
 static u32 rd32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
+/* The text pool is a sequence of NUL-terminated UTF-8 strings. Validate the complete pool once; an entry offset
+ * must then point to a non-continuation byte, which guarantees it is a character boundary of a valid string. */
+static int utf8_pool_ok(const u8 *p, u32 n)
+{
+    u32 i = 0;
+    while (i < n) {
+        u8 c = p[i];
+        if (c < 0x80) { i++; continue; }
+        u32 need; u8 lo = 0x80, hi = 0xbf;
+        if (c >= 0xc2 && c <= 0xdf) need = 1;
+        else if (c == 0xe0) { need = 2; lo = 0xa0; }
+        else if ((c >= 0xe1 && c <= 0xec) || (c >= 0xee && c <= 0xef)) need = 2;
+        else if (c == 0xed) { need = 2; hi = 0x9f; }
+        else if (c == 0xf0) { need = 3; lo = 0x90; }
+        else if (c >= 0xf1 && c <= 0xf3) need = 3;
+        else if (c == 0xf4) { need = 3; hi = 0x8f; }
+        else return 0;
+        if (i + need >= n) return 0;
+        if (p[i + 1] < lo || p[i + 1] > hi) return 0;
+        for (u32 k = 2; k <= need; k++) if (p[i + k] < 0x80 || p[i + k] > 0xbf) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
 /* Check one glyph pack against its declared blob size: code points sorted, every glyph at a valid offset,
  * and the 4-bit RLE stream long enough to fill w*h pixels. The renderers read exactly that many pixels. */
 static int pack_glyphs_ok(const pack_t *p, u32 blob_len)
@@ -117,10 +141,17 @@ static int __attribute__((minsize)) load(int li)       /* 0 = ok; English needs 
                 const u8 *pp = q + ns * 8u; u32 left = rem - ns * 8u, pal = 0;
                 if (sb > left || (pal = (sb + 3u) & ~3u) > left) bad = 1;
                 else {
-                    if (ns) {                                  /* entries must point into the pool, before a NUL in it */
+                    if (ns) {                                  /* entries must point to NUL-terminated UTF-8 strings */
                         u32 last = sb;
                         while (last && pp[last - 1]) last--;   /* index after the last NUL inside the pool */
-                        for (u32 m = 0; last && m < ns; m++) if (((const u32 *)(const void *)q)[2u * m + 1u] >= last) last = 0;
+                        if (!utf8_pool_ok(pp, sb)) last = 0;
+                        const u32 *ew = (const u32 *)(const void *)q;
+                        for (u32 m = 0; last && m < ns; m++) {
+                            u32 off = ew[2u * m + 1u];
+                            if (off >= last) { last = 0; break; }
+                            if (m && ew[2u * m] < ew[2u * (m - 1u)]) { last = 0; break; }   /* ids must be sorted */
+                            if ((pp[off] & 0xc0u) == 0x80u) { last = 0; break; }             /* not a continuation byte */
+                        }
                         if (!last) bad = 1;
                     }
                     if (!bad) { q = pp + pal; rem = left - pal; }
@@ -164,7 +195,16 @@ void i18n_init(void) { want_last = -1; i18n_tick(); }
 static int can_draw(const char *s)
 {
     while (*s) { const u8 *p = (const u8 *)s; unsigned c = *p++;
-        if (c >= 0xe0) { c = ((c & 15) << 12) | ((p[0] & 63) << 6) | (p[1] & 63); p += 2; } else if (c >= 0xc0) { c = ((c & 31) << 6) | (p[0] & 63); p += 1; }
+        if (c >= 0xf0) {
+            if (!p[0] || !p[1] || !p[2] || (p[0] & 0xc0) != 0x80 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80) return 0;
+            c = ((c & 7) << 18) | ((p[0] & 63) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); p += 3;
+        } else if (c >= 0xe0) {
+            if (!p[0] || !p[1] || (p[0] & 0xc0) != 0x80 || (p[1] & 0xc0) != 0x80) return 0;
+            c = ((c & 15) << 12) | ((p[0] & 63) << 6) | (p[1] & 63); p += 2;
+        } else if (c >= 0xc0) {
+            if (!p[0] || (p[0] & 0xc0) != 0x80) return 0;
+            c = ((c & 31) << 6) | (p[0] & 63); p += 1;
+        }
         s = (const char *)p; if (c < 0x180) continue;
         if (c >= 0x218 && c <= 0x21b) continue; const u8 *b; if (!i18n_glyph(&F_ROW, c, &b)) return 0; }
     return 1;

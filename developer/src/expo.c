@@ -203,14 +203,18 @@ static u32 pana_at;                           /* file offset of the PANA box (it
 static u8 pana_hdr, pana_tag[4];              /* box byte +8 ('H' consumer / 'J' key-0x94) and the 4-byte tag record */
 static int find_rate_byte(u32 *val)
 {
-    u8 h[8]; u32 pos = 0, end;
-    if (rd_at(0, h, 8)) return -1;
+    u8 h[8]; u32 pos = 0, end, fend = 0xffffffffu;
+    int fsz = p_fsize();
+    if (fsz >= 0) fend = (u32)fsz;
+    if (rd_at(0, h, 8) || h[4] != 'f' || h[5] != 't' || h[6] != 'y' || h[7] != 'p') return -1;
     pos = be32(h);                                            /* skip ftyp */
+    if (pos < 8 || pos > fend || fend - pos < 8) return -1;
     if (rd_at(pos, h, 8) || h[4] != 'm' || h[5] != 'o' || h[6] != 'o' || h[7] != 'v') return -1;
-    end = pos + be32(h); pos += 8;
+    { u32 msz = be32(h); if (msz < 8 || msz > fend - pos) return -1; end = pos + msz; }
+    pos += 8;
     for (int depth = 0; pos + 8 <= end; ) {
         if (rd_at(pos, h, 8)) return -1;
-        u32 sz = be32(h); if (sz < 8) return -1;
+        u32 sz = be32(h); if (sz < 8 || sz > end - pos) return -1;
         if (h[4] == 'u' && h[5] == 'd' && h[6] == 't' && h[7] == 'a' && depth == 0) { end = pos + sz; pos += 8; depth = 1; continue; }
         if (h[4] == 'P' && h[5] == 'A' && h[6] == 'N' && h[7] == 'A' && depth == 1) {
             u8 *b = (u8 *)nova_scratch; u32 n = sz - 8 < 512 ? sz - 8 : 512;
@@ -296,14 +300,27 @@ static int fix_fhd(void)
                     u32 L = M_end - q;                                 /* bytes from q+n .. M_end+n */
                     u32 tsz2; u8 tt[4]; if (box_at(M_end + n, &tsz2, tt) || tt[0] != 'f' || tt[1] != 'r' || tt[2] != 'e' || tt[3] != 'e' || tsz2 < 8) { rc = 0; goto next; }
                     u32 wl; u8 *w = (u8 *)p_scratch(&wl);
-                    if (L > wl || L == 0) { p_fclose(); fhd_fix_dbg[2] = -7; return -7; }
-                    for (u32 o = 0; o < L; ) { u32 c = L - o > 0x8000u ? 0x8000u : L - o; if (rd_at(q + n + o, w + o, c)) { p_fclose(); return -2; } o += c; }
+                    if (!w || wl == 0 || L == 0) { p_fclose(); fhd_fix_dbg[2] = -7; return -7; }
                     p_fclose();
+                    /* Move in bounded chunks so long clips need no buffer as large as the whole moov tail. */
+                    u32 chunk = wl > 0x20000u ? 0x20000u : wl;
+                    int moved = 0;
+                    for (u32 o = 0; o < L; ) {
+                        u32 c = L - o > chunk ? chunk : L - o;
+                        if (p_fopen(c24_fix_path) != 0) { moved = -2; break; }
+                        int rd = rd_at(q + n + o, w, c); p_fclose();
+                        if (rd) { moved = -2; break; }
+                        if (g9r_io_open_rw(c24_fix_path) != 0) { moved = -5; break; }
+                        int ok = g9r_io_seek(q + o) == 0 && g9r_io_write(w, c) == (int)c;
+                        g9r_io_close();
+                        if (!ok) { moved = -6; break; }
+                        o += c;
+                    }
+                    if (moved) { fhd_fix_dbg[2] = moved; return moved; }
+                    int ok = 1;
                     if (g9r_io_open_rw(c24_fix_path) != 0) return -5;
-                    int ok = g9r_io_seek(q) == 0;
-                    for (u32 o = 0; ok && o < L; ) { u32 c = L - o > 0x8000u ? 0x8000u : L - o; ok = g9r_io_write(w + o, c) == (int)c; o += c; }
                     { u32 v = tsz2 + n; u8 b[8] = { (u8)(v >> 24), (u8)(v >> 16), (u8)(v >> 8), (u8)v, 'f', 'r', 'e', 'e' };
-                      ok = ok && g9r_io_seek(M_end) == 0 && g9r_io_write(b, 8) == 8; }
+                      ok = g9r_io_seek(M_end) == 0 && g9r_io_write(b, 8) == 8; }
                     g9r_io_close();
                     fhd_fix_dbg[0] = (int)n; fhd_fix_dbg[3] = (int)moov; fhd_fix_dbg[4] = (int)lv[2];
                     if (ok) fhd_fix_dbg[1]++;
@@ -381,7 +398,7 @@ int p_plain_shooting(void);
 #define FIX_OPEN_FAILS 3
 #define FIX_BAD_BURSTS 3
 int c24_fix_off;
-int c24_fix_poll(void)
+int c24_fix_poll(int open)                 /* open=1: NOVA menu is open; defer all card work */
 {
     static u32 active_until, settle_from, next_try; static int pending, tries, open_fails, fixed_once, bad_bursts;
     u32 now = p_ticks();
@@ -393,6 +410,7 @@ int c24_fix_poll(void)
     if (p_recording()) { int q = p_peek8(0x01f5d0c8u + 0x8f5); if (!fix_wasrec) fhd_rec_id = 0; if (fhd_is_hidden(q)) fhd_rec_id = q; fix_wasrec = 1; fix_t = now; pending = 0; return 0; }
     if (fix_wasrec) { fix_wasrec = 0; if (on || fhd_rec_id || (int)(active_until - now) > 0) { pending = 1; settle_from = 0; tries = 0; open_fails = 0; fixed_once = 0; } }
     if (!pending) return 0;
+    if (open) { settle_from = 0; return 0; }   /* defer card work while NOVA's menu is open */
     if (!p_plain_shooting()) { settle_from = 0; if (now - fix_t > 30000u) pending = 0; return 0; }   /* playback / warning screen / mode change */
     if (!settle_from) { settle_from = now ? now : 1; next_try = now + FIX_SETTLE_MS; return 0; }
     if ((int)(next_try - now) > 0) return 0;

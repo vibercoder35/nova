@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Offline checks for the website and the user docs. Run from this folder: python -m unittest"""
+import re
+import shutil
+import subprocess
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -117,6 +120,30 @@ class TestSiteScript(unittest.TestCase):
         self.assertIn("if (panel) panel.hidden", js)
         self.assertIn("aria-selected", js)
 
+    def test_mobile_user_agents_do_not_pick_a_desktop_tab(self):
+        js = (SITE / "assets" / "site.js").read_text(encoding="utf-8")
+        m = re.search(r"function pickPlatform\(ua\) \{.*?\n\}", js, re.S)
+        self.assertIsNotNone(m, "site.js must define pickPlatform(ua)")
+        node = shutil.which("node")
+        if node is None:
+            self.assertIn("if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return null;", js)
+            return
+        cases = {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)": None,
+            "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)": None,
+            "Mozilla/5.0 (Linux; Android 15; Pixel 9)": None,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)": "win",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)": "mac",
+            "Mozilla/5.0 (X11; Linux x86_64)": "linux",
+        }
+        script = m.group(0) + "\nconst cases = " + __import__("json").dumps(cases) + ";\n" + \
+            "process.stdout.write(JSON.stringify(Object.keys(cases).map(k => [k, pickPlatform(k)])));"
+        r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = __import__("json").loads(r.stdout)
+        for ua, want in got:
+            self.assertEqual(want, cases[ua], ua)
+
 
 class TestDocs(unittest.TestCase):
     def test_readme_download_lists_nova_card(self):
@@ -135,6 +162,18 @@ class TestDocs(unittest.TestCase):
     def test_single_webcam_engine_copy(self):
         self.assertTrue((REPO / "webcam" / "engine" / "gx80cam.py").is_file())
         self.assertFalse((REPO / "tools" / "webcam" / "gx80cam.py").exists())
+
+    def test_user_docs_use_https_panasonic_link(self):
+        for rel in ("README.md", "docs/installation-first-time.md", "docs/troubleshooting.md"):
+            text = (REPO / rel).read_text(encoding="utf-8")
+            self.assertNotIn("http://panasonic.jp", text, rel)
+            self.assertIn("https://av.jpn.support.panasonic.com/support/global/cs/dsc/", text, rel)
+
+    def test_site_does_not_hardcode_an_old_release(self):
+        for name in PAGES:
+            text = (SITE / name).read_text(encoding="utf-8")
+            self.assertNotIn("NOVA-1.0.0.zip", text, name)
+            self.assertNotIn("Download v1.0.0", text, name)
 
 
 if __name__ == "__main__":

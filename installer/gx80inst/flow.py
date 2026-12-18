@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -147,12 +148,31 @@ class Flow:
                 pass
 
     # ------------------------------------------------------------ check
+    @staticmethod
+    def _serial_id(raw) -> Optional[str]:
+        """A safe backup-folder name from the USB serial; None for empty values and error text such as '<...>'."""
+        if not isinstance(raw, str):
+            return None
+        s = raw.strip()
+        if not s or (s.startswith("<") and s.endswith(">")):
+            return None
+        s = "".join(c for c in s if c.isalnum())[:32]
+        return s or None
+
+    @staticmethod
+    def _fallback_serial(model: Optional[str]) -> str:
+        """A fresh per-run folder name when the camera gives no usable serial. Two cameras without a serial
+        must never share a backup folder: an old folder could hold the calibration of another camera."""
+        base = "".join(c for c in (model or "") if c.isalnum())[:20] or "camera"
+        return base + secrets.token_hex(4).upper()
+
     def check(self, quiet: bool = False) -> Decision:
         facts = self.cam.facts()
         self.last_facts = facts
-        if facts.usb_strings.get("serial"):
-            self.serial = "".join(c for c in facts.usb_strings["serial"] if c.isalnum()) or "camera"
+        strings = facts.usb_strings if isinstance(facts.usb_strings, dict) else {}
         d = decide(self.t, facts)
+        serial = self._serial_id(strings.get("serial"))
+        self.serial = serial if serial else self._fallback_serial(d.model)
         self.ui.log("facts: " + json.dumps({k: (v.hex() if isinstance(v, bytes) else v)
                                             for k, v in facts.__dict__.items()}, default=str))
         if not quiet:
@@ -614,21 +634,31 @@ class Flow:
         return True
 
     @staticmethod
-    def _existing_backup_ok(out: Path) -> bool:
-        """True only when the saved copy is complete, looks like the camera's calibration, and matches its
-        sidecar SHA-256."""
+    def _existing_backup_state(out: Path, expected_identity: Optional[bytes] = None) -> str:
+        """Classify a saved copy: 'ok' (complete, matches its sidecar and this camera's identity block),
+        'other' (complete but belongs to another camera model) or 'bad' (missing/incomplete/damaged)."""
         meta = out.with_suffix(".bin.json")
         if not (out.is_file() and meta.is_file()):
-            return False
+            return "bad"
         try:
             info = json.loads(meta.read_text(encoding="utf-8"))
             data = out.read_bytes()
         except (OSError, ValueError):
-            return False
+            return "bad"
         want = info.get("sha256") if isinstance(info, dict) else None
         if not isinstance(want, str) or len(want) != 64 or not _calibration_backup_ok(data):
-            return False
-        return hashlib.sha256(data).hexdigest() == want
+            return "bad"
+        if hashlib.sha256(data).hexdigest() != want:
+            return "bad"
+        if expected_identity and data[0xBD40:0xBD70] != expected_identity:
+            return "other"
+        return "ok"
+
+    @staticmethod
+    def _existing_backup_ok(out: Path, expected_identity: Optional[bytes] = None) -> bool:
+        """True only when the saved copy is complete, looks like the camera's calibration, matches its
+        sidecar SHA-256, and (when known) matches the connected camera's identity block."""
+        return Flow._existing_backup_state(out, expected_identity) == "ok"
 
     @staticmethod
     def _discard_unusable_backup(out: Path) -> None:
@@ -670,11 +700,21 @@ class Flow:
             time.sleep(1.2)
             return
         if out.with_suffix(".bin.json").is_file() or out.is_file():
-            if self._existing_backup_ok(out):
+            expected_identity = self.last_facts.identity if self.last_facts is not None else None
+            state = self._existing_backup_state(out, expected_identity)
+            if state == "ok":
                 self.ui.say("A copy of this camera's calibration already exists.")
                 return
-            self.ui.say("The saved copy of this camera's calibration is incomplete or damaged; it is copied again.")
-            self._discard_unusable_backup(out)
+            if state == "other":
+                # A valid backup of another camera in this folder must not be reused, overwritten or deleted.
+                self.serial = self._fallback_serial(self.serial)
+                bdir = paths.backup_dir() / self.serial
+                out = bdir / "eep_area20.bin"
+                self.ui.say("The saved copy in this folder belongs to another camera; this copy goes in a new folder.")
+            else:
+                self.ui.say("The saved copy of this camera's calibration is incomplete or damaged; it is copied again.")
+                if not self.dry_run:
+                    self._discard_unusable_backup(out)
         self.ui.say("This reads (does not change) the camera's factory calibration and saves it on this computer. "
                     "It takes a few minutes. Keep the file private.")
         if not self.dry_run:

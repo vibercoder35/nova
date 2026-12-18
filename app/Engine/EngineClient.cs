@@ -119,7 +119,7 @@ public sealed class EngineClient : IDisposable
             {
                 if (token) { parts.Add(cur.ToString()); cur.Clear(); token = false; }
             }
-            else if (c == '\\' && i + 1 < command.Length) { cur.Append(command[++i]); token = true; }
+            else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '\'' || command[i + 1] == '"')) { cur.Append(command[++i]); token = true; }
             else { cur.Append(c); token = true; }
         }
         if (token) parts.Add(cur.ToString());
@@ -231,6 +231,15 @@ public sealed class EngineClient : IDisposable
 
     public void Reply(string id, object? value) => Send(new Dictionary<string, object?> { ["t"] = "reply", ["id"] = id, ["value"] = value });
     public void Cancel() => Send(new Dictionary<string, object?> { ["t"] = "cancel" });
+
+    /// <summary>Stop the engine politely, wait briefly, then kill it if it is still running.</summary>
+    public void Quit(int waitMs = 5000)
+    {
+        Cancel();
+        try { if (_proc is { HasExited: false }) _proc.StandardInput.Close(); } catch { }
+        try { _proc?.WaitForExit(waitMs); } catch { }
+        try { if (_proc is { HasExited: false }) _proc.Kill(); } catch { }
+    }
 
     public void Dispose()
     {

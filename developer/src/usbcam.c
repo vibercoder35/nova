@@ -322,7 +322,7 @@ static int a11_idle(void) { return p_peek32(UCAM_FW_ALLOC11 + 0x14) == UCAM_FW_A
 static int a11_big(void)
 {
     u32 A = UCAM_FW_ALLOC11;
-    if (a11_on || p_peek32(A) != UCAM_ALLOC11_VT || p_peek32(A + 0xc) != UCAM_ALLOC11_BASE ||
+    if (a11_on || a11_restore_pending || p_peek32(A) != UCAM_ALLOC11_VT || p_peek32(A + 0xc) != UCAM_ALLOC11_BASE ||
         p_peek32(A + 0x10) != UCAM_ALLOC11_SIZE || !a11_idle() || (p_peek32(A + 0x20) & 0x00ff0000u) ||
         (p_peek32(A + 0x24) & 0x0000ff00u)) return 0;          /* ring-mode flag bytes +0x22 / +0x25 must be 0 */
     a11_saved[0] = p_peek32(A + 0xc); a11_saved[1] = p_peek32(A + 0x10);
@@ -346,7 +346,10 @@ static void a11_restore(void)
 static void lay_post(int from_cb)                  /* from_cb: 0 = NOVA poll, 1 = frame callback */
 {
     if (!lay_on) return;
+    if (!arena_ok()) return;                       /* our arena part taken by the camera: pause */
+    int rec_guard = p_recording() || p_ticks() - rec_change_tick < UCAM_REC_GUARD_MS;
     if (!p_peek32(UCAM_FW_ENC + 4)) {              /* encoder stopped behind our back (mode change, recording): restart */
+        if (rec_guard) return;                     /* never restart the encoder while recording or in the guard window */
         u32 t0 = p_ticks();
         if (!from_cb && t0 - lay_restart_tick >= 2000u && !p_peek32(UCAM_FW_ENC)) {
             lay_restart_tick = t0; lay_synced = 0;
@@ -354,13 +357,12 @@ static void lay_post(int from_cb)                  /* from_cb: 0 = NOVA poll, 1 
         }
         return;
     }
-    if (!arena_ok()) return;                       /* our arena part taken by the camera: pause */
     if (H->exp & 4u) return;                       /* experiment: attach only, no encoding (memory scans) */
     if ((H->exp & 8u) && p_ticks() - lay_tick < (H->exp >> 16)) return;   /* experiment: rate cap (ms between jobs) */
     /* b24 hardware: encoding during a movie recording corrupted the rear screen and ended the recording (the movie path
      * uses the R1 work area / the converter although the block list does not show it). So: no job while recording and
      * for UCAM_REC_GUARD_MS after a recording starts or stops; the PC repeats the last frame. */
-    if (p_recording() || p_ticks() - rec_change_tick < UCAM_REC_GUARD_MS) {
+    if (rec_guard) {
         u32 x = H->exp;                            /* experiments: encode during recording, at a limited rate */
         if (!(x & 1u) || p_ticks() - lay_tick < (x >> 16)) return;
     }
@@ -418,9 +420,11 @@ static int lay_start(u32 code, u32 b, u32 user_budget)
 {
     u32 tab = UCAM_FW_CBTAB;
     if (p_peek32(UCAM_FW_ENC) != 0) return UCAM_E_BUSY;
+    if (p_recording() || !arena_ok()) return UCAM_E_STATE;   /* never start capture while recording or with the arena lost */
     u32 small = H->exp & 2u, ring = UCAM_JPEG_RING, slot, nsl = UCAM_JPEG_NSLOT;
     if (small) {                                   /* experiment: nothing in the R1 work area */
         u32 A = UCAM_FW_ALLOC11;
+        if (a11_on || a11_restore_pending) return UCAM_E_BUSY;   /* wait until a previous allocator restore is done */
         if (p_peek32(A + 0xc) != UCAM_ALLOC11_BASE || p_peek32(A + 0x10) != UCAM_ALLOC11_SIZE || !a11_idle()) return UCAM_E_BUSY;
         a11_saved[0] = p_peek32(A + 0xc); a11_saved[1] = p_peek32(A + 0x10);
         a11_saved[2] = p_peek32(A + 0x30); a11_saved[3] = p_peek32(A + 0x34);
@@ -718,6 +722,7 @@ __attribute__((noinline, minsize)) static void stall_record(u32 t)
 static int tv_type3(void) { u32 tv = p_peek32(UCAM_FW_DISPOBJ_PTR + 4); return tv && p_peek32(tv + UCAM_DISP_OTYPE_OFF) == 3; }
 __attribute__((noinline, minsize)) static void heal_step(u32 t)                       /* escalating re-arm while no frame arrives */
 {
+    if (p_recording() || t - rec_change_tick < UCAM_REC_GUARD_MS || !arena_ok()) return;   /* defer every heal step while recording or without the arena */
     if (heal_stage == 0) {                             /* 1: forget the job bookkeeping, post again at once */
         heal_stage = 1; heal_t = t; lay_synced = 0; lay_last_y = 0; lay_tick = t - 1000u;
         sl_s("heal 1 (resync + repost) "); sl_x(t); sl_s("\n"); sl_flush();
@@ -751,7 +756,7 @@ void ucam_poll(void)
         u32 tv = p_peek32(UCAM_FW_DISPOBJ_PTR + 4), t = p_ticks(), want = SZ_W[pend_code] | (u32)SZ_H[pend_code] << 16;
         int ready = tv && p_peek32(tv + 0x14) == want && p_peek32(tv + UCAM_DISP_OTYPE_OFF) == 3 && p_peek32(tv + 0x20 + 0x1c) != 0;
         diag();
-        if (ready && t - pend_tick >= UCAM_VFMT_SETTLE_MS) {
+        if (ready && !p_recording() && arena_ok() && t - pend_tick >= UCAM_VFMT_SETTLE_MS) {
             pend = 0; H->state = UCAM_ST_OFF;
             if ((pend_flags & UCAM_F2_TVCOND) && p_peek32(UCAM_FW_CONDFLAGS + 8) != 1) tvc_raise();
             int r = (pend_flags & UCAM_F2_LAYERJPEG) ? lay_start(pend_code, pend_budget, pend_user_budget)

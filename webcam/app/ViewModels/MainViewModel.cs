@@ -32,7 +32,7 @@ public sealed class MainViewModel : Observable
     {
         StartStopCommand = new RelayCommand(StartStop, () => !_stopping && _engine.Running);
         HelpCommand = new RelayCommand(() => _engine.RequestHelp(), () => _engine.Running);
-        DismissProblemCommand = new RelayCommand(() => { ProblemTitle = ""; ProblemText = ""; });
+        DismissProblemCommand = new RelayCommand(DismissProblem);
         _engine.Message += m =>
         {
             if (m.Type == "frame") { HandleFrame(m); return; }
@@ -57,6 +57,16 @@ public sealed class MainViewModel : Observable
         }
         UseTest = Environment.GetEnvironmentVariable("GX80_TESTPICTURE") == "1";
     }
+
+    private void DismissProblem()
+    {
+        ProblemTitle = ""; ProblemText = "";
+        Status = DismissedStatus(_running, _starting);
+        if (!_running && !_starting && _engine.Running) _engine.RequestEnv();
+    }
+
+    internal static string DismissedStatus(bool running, bool starting) =>
+        running ? "Live. Choose the webcam in your video app." : starting ? "Starting…" : "Stopped";
 
     private volatile bool _closing;
     private int _shutDown;

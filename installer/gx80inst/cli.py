@@ -111,7 +111,15 @@ def cmd_package(t, ui, a) -> int:
                         ui.say(f"  {n}: the existing file failed its check ({e}); rebuilding it")
                 got = build_package(t, prof, n, out, ScriptRunner(ui, a.dry_run), ui, a.official, a.keep)
                 if got:
-                    ui.say(f"  {n}: built {out}  SHA-256 {got}")
+                    if got != prof["packages"][n]["sha256"]:
+                        try:
+                            out.unlink()
+                        except OSError:
+                            pass
+                        ui.say(f"  {n}: the rebuilt file does not match the expected file; it was deleted.")
+                        ok = False
+                    else:
+                        ui.say(f"  {n}: built {out}  SHA-256 {got}")
             if a.dry_run:
                 continue
         for n in names:
@@ -147,7 +155,12 @@ def nova_zip_arg(a, ui=None):
 
 
 def _card_profile(t, a) -> dict:
-    return t.profile_by_id(getattr(a, "firmware", None) or "v1.2")
+    prof = t.profile_by_id(getattr(a, "firmware", None) or "v1.2")
+    model = getattr(a, "model", None)
+    if model:
+        from .targets import card_file_name
+        prof = dict(prof, card_name=card_file_name(prof, model))
+    return prof
 
 
 def cmd_prepare(t, ui, a) -> int:
@@ -158,7 +171,8 @@ def cmd_prepare(t, ui, a) -> int:
 
 def cmd_check_card(t, ui, a) -> int:
     prof = _card_profile(t, a)
-    return cardmod.check_card(t, prof, Path(a.card), a.purpose, ui)
+    nz = nova_zip_arg(a, ui) if a.purpose == "final" else None
+    return cardmod.check_card(t, prof, Path(a.card), a.purpose, ui, nova_zip=nz)
 
 
 def cmd_install(t, ui, a) -> int:
@@ -371,8 +385,10 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--for", dest="purpose", required=True,
                        help="flash:key | flash:loader6 | flash:identical | final | restore")
         s.add_argument("--firmware", help="firmware profile for the card files (v1.2 or v1.3; default v1.2)")
+        s.add_argument("--model", choices=("DMC-GX80", "DMC-GX85", "DMC-GX7MK2"),
+                       help="camera model for the card file name (default: GX80)")
+        s.add_argument("--nova", help="NOVA release .zip (with --for final)")
         if name == "prepare-card":
-            s.add_argument("--nova", help="NOVA release .zip to install (with --for final)")
             s.add_argument("--dry-run", action="store_true")
             s.add_argument("--force", action="store_true", help="write even if the folder has no DCIM folder")
         s.set_defaults(fn=fn)
@@ -426,6 +442,8 @@ def main(argv=None) -> int:
         return run_engine(t, a, cmd_wizard, HELP_SCREEN)
     log_dir = Path(a.log_dir) if a.log_dir else paths.log_dir()
     ui = UI(default_log_path(log_dir, a.cmd))
+    if ui.log_error:
+        ui.say(f"WARNING: the log file could not be opened ({ui.log_error}); continuing without a log file.")
     ui.result = ""
     code = EXIT_OK
     try:
@@ -449,6 +467,6 @@ def main(argv=None) -> int:
         ui.result = "DONE." if code == EXIT_OK else "NOT DONE: see the messages above."
     ui.say("")
     ui.raw(ui.result)
-    ui.raw(f"(exit code {code}; log file: {ui.log_path})")
+    ui.raw(f"(exit code {code}; log file: {ui.log_path if ui.log_path else 'none'})")
     ui.close()
     return code

@@ -98,7 +98,7 @@ public sealed class EngineClient : IDisposable
             {
                 if (token) { parts.Add(cur.ToString()); cur.Clear(); token = false; }
             }
-            else if (c == '\\' && i + 1 < command.Length) { cur.Append(command[++i]); token = true; }
+            else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '\'' || command[i + 1] == '"')) { cur.Append(command[++i]); token = true; }
             else { cur.Append(c); token = true; }
         }
         if (token) parts.Add(cur.ToString());

@@ -30,8 +30,8 @@ also **removes** NOVA and puts Panasonic's firmware back: choose **Remove NOVA**
 
 | Camera | |
 |---|---|
-| DMC-GX80, DMC-GX85, DMC-GX7 Mark II with Panasonic firmware **1.2** | Supported and fully tested on my Lumix GX80 (region EG). |
-| The same cameras with Panasonic firmware **1.3** | Supported and fully tested on my Lumix GX80 (region EG). |
+| DMC-GX80, DMC-GX85, DMC-GX7 Mark II with Panasonic firmware **1.2** | Supported. Tested on my Lumix GX80 (region EG); most features were checked. |
+| The same cameras with Panasonic firmware **1.3** | Supported. Tested on my Lumix GX80 (region EG): installation, startup and Remove NOVA. Not every NOVA feature was checked. |
 | Any other firmware version | First update the camera to Panasonic's official 1.3 the normal way, then run the installer. |
 | Any region | Accepted. So far I have only tested it on my European **EG** GX80; the installer tells you if yours is the first of its region. |
 
@@ -69,7 +69,7 @@ reads it, and refuses anything it cannot identify.
   be the genuine file, byte for byte). The file name depends on the model: `GX80_V12.bin` / `GX80_V13.bin` for the
   DMC-GX80, `GX85_V12.bin` / `GX85_V13.bin` for the DMC-GX85, and `GX7M2V12.bin` / `GX7M2V13.bin` for the DMC-GX7
   Mark II. Panasonic uses the same firmware image under these three names. Get it from
-  [Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/). The 1.3 download is a `.zip`
+  [Panasonic's support page](https://av.jpn.support.panasonic.com/support/global/cs/dsc/). The 1.3 download is a `.zip`
   (`GX80_V13.zip`, `GX85_V13.zip` or `GX7M2V13.zip`) that the installer reads directly. For 1.2, unpack Panasonic's
   download for your model (for the DMC-GX80 it is a Windows self-extracting `GX80_V12.exe`) to get the `.bin`; on Mac
   and Linux, use 7-Zip or The Unarchiver. If you cannot find version 1.2 there, update the camera to Panasonic's 1.3
@@ -182,12 +182,12 @@ To only switch NOVA off for now, you do not need this: take the card out, or del
 
 | | Status |
 |---|---|
-| Firmware 1.2, Lumix GX80 (region EG) | installed from Panasonic's stock firmware, all NOVA features tested from the card, and removed back to stock several times on my GX80 |
-| Firmware 1.3, Lumix GX80 (region EG) | updated to Panasonic's official 1.3, installed NOVA, all NOVA features tested from the card, and ran **Remove NOVA** back to stock 1.3 on my GX80 |
+| Firmware 1.2, Lumix GX80 (region EG) | installed from Panasonic's stock firmware, most NOVA features tested from the card, and removed back to stock several times on my GX80 |
+| Firmware 1.3, Lumix GX80 (region EG) | updated to Panasonic's official 1.3, installed NOVA, checked the menus and one film look on a photo, and ran **Remove NOVA** back to stock 1.3 on my GX80; not every NOVA feature was checked |
 | Update files built on your computer | rebuilt from Panasonic's file and compared byte for byte with the files I flashed on my GX80: identical for both 1.2 and 1.3 (the installer builds them locally and verifies them before use) |
 | Regions other than EG, GX85 and GX7 Mark II | not tested by me yet; according to Panasonic's service manual the same firmware serves all of them |
 | The installer on Linux | full installation, card steps and Remove NOVA on my GX80 (1.2 and 1.3) |
-| The installer on Windows | full installation tested on Windows with my GX80 |
+| The installer on Windows | one installation tested on Windows with my GX80 on firmware 1.2 (an earlier build); not yet tested with 1.3 |
 | The installer on macOS | built, but I don't own a Mac to test it on yet |
 
 ### First run on your camera: what to watch

@@ -99,9 +99,15 @@ def check_project_key(t: Targets) -> Path:
                              "rebuild self-test. (The installer never creates a key.)", EXIT_START)
     gs = _sign_module()
     try:
-        d = int(json.loads(kp.read_text())["d"], 16)
-    except (ValueError, KeyError) as e:
+        obj = json.loads(kp.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict) or not isinstance(obj.get("d"), str):
+            raise TypeError("missing or non-string private key 'd'")
+        d = int(obj["d"], 16)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise InstallerError(f"project key file {kp} is unreadable: {e}", EXIT_START) from None
+    curve_n = getattr(gs, "n", None)
+    if d <= 0 or (isinstance(curve_n, int) and d >= curve_n):
+        raise InstallerError(f"project key file {kp} is unreadable: private key 'd' is outside 1..n-1", EXIT_START)
     pub = gs.pub_le(d).hex()
     if pub != t.public_key_le:
         raise InstallerError(f"the key in {kp} is not the project key installed on the owner's camera "
@@ -203,23 +209,26 @@ def _extract_zip_member(z: zipfile.ZipFile, info: zipfile.ZipInfo, archive: Path
 def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
     """The official Panasonic package (only needed to build or self-test project packages). When the model is known,
     its own file name is preferred; any body's .bin or the .zip that contains it is accepted (same image). The .zip
-    is unpacked into the work folder under the official .bin name of the image inside it."""
+    is unpacked into the work folder under the official .bin name of the image inside it. A damaged candidate is
+    remembered, and the remaining candidates are still tried; its error is reported only if none works."""
     o = prof["official_package"]
     names = official_names(prof)
     ordered = _ordered_official_names(prof)
     cands = official_candidates(prof, explicit)
     canonical_zip = Path(o["name"]).with_suffix(".zip").name
     zip_sha = o.get("zip_sha256")
+    errors: list[InstallerError] = []
     for p in cands:
         if not p.is_file():
             continue
-        if p.suffix.lower() == ".zip":
-            # The outer hash is known for Panasonic's canonical archive; other bodies ship the same image
-            # under their own archive name, so their inner file is checked by content hash instead.
-            if zip_sha and p.name.upper() == canonical_zip.upper() and sha_file(p) != zip_sha:
-                raise InstallerError(f"{p} is not Panasonic's official {prof['label']} archive (the archive SHA-256 "
-                                     f"does not match). Fix: download {canonical_zip} again from Panasonic.", EXIT_VERIFY)
-            try:
+        try:
+            if p.suffix.lower() == ".zip":
+                # The outer hash is known for Panasonic's canonical archive; other bodies ship the same image
+                # under their own archive name, so their inner file is checked by content hash instead.
+                if zip_sha and p.name.upper() == canonical_zip.upper() and sha_file(p) != zip_sha:
+                    raise InstallerError(f"{p} is not Panasonic's official {prof['label']} archive (the archive "
+                                         f"SHA-256 does not match). Fix: download {canonical_zip} again from "
+                                         "Panasonic.", EXIT_VERIFY)
                 with zipfile.ZipFile(p) as z:
                     infos = z.infolist()
                     if len(infos) > MAX_ZIP_MEMBERS:
@@ -253,13 +262,20 @@ def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
                             and sha_file(dst) == o["sha256"]):
                         _extract_zip_member(z, info, p, dst, o["size"], o["sha256"], unpacked_name)
                     p = dst
-            except zipfile.BadZipFile as e:
-                raise InstallerError(f"{p} is not a valid zip archive ({e}). Fix: download the official archive "
-                                     "again.", EXIT_VERIFY) from None
-        if p.stat().st_size == o["size"] and sha_file(p) == o["sha256"]:
-            return p
-        raise InstallerError(f"{p} is not Panasonic's official {prof['label']} firmware (Panasonic ships it as "
-                             f"{', '.join(names)}; expected {o['size']} bytes, SHA-256 {o['sha256']}).", EXIT_VERIFY)
+            if p.stat().st_size == o["size"] and sha_file(p) == o["sha256"]:
+                return p
+            raise InstallerError(f"{p} is not Panasonic's official {prof['label']} firmware (Panasonic ships it as "
+                                 f"{', '.join(names)}; expected {o['size']} bytes, SHA-256 {o['sha256']}).",
+                                 EXIT_VERIFY)
+        except zipfile.BadZipFile as e:
+            errors.append(InstallerError(f"{p} is not a valid zip archive ({e}). Fix: download the official "
+                                         "archive again.", EXIT_VERIFY))
+        except InstallerError as e:
+            errors.append(e)
+        except OSError as e:
+            errors.append(InstallerError(f"{p} cannot be read ({e}). Fix: check the file and try again.", EXIT_VERIFY))
+    if errors:
+        raise errors[0]
     raise InstallerError(official_missing_text(prof), EXIT_START)
 
 

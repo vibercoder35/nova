@@ -22,6 +22,13 @@ int main(void)
     CHECK(nova_ref(&a, 0) == -1, "missing page for an unknown item is refused safely");
     nnv = NV_MAX;
     CHECK(nova_ref(&a, &sub) == -1 && nnv == NV_MAX, "full nv[] refuses new items without overflow");
+    /* truncated UTF-8 at the end of a string must not make next_cp read past NUL */
+    const char *u = "\xe2"; unsigned cp = next_cp(&u);
+    CHECK(cp == 0xfffdu && *u == 0, "s9 next_cp handles a truncated 3-byte lead at NUL");
+    u = "\xf0\x9f"; cp = next_cp(&u);
+    CHECK(cp == 0xfffdu && *u == 0, "s9 next_cp handles a truncated 4-byte sequence");
+    u = "\xc3\xa9"; cp = next_cp(&u);
+    CHECK(cp == 0xe9 && *u == 0, "s9 next_cp still decodes valid UTF-8");
     if (!fails) printf("PASS s9ref\n");
     return fails ? 1 : 0;
 }

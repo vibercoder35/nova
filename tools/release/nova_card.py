@@ -150,7 +150,7 @@ def validate_manifest(m) -> dict:
         if p.upper() in seen:
             raise NovaError(f"manifest: {p} listed twice")
         seen.add(p.upper())
-        if not isinstance(f.get("size"), int) or f["size"] < 0:
+        if isinstance(f.get("size"), bool) or not isinstance(f.get("size"), int) or f["size"] < 0:
             raise NovaError(f"manifest: bad size for {p}")
         if not isinstance(f.get("sha256"), str) or not SHA_RE.match(f["sha256"]):
             raise NovaError(f"manifest: bad sha256 for {p}")
@@ -291,9 +291,9 @@ def check_card(card: Path, force: bool) -> None:
 
 
 def copy_verified(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    if sha256_file(dst) != sha256_file(src):
+    data = src.read_bytes()
+    write_file(dst, data)
+    if sha256_file(dst) != sha256_bytes(data):
         raise NovaError(f"backup copy of {src.name} does not match the original", EXIT_WRITE)
 
 
@@ -519,6 +519,8 @@ def cmd_remove(a) -> int:
             say(f"  moved {p.name}")
     except OSError as e:
         raise NovaError(f"moving files failed: {e}", EXIT_WRITE) from None
+    fsync_dir(rdir)
+    fsync_dir(card)
     say(f"Moved {len(found)} file(s) to {rdir}.")
     say("Photos, videos and your LUTS folder were not touched. The camera will now start stock.")
     say(f"To use NOVA again, run install (or move the files back from {REMOVED_DIR}/).")
@@ -552,6 +554,9 @@ def main(argv=None) -> int:
     except NovaError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return e.code
+    except OSError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return EXIT_WRITE
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return EXIT_WRITE

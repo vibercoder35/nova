@@ -33,8 +33,10 @@ into the camera's own memory.
 
 > [!IMPORTANT]
 > **NOVA is pre-release software.** I have tested the current release (**[v1.0.0](https://github.com/frxncyyy/nova/releases/tag/v1.0.0)**)
-> in an emulator, in the PC simulator, and fully on my own **Lumix GX80 (region EG)** running firmware **1.2 and 1.3**
-> (including the Windows and Linux installers, Remove NOVA, all camera features, and the 1080p USB webcam). Read
+> in an emulator, in the PC simulator, and on my own **Lumix GX80 (region EG)** running firmware **1.2 and 1.3**.
+> I tested the Linux installer, Remove NOVA, and the 1080p USB webcam; Windows was tested once with firmware 1.2, and
+> macOS has not been run on a real Mac. I did not check every NOVA feature on firmware 1.3. The full test status is in
+> [What has been tested](developer/INSTALLER.md#16-what-has-been-tested). Read
 > [Safety and limitations](#safety-and-limitations) before you use it.
 
 ## A look inside
@@ -219,8 +221,9 @@ Please read this – it is short.
 - **A few features are still experimental** (marked above). The video modes push the camera beyond what Panasonic
   tested; use a fast card and check your clips before an important shoot.
 - **Firmware version matters.** NOVA is made for firmware **1.2** and **1.3** (one card works for both; each build
-  refuses to run on a version it was not made for). I have fully tested both firmware 1.2 and 1.3 on my **Lumix GX80
-  (region EG)**.
+  refuses to run on a version it was not made for). I tested installation, startup and Remove NOVA on both firmware
+  1.2 and 1.3 with my **Lumix GX80 (region EG)**; I did not check every NOVA feature on firmware 1.3. See
+  [What has been tested](developer/INSTALLER.md#16-what-has-been-tested).
 - **macOS is not tested yet.** I have tested the installer and NOVA Webcam on Windows and Linux with my GX80, but I
   haven't been able to test the Mac builds on a Mac yet.
 
@@ -258,7 +261,7 @@ is one firmware update, which I tested on my GX80 (region EG) for both 1.2 and 1
 <summary><b>Where do I get Panasonic's firmware file?</b></summary>
 
 The installer needs it to build the update files, and I cannot distribute Panasonic's firmware directly. Download it from
-[Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/) for your camera model: `GX80_V12.bin` /
+[Panasonic's support page](https://av.jpn.support.panasonic.com/support/global/cs/dsc/) for your camera model: `GX80_V12.bin` /
 `GX80_V13.bin` for the DMC-GX80, `GX85_V12.bin` / `GX85_V13.bin` for the DMC-GX85, and `GX7M2V12.bin` / `GX7M2V13.bin`
 for the DMC-GX7 Mark II (Panasonic uses the same image under these names; the 1.3 download is a `.zip` the installer
 reads as it is). Put it in your Downloads folder and the installer finds it; it checks that the file is exactly

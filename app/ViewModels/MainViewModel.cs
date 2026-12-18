@@ -124,7 +124,8 @@ public sealed class MainViewModel : Observable
     public ObservableCollection<ActionVM> NextSteps { get; } = new();
     public ObservableCollection<ActionVM> HelpLines { get; } = new();
     private string _logPath = "";
-    public string LogPath { get => _logPath; private set => Set(ref _logPath, value); }
+    public string LogPath { get => _logPath; private set { if (Set(ref _logPath, value)) Raise(nameof(HasLogPath)); } }
+    public bool HasLogPath => !string.IsNullOrEmpty(_logPath);
 
     // ------------------------------------------------------------ details
     public string Details => _details.ToString();
@@ -162,11 +163,7 @@ public sealed class MainViewModel : Observable
         DemoCommand = new RelayCommand(() => Begin(true, null));
         PrimaryCommand = new RelayCommand(Primary, () => CanPrimary);
         SecondaryCommand = new RelayCommand(Secondary_);
-        ChooseFileCommand = new RelayCommand(async () =>
-        {
-            var path = PickFileRequested == null ? null : await PickFileRequested.Invoke(_hint);
-            if (!string.IsNullOrEmpty(path)) Answer(path);
-        });
+        ChooseFileCommand = new RelayCommand(() => _ = PickFileAsync());
         NoFileCommand = new RelayCommand(() => Answer(""));
         OpenUrlCommand = new RelayCommand(() => { try { Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true }); } catch { } });
         PickOptionCommand = new RelayCommand(o => { if (o is OptionVM v) Answer(v.Index); });
@@ -448,6 +445,21 @@ public sealed class MainViewModel : Observable
         catch { /* nothing to do */ }
     }
 
+    private async Task PickFileAsync()
+    {
+        var path = await SafePickFile(PickFileRequested, _hint, msg => AddBanner("The file picker could not be opened: " + msg, false));
+        if (string.IsNullOrEmpty(path)) return;
+        try { Answer(path); }
+        catch (Exception e) { AddBanner("The chosen file could not be used: " + e.Message, false); }
+    }
+
+    internal static async Task<string?> SafePickFile(Func<string, Task<string?>>? pick, string hint, Action<string> onError)
+    {
+        if (pick == null) return null;
+        try { return await pick(hint); }
+        catch (Exception e) { onError(e.Message); return null; }
+    }
+
     internal static ProcessStartInfo OpenPathInfo(string dir)
     {
         var psi = new ProcessStartInfo { UseShellExecute = false };
@@ -458,5 +470,5 @@ public sealed class MainViewModel : Observable
 
     public void ChooseFileDropped(string path) { if (IsFile) Answer(path); }
 
-    public void ShutDown() { _engine.Cancel(); _engine.Dispose(); }
+    public void ShutDown() { _engine.Quit(); _engine.Dispose(); }
 }

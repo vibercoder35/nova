@@ -25,7 +25,7 @@ Examples:
 Python: needs Pillow + numpy for the native v4l2 sink / raw frames / test source (the project venv has both);
 the ffmpeg sink works with neither for MJPEG sources.
 """
-import argparse, ctypes, ctypes.util, glob, hmac, io, os, select, socket, struct, subprocess, sys, threading, time
+import argparse, ctypes, ctypes.util, glob, hmac, io, os, select, socket, struct, subprocess, sys, tempfile, threading, time
 import urllib.parse, urllib.request, uuid
 try:
     import fcntl                                   # Linux/macOS only: needed by the v4l2 sink alone
@@ -164,8 +164,15 @@ class _HudFrame:
         return x
 
 
-def _hud_thread_job(hud, f0):
-    x = Frame('jpeg', f0.w, f0.h, hud.blend(f0.data, (f0.w, f0.h)), f0.seq, t=f0.t)
+def _hud_thread_job(hud, f0, stats=None):
+    try:
+        data = hud.blend(f0.data, (f0.w, f0.h))
+    except Exception as e:                            # a bad frame must not stop the whole stream
+        log('HUD blend failed:', e)
+        if stats is not None:
+            stats['hud_errors'] = stats.get('hud_errors', 0) + 1
+        return f0
+    x = Frame('jpeg', f0.w, f0.h, data, f0.seq, t=f0.t)
     x.age = f0.age
     return x
 
@@ -396,7 +403,7 @@ class TestSource(Source):
 class MjpegFileSource(Source):
     def __init__(self, path, fps=30.0, loop=False):
         self.fps, self.loop, self.n, self.t0 = fps, loop, 0, None
-        self.files = None
+        self.files, self.f = None, None
         if path in ('-', 'pipe'):
             self.f = sys.stdin.buffer
             self.fps = 0                                       # a pipe paces itself
@@ -440,6 +447,14 @@ class MjpegFileSource(Source):
         self.n += 1
         d = jpeg_dims(j) or (0, 0)
         return Frame('jpeg', d[0], d[1], j, self.n)
+
+    def close(self):
+        f, self.f = getattr(self, 'f', None), None
+        if f is not None and f is not sys.stdin.buffer:
+            try:
+                f.close()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- USB transport (ctypes libusb-1.0, no pyusb needed)
@@ -840,6 +855,10 @@ class Ring:
                 continue
             seq, ln, addr, _ = h.slots[h.latest]
             if seq == 0 or seq != h.seq or ln == 0 or ln > max(h.slot_size, 0x400000):
+                idle = time.time() - t_new
+                if tick is not None and idle > 0.25:
+                    tick()
+                time.sleep(0.1 if idle > 0.25 else 0.001)   # invalid slot: do not hammer the USB header
                 continue
             t_new = time.time()
             self.last_frame_t = t_new
@@ -1039,7 +1058,7 @@ class UsbSource(Source):
                 return None
             self._hud_frames += 1
         try:
-            fut = pool.submit(_hud_thread_job, self.hud, fr)
+            fut = pool.submit(_hud_thread_job, self.hud, fr, self.stats)
         except Exception as e:
             log('HUD frame skipped:', e)
             with self._hud_lock:
@@ -1052,6 +1071,14 @@ class UsbSource(Source):
         with self._hud_lock:
             if self._hud_frames > 0:
                 self._hud_frames -= 1
+
+    def _hud_apply_osd(self, rgba, size, sig):
+        """Apply an OSD update; remember its signature only after the swap succeeds."""
+        if size is None:
+            self.hud.set_osd(rgba)
+        else:
+            self.hud.set_osd(rgba, size)
+        self._hud_sig = sig
 
     def _read_osd_tv_chunk(self, h):
         """HDMI HUD = the TV OSD's +0x10 buffer (_tv_slot0), the only one that is safe to read (b38 hardware):
@@ -1080,7 +1107,8 @@ class UsbSource(Source):
             for base in cands:
                 rows = [r for r in self.HUD_SAMPLE_ROWS if r < hh]
                 smp = b''.join(self.tr.read(base + r * st, w * 4) for r in rows)
-                al = np.frombuffer(smp, np.uint8)[0::4]
+                order = self.HUD_ORDERS.get(getattr(self.args, 'hud_order', 'abgr'), self.HUD_ORDERS['abgr'])
+                al = np.frombuffer(smp, np.uint8).reshape(-1, 4)[:, order[3]]
                 tr0 = float((al == 0).mean()) if al.size else 0.0
                 if tr0 < 0.4:                            # momentarily not an OSD (being cleared / redrawn): keep the
                     self._hud_log('buffer %#x momentarily not an OSD (sample %.0f %% transparent): last HUD kept'
@@ -1129,8 +1157,8 @@ class UsbSource(Source):
             sig = hash(bytes(buf))
             if sig == getattr(self, '_hud_sig', 0):           # unchanged HUD: keep the prepared overlay
                 return
-            self._hud_sig = sig
             self.hud.set_osd(np.ascontiguousarray(a), size)
+            self._hud_sig = sig
         except Exception as e:
             log('HUD update failed:', e)
 
@@ -1223,11 +1251,9 @@ class UsbSource(Source):
                     sig = hash(o.tobytes()) if o is not None else None
                     if sig != getattr(self, '_hud_sig', 0):
                         if o is not None and h.width and h.height:
-                            if self._hud_osd_submit(self.hud.set_osd, o, (h.width, h.height)):
-                                self._hud_sig = sig
+                            self._hud_osd_submit(self._hud_apply_osd, o, (h.width, h.height), sig)
                         else:
-                            self._hud_sig = sig
-                            self.hud.set_osd(o)
+                            self._hud_apply_osd(o, None, sig)
             except UsbError as e:
                 log('HUD read failed:', e)
 
@@ -1420,7 +1446,6 @@ class UsbSource(Source):
             try:
                 x = self.q.get(timeout=(0.25 if self._t_new_out else 1 / 30) if self.layer else None)
                 self._t_new_out = True
-                break
             except queue.Empty:
                 # a camera pause (recording, mode change): after 250 ms without a new frame keep the output alive with
                 # the last frame at ~30 fps; never while the camera is producing (jitter is not a pause)
@@ -1428,12 +1453,20 @@ class UsbSource(Source):
                 if self.last is not None:
                     self.stats['repeated'] = self.stats.get('repeated', 0) + 1
                     return Frame(self.last.fmt, self.last.w, self.last.h, self.last.data, self.last.seq, rep=True)
-        if isinstance(x, BaseException):
-            raise x
-        if hasattr(x, 'result'):                         # HUD frame being composited in the pool (pipelined)
-            x = x.result()
-        self.last = x
-        return x
+                continue
+            if isinstance(x, BaseException):
+                raise x
+            if hasattr(x, 'result'):                         # HUD frame being composited in the pool (pipelined)
+                try:
+                    x = x.result()
+                except Exception as e:
+                    log('HUD frame failed:', e)
+                    st = getattr(self, 'stats', None)
+                    if isinstance(st, dict):
+                        st['hud_errors'] = st.get('hud_errors', 0) + 1
+                    continue
+            self.last = x
+            return x
 
     def close(self):
         th = getattr(self, 'th', None)
@@ -1473,12 +1506,16 @@ def parse_lumix_udp(d):
 
 
 class WifiSource(Source):
-    def __init__(self, ip='192.168.54.1', port=49199, name='gx80cam', keepalive=2.0, restream=0.0, http_port=80, size='vga'):
+    def __init__(self, ip='192.168.54.1', port=49199, name='gx80cam', keepalive=2.0, restream=0.0, http_port=80, size='vga',
+                 stop_evt=None):
         self.ip, self.port, self.base = ip, port, 'http://%s:%d/cam.cgi' % (ip, http_port)
+        self.stop = threading.Event()
+        self.stop_evt = stop_evt
+        self.alive, self.n, self.parts, self.info, self.expect = True, 0, [], 0, 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
         self.sock.bind(('', port))
-        self.sock.settimeout(1.0)
+        self.sock.settimeout(0.25)
         ident = str(uuid.uuid5(uuid.NAMESPACE_DNS, socket.gethostname()))
         r = self.cgi(mode='accctrl', type='req_acc', value=ident, value2=name)   # may need confirming on the camera
         log('accctrl:', r)
@@ -1486,7 +1523,6 @@ class WifiSource(Source):
         if size:                                   # 'vga' 640x480 / 'qvga' 320x240 (postboot5 menu XML)
             log('liveviewsize:', self.cgi(mode='setsetting', type='liveviewsize', value=size))
         log('startstream:', self.cgi(mode='startstream', value=str(port)))
-        self.alive, self.n, self.parts, self.info, self.expect = True, 0, [], 0, 0
         self.keep = threading.Thread(target=self._keepalive, args=(keepalive, restream), daemon=True)
         self.keep.start()
 
@@ -1498,10 +1534,17 @@ class WifiSource(Source):
         except Exception as e:
             return 'ERROR %s' % e
 
+    def _should_stop(self):
+        return self.stop.is_set() or not self.alive or (self.stop_evt is not None and self.stop_evt.is_set())
+
     def _keepalive(self, every, restream):
         t_rs = time.time()
-        while self.alive:
-            time.sleep(every)
+        while not self._should_stop():
+            deadline = time.time() + every
+            while time.time() < deadline and not self._should_stop():
+                self.stop.wait(min(0.1, max(0.0, deadline - time.time())))
+            if self._should_stop():
+                break
             self.cgi(mode='getstate')
             if restream and time.time() - t_rs > restream:
                 self.cgi(mode='startstream', value=str(self.port))
@@ -1509,10 +1552,16 @@ class WifiSource(Source):
 
     def __next__(self):
         while True:
+            if self._should_stop():
+                raise StopIteration
             try:
                 d, _ = self.sock.recvfrom(0x10000)
             except socket.timeout:
                 continue
+            except OSError:
+                if self._should_stop():
+                    raise StopIteration
+                raise
             p = parse_lumix_udp(d)
             if p is None:
                 continue
@@ -1538,8 +1587,15 @@ class WifiSource(Source):
 
     def close(self):
         self.alive = False
+        self.stop.set()
         log('stopstream:', self.cgi(mode='stopstream'))
-        self.sock.close()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        th = getattr(self, 'keep', None)
+        if th is not None and th is not threading.current_thread():
+            th.join(2.0)
 
 
 # ------------------------------------------------------------------------------------------------ sinks
@@ -1668,9 +1724,32 @@ class FfmpegSink:
         self.p.stdin.flush()
 
     def close(self):
-        if self.p:
-            self.p.stdin.close()
-            self.p.wait(10)
+        p, self.p = self.p, None
+        if p is None:
+            return
+        try:
+            if p.stdin is not None:
+                p.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 class FileSink:
@@ -1851,7 +1930,8 @@ def make_source(args):
         return UsbSource(args)
     if s.startswith('wifi'):
         ip = s.split(':', 1)[1] if ':' in s else '192.168.54.1'
-        return WifiSource(ip, args.udp_port, restream=args.restream, size=args.wifi_size)
+        return WifiSource(ip, args.udp_port, restream=args.restream, size=args.wifi_size,
+                          stop_evt=getattr(args, 'stop_evt', None))
     raise SystemExit('unknown source ' + s)
 
 
@@ -1976,11 +2056,26 @@ def probe_summary(rg):
     return '\n'.join(out)
 
 
+def _dump_dir():
+    d = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dumps'))
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        alt = os.path.join(tempfile.gettempdir(), 'nova-webcam-dumps')
+        os.makedirs(alt, exist_ok=True)
+        log('dumps folder %s is not writable; using %s' % (d, alt))
+        return alt
+
+
+def _dump_path(name):
+    return os.path.join(_dump_dir(), name)
+
+
 def probe_save(tr, label, regions=None):
     import json
     rg = probe_read(tr, regions)
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dumps', 'ucam_probe_%s.json' % label)
-    path = os.path.abspath(path)
+    path = _dump_path('ucam_probe_%s.json' % label)
     for n, (a, b) in rg.items():                     # raw copies too (big regions are diffed as .bin)
         open(path[:-5] + '_%s_%08x.bin' % (n, a), 'wb').write(b)
     with open(path, 'w') as f:
@@ -2005,6 +2100,7 @@ def probe_diff(pa, pb):
 def capwin_scan(args, dwell=2.0):
     """v5 diagnostic: with the stream started (e.g. --tv-hd), try capture windows on the firmware's layer and count
     capture completions accepted (ok) / dropped (fail) and encoded frames per window. Saves one JPEG per window."""
+    args.stop_on_exit = True                         # the diagnostic must not leave the camera stream running
     src = UsbSource(args)
     try:
         r = src.ring
@@ -2041,8 +2137,7 @@ def capwin_scan(args, dwell=2.0):
                 j = src.tr.read(ad, ln)
                 d = jpeg_dims(j)
                 jw = '%dx%d' % d if d else '?'
-                out = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dumps',
-                                                   'ucam_capwin_%d.jpg' % i))
+                out = _dump_path('ucam_capwin_%d.jpg' % i)
                 open(out, 'wb').write(j)
             line = '%-22s rc %d: completions ok %3d fail %3d, encoded %3d %s (last capture %dx%d)' % (
                 name, rc, ok, fail, prod, jw, h1.lst_wh & 0xffff, h1.lst_wh >> 16)
@@ -2223,8 +2318,7 @@ def main(argv=None):
                     if cur: lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
                     cur = [a, st, a + blk]
             lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
-            path = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dumps',
-                                                'r1scan_%s.txt' % args.r1scan))
+            path = _dump_path('r1scan_%s.txt' % args.r1scan)
             open(path, 'w').write('\n'.join(lines) + '\n')
             log('R1 scan saved to %s:\n%s' % (path, '\n'.join(l for l in lines if 'zero' not in l)))
         finally:
@@ -2236,6 +2330,9 @@ def main(argv=None):
         try:
             tr = E2Transport(u, chunk=args.chunk)
             a = args.hdr if args.hdr is not None else Ring.locate(tr)
+            if a is None:
+                log('ERROR: usbcam header not found in 0x800000..0x910000')
+                return 2
             r = Ring(tr, a)
             h = r.hdr()
             log('state before: %s | %s' % (h.diag(), h.diag2()))

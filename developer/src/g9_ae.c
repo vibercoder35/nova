@@ -18,7 +18,7 @@ static const u8 o_movhi[4]  = {0x40,0xf2,0x00,0x58};
 static const u8 n_ofs76[4]  = {0x00,0x25,0x00,0xbf};   /* movs r5,#0 ; nop */
 static const u8 o_ecapp[4]  = {0x70,0xb5,0x05,0x46};
 
-static int g_ok, g_on, g_hook;
+static int g_ok, g_on, g_hook, g_foreign;
 static u8 g_ec_patch[4], g_movhi_patch[4], g_entry_patch[6], g_flash1_patch[6], g_flash2_patch[6];
 static int g_have_entry, g_have_flash, g_have_ofs76, g_have_movhi;
 static i16 g_bias[3];                      /* indexed by firmware metering code out+0: 0 spot, 1 centre, 2 multi; EV*256 */
@@ -76,7 +76,7 @@ static void enc_movw(u8 *o, u32 rd, u32 imm)
 
 int g9_ae_init(void)
 {
-    g_ok = 0;
+    g_ok = 0; g_foreign = 0;
     if (!same(T_ENTRY, o_entry, 6) || !same(T_FLASH1, o_flash1, 6) || !same(T_FLASH2, o_flash2, 6)) return G9P_ERR_VERSION;
     if (!same(C_OFS76, o_ofs76, 4) || !same(C_MOVHI, o_movhi, 4) || !same(C_ECAPP, o_ecapp, 4)) return G9P_ERR_VERSION;
     {   /* trampoline: 70 b5 05 46 ; b.w 0x130908 */
@@ -92,16 +92,17 @@ int g9_ae_init(void)
 
 void g9_ae_remove(void)
 {
-    if (g_hook) { if (same(C_ECAPP, g_ec_patch, 4)) p_code_patch(C_ECAPP, o_ecapp, 4); g_hook = 0; }   /* unhook first: only our hook */
+    g_foreign = 0;
+    if (g_hook) { if (same(C_ECAPP, g_ec_patch, 4)) p_code_patch(C_ECAPP, o_ecapp, 4); else g_foreign = 1; g_hook = 0; }   /* unhook first: only our hook */
     g_bias[0] = g_bias[1] = g_bias[2] = 0;
-    if (g_have_entry) { if (same(T_ENTRY, g_entry_patch, 6)) p_code_patch(T_ENTRY, o_entry, 6); g_have_entry = 0; }
+    if (g_have_entry) { if (same(T_ENTRY, g_entry_patch, 6)) p_code_patch(T_ENTRY, o_entry, 6); else g_foreign = 1; g_have_entry = 0; }
     if (g_have_flash) {
-        if (same(T_FLASH1, g_flash1_patch, 6)) p_code_patch(T_FLASH1, o_flash1, 6);
-        if (same(T_FLASH2, g_flash2_patch, 6)) p_code_patch(T_FLASH2, o_flash2, 6);
+        if (same(T_FLASH1, g_flash1_patch, 6)) p_code_patch(T_FLASH1, o_flash1, 6); else g_foreign = 1;
+        if (same(T_FLASH2, g_flash2_patch, 6)) p_code_patch(T_FLASH2, o_flash2, 6); else g_foreign = 1;
         g_have_flash = 0;
     }
-    if (g_have_ofs76) { if (same(C_OFS76, n_ofs76, 4)) p_code_patch(C_OFS76, o_ofs76, 4); g_have_ofs76 = 0; }
-    if (g_have_movhi) { if (same(C_MOVHI, g_movhi_patch, 4)) p_code_patch(C_MOVHI, o_movhi, 4); g_have_movhi = 0; }
+    if (g_have_ofs76) { if (same(C_OFS76, n_ofs76, 4)) p_code_patch(C_OFS76, o_ofs76, 4); else g_foreign = 1; g_have_ofs76 = 0; }
+    if (g_have_movhi) { if (same(C_MOVHI, g_movhi_patch, 4)) p_code_patch(C_MOVHI, o_movhi, 4); else g_foreign = 1; g_have_movhi = 0; }
     g_on = 0;
 }
 
@@ -119,6 +120,13 @@ int g9_ae_apply(const g9_ae_cfg *c)
     vhi = c->iso_hi_video ? iso_sv(c->iso_hi_video) : 0x500;
     if (lo > 0x500 || hi < 0x100 || hi > 0x800 || vhi < 0x100 || vhi > 0x800 || lo > hi) return G9P_ERR_ARG;
     g9_ae_remove();
+    if (g_foreign) return G9P_ERR_STATE;            /* a site we patched was changed by another writer: do not touch it */
+    /* Refuse before writing anything if a site we need is not stock any more. */
+    if ((c->expo_ofs[0] || c->expo_ofs[1] || c->expo_ofs[2]) && !same(C_ECAPP, o_ecapp, 4)) return G9P_ERR_STATE;
+    if ((c->minss_photo || c->iso_lo_photo || c->iso_hi_photo || c->iso_hi_video) && !same(T_ENTRY, o_entry, 6)) return G9P_ERR_STATE;
+    if (c->minss_photo && c->minss_flash && (!same(T_FLASH1, o_flash1, 6) || !same(T_FLASH2, o_flash2, 6))) return G9P_ERR_STATE;
+    if (c->minss_photo && !same(C_OFS76, o_ofs76, 4)) return G9P_ERR_STATE;
+    if (vhi != 0x500 && !same(C_MOVHI, o_movhi, 4)) return G9P_ERR_STATE;
     if (c->expo_ofs[0] || c->expo_ofs[1] || c->expo_ofs[2]) {
         /* cfg order multi, centre, spot -> firmware metering code 2, 1, 0; 1/6 EV = 256/6 */
         g_bias[2] = (i16)(((i32)c->expo_ofs[0] * 128) / 3);

@@ -127,13 +127,19 @@ class TestPackageBuildCli(unittest.TestCase):
             pkgmod.atomic_write_bytes(out, good[n])
             return hashlib.sha256(good[n]).hexdigest()
 
+        data = copy.deepcopy(T.data)
+        prof = next(f for f in data["firmware"] if f["id"] == "v1.2")
+        for n in files:
+            prof["packages"][n]["sha256"] = hashlib.sha256(good[n]).hexdigest()
+        from gx80inst.targets import Targets
+        t = Targets(data)
         args = SimpleNamespace(firmware="v1.2", all=False, build=True, route=None, force=False, official=None,
                                keep=False, dry_run=False, rebuild=False)
         ui = quiet_ui([])
         with mock.patch.object(cli, "package_path", lambda p, n: files[n]), \
                 mock.patch.object(cli, "verify_package", verify), \
                 mock.patch.object(cli, "build_package", build):
-            rc = cli.cmd_package(T, ui, args)
+            rc = cli.cmd_package(t, ui, args)
         self.assertEqual(rc, EXIT_OK)
         self.assertEqual(sorted(built), sorted(files))
         for n in files:

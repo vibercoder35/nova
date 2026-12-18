@@ -42,4 +42,7 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
 - [ ] Upload `NOVA-X.Y.Z.zip`, `NOVA-X.Y.Z.zip.sha256`, `nova_card.py` and `README.md`.
 - [ ] Put the SHA-256 in the release notes and the changelog, so users can compare it.
 - [ ] Build and publish the installers that carry this release: [developer/INSTALLER.md §15](../../developer/INSTALLER.md#15-releasing-the-installers) (four archives + `SHA256SUMS`).
+- [ ] Build the NOVA Webcam packages with the same version: `python3 tools/release/build_webcam.py --version X.Y.Z`;
+      check `sha256sum -c SHA256SUMS-webcam` in `tools/release/out/installers/`; upload the four
+      `NOVA-Webcam-X.Y.Z-*` archives and `SHA256SUMS-webcam` to the release.
 - [ ] Announce; link `docs/installation-first-time.md` for new users.

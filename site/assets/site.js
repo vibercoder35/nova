@@ -1,4 +1,8 @@
 // NOVA website: platform tabs (the page works without this script: all panels are shown)
+function pickPlatform(ua) {
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return null;   // phones and tablets: keep the first tab
+  return /Windows/.test(ua) ? 'win' : /Mac/.test(ua) ? 'mac' : /Linux/.test(ua) ? 'linux' : null;
+}
 document.documentElement.classList.remove('js-off');
 document.querySelectorAll('.tabs').forEach(function (box) {
   var tabs = box.querySelectorAll('[role="tab"]');
@@ -25,7 +29,7 @@ document.querySelectorAll('.tabs').forEach(function (box) {
     });
   });
   // pre-select the visitor's platform
-  var ua = navigator.userAgent, pick = /Windows/.test(ua) ? 'win' : /Mac/.test(ua) ? 'mac' : /Linux/.test(ua) ? 'linux' : null;
+  var pick = pickPlatform(navigator.userAgent);
   var start = pick && box.querySelector('[data-os="' + pick + '"]');
   show(start || tabs[0]);
 });

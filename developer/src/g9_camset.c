@@ -81,8 +81,29 @@ static int detail;
 static g9cs_cfg cfg = { 1, 0, 0, 0 };
 static int inited = -1;
 static u8 filebuf[G9CS_MAX_FILE] __attribute__((aligned(4)));   /* G9P: BSS, not FAR (FAR has ~2 KiB left in build 2) */
-static volatile int restore_busy;                       /* 1 while the queued UI job owns filebuf (g9cs_restore) */
+static volatile int restore_busy;                       /* 0 free; otherwise job token: odd = queued, even = running */
 int g9cs_scratch_busy(void) { return restore_busy; }    /* also guards nova_scratch from other NOVA-task users */
+/* Atomic handoff for the queued restore job. Each restore gets a fresh odd token; the job changes token -> token+1
+ * before touching filebuf; timeout changes token -> 0 only while still queued. An old cancelled job therefore cannot
+ * take ownership from a newer restore. A running job clears the flag itself at the end. */
+static u32 restore_seq;
+static u32 restore_next_tag(void)
+{
+    restore_seq += 2u; if (!restore_seq) restore_seq = 2u;
+    return restore_seq | 1u;
+}
+static int restore_take(u32 token)
+{
+    if (!token || !(token & 1u)) return 0;
+    int exp = (int)token;
+    return __atomic_compare_exchange_n(&restore_busy, &exp, (int)(token + 1u), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static int restore_cancel_queued(u32 token)
+{
+    if (!token || !(token & 1u)) return 0;
+    int exp = (int)token;
+    return __atomic_compare_exchange_n(&restore_busy, &exp, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 extern char nova_scratch[];                             /* feat.c (feat.h NOVA_SCRATCH = 6144) */
 #define undo ((u8 *)nova_scratch)                       /* build 3: shared file scratch (feat.h), saves 6 KiB of image */
 _Static_assert(6144 >= G9CS_MAX_FILE, "scratch too small");
@@ -269,9 +290,9 @@ static int commit_apply(const u8 *buf, u32 len, int with_slots)
     if (p_call(FW_APPSTATE | 1, 0, 0, 0, 0) == 1) p_call(FW_MODE_REINIT | 1, 0, 0, 0, 0);
     return 0;
 }
-int g9cs_commit_job(u32 bufa, u32 len, u32 with_slots, u32 unused)
+int g9cs_commit_job(u32 bufa, u32 len, u32 with_slots, u32 token)
 {
-    (void)unused;
+    if (!restore_take(token)) return G9P_ERR_STATE;    /* cancelled/stale job: do not read filebuf */
     int r = commit_apply((const u8 *)bufa, len, (int)with_slots);
     G9CS_DMB(); restore_busy = 0;                      /* filebuf is free again (the job is the only reader) */
     return r;
@@ -286,21 +307,28 @@ int g9cs_restore(int slot, int with_slots)
     if (r) return r;
     if (p_peek32(CS_FLAG) != 0) return G9CS_E_CUSTOM;
     u32 len = sizeof(g9cs_hdr) + get32(filebuf + 20);
-    G9CS_DMB(); restore_busy = 1;                      /* filebuf belongs to the job until it finishes */
-    int t = p_ui_call((u32)&g9cs_commit_job | 1u, (u32)filebuf, len, (u32)(with_slots ? 1 : 0), 0);
+    u32 token = restore_next_tag();
+    G9CS_DMB(); restore_busy = (int)token;             /* filebuf belongs to the job until it finishes */
+    int t = p_ui_call((u32)&g9cs_commit_job | 1u, (u32)filebuf, len, (u32)(with_slots ? 1 : 0), token);
     if (t < 0) { G9CS_DMB(); restore_busy = 0; return G9P_ERR_STATE; }
     u32 ret = 0;
     int w = ui_wait(t, 3000u, &ret, cs_sleep);         /* NOVA's task: wait for the job and return its real result */
     if (w == 0) return (int)ret;
     if (w == -2) return 0;                             /* called from the UI task: queued; the job clears restore_busy */
-    if (w == -1) return G9P_ERR_STATE;                 /* still pending: restore_busy stays set until the job ends */
+    if (w == -1) {                                     /* timeout: cancel only if the job has not started */
+        restore_cancel_queued(token);
+        return G9P_ERR_STATE;
+    }
     G9CS_DMB(); restore_busy = 0;                      /* ticket gone: the job ran long ago */
     return G9P_ERR_STATE;
 }
 int g9cs_delete(int slot)
 {
     char path[20]; u8 z[64];
+    if (inited) return G9P_ERR_VERSION;
+    if (restore_busy) return G9P_ERR_STATE;
     if (slot < 1 || slot > G9CS_FILES) return G9P_ERR_ARG;
+    if (p_recording()) return G9P_ERR_STATE;
     for (int i = 0; i < 64; i++) z[i] = 0;
     path_of(slot, path);
     return p_file_write(path, z, 64) == 64 ? 0 : G9P_ERR_IO;

@@ -25,6 +25,17 @@ int main(void)
     CHECK(r == b && strcmp(b, "\xe2\x80\xa6") == 0, "fit with zero width returns only the ellipsis and stays in bounds");
     r = fit(&f, "AB", 0, 1000, b, sizeof b);
     CHECK(r == (const char *)"AB", "fit returns the original pointer when the string already fits");
+    /* truncated UTF-8 at the end of a string must not make next_cp read past NUL */
+    const char *u = "\xe2"; unsigned cp = next_cp(&u);
+    CHECK(cp == 0xfffdu && *u == 0, "next_cp handles a truncated 3-byte lead at NUL");
+    u = "\xe2\x80"; cp = next_cp(&u);
+    CHECK(cp == 0xfffdu && *u == 0, "next_cp handles a truncated 3-byte sequence");
+    u = "\xf0\x9f\x98"; cp = next_cp(&u);
+    CHECK(cp == 0xfffdu && *u == 0, "next_cp handles a truncated 4-byte sequence");
+    u = "\xc3"; cp = next_cp(&u);
+    CHECK(cp == 0xfffdu && *u == 0, "next_cp handles a truncated 2-byte lead at NUL");
+    u = "\xc3\xa9"; cp = next_cp(&u);
+    CHECK(cp == 0xe9 && *u == 0, "next_cp still decodes valid 2-byte UTF-8");
     if (!fails) printf("PASS gfxfit\n");
     return fails ? 1 : 0;
 }

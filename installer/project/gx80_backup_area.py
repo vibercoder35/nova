@@ -29,16 +29,36 @@ def valid_complete(data: bytes, area: int, start: int, count: int) -> bool:
     return True
 
 
-def sidecar_matches(side: Path, data: bytes) -> bool:
+def sidecar_matches(side: Path, data: bytes, area: int | None = None, start: int | None = None) -> bool:
     try:
         info = json.loads(side.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return (isinstance(info, dict) and info.get("sha256") == hashlib.sha256(data).hexdigest()
-            and info.get("bytes") == len(data))
+    if not (isinstance(info, dict) and info.get("sha256") == hashlib.sha256(data).hexdigest()
+            and info.get("bytes") == len(data)):
+        return False
+    if area is not None and info.get("area") != f"0x{area:02x}":
+        return False
+    if start is not None and info.get("start_index") != f"0x{start:04x}":
+        return False
+    return True
 
 
-def write_sidecar(output: Path, data: bytes, area: int, start: int) -> Path:
+def partial_matches(side: Path, data: bytes, area: int, start: int, count: int) -> bool:
+    try:
+        info = json.loads(side.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(info, dict) and info.get("partial") is True
+            and info.get("area") == f"0x{area:02x}"
+            and info.get("start_index") == f"0x{start:04x}"
+            and info.get("total_bytes") == count * 2
+            and info.get("bytes") == len(data)
+            and info.get("sha256") == hashlib.sha256(data).hexdigest())
+
+
+def write_sidecar(output: Path, data: bytes, area: int, start: int, partial: bool = False,
+                  total_bytes: int | None = None) -> Path:
     side = sidecar_path(output)
     report = {
         "area": f"0x{area:02x}",
@@ -47,7 +67,10 @@ def write_sidecar(output: Path, data: bytes, area: int, start: int) -> Path:
         "bytes": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
         "path": str(output),
+        "partial": bool(partial),
     }
+    if total_bytes is not None:
+        report["total_bytes"] = total_bytes
     tmp = side.with_name(side.name + ".tmp")
     try:
         tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -81,44 +104,42 @@ def main() -> int:
         if size % 2:
             print("error: partial backup has an odd byte count", file=sys.stderr)
             return 2
-        have_words = size // 2
-    if have_words > args.count:
-        print("error: partial backup exceeds requested count", file=sys.stderr)
-        return 2
-    if have_words == args.count:
+        if size > args.count * 2:
+            print("error: partial backup exceeds requested count", file=sys.stderr)
+            return 2
         try:
             existing = args.output.read_bytes()
         except OSError:
             existing = b""
-        # A full-size file is accepted only when it has real content and its sidecar matches it. A damaged
-        # full-size copy (for example zeros or a cut-short file padded to size) is read again from the camera.
-        if not (valid_complete(existing, args.area, args.start, args.count) and sidecar_matches(side, existing)):
-            print("existing backup is damaged or unverified; reading all words again", file=sys.stderr)
-            have_words = 0
-            try:
-                args.output.unlink()
-            except OSError:
-                pass
+        if size == args.count * 2:
+            # A full-size file is accepted only when it has real content, its sidecar matches it, and the sidecar
+            # carries the same area and start index as this run.
+            if valid_complete(existing, args.area, args.start, args.count) and sidecar_matches(
+                    side, existing, args.area, args.start):
+                have_words = args.count
+            else:
+                print("existing backup is damaged or unverified; reading all words again", file=sys.stderr)
+                for p in (args.output, side):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        elif size:
+            if partial_matches(side, existing, args.area, args.start, args.count):
+                have_words = size // 2
+            else:
+                print("existing partial backup does not match this area/start; reading all words again",
+                      file=sys.stderr)
+                for p in (args.output, side):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        else:
             try:
                 side.unlink()
             except OSError:
                 pass
-    elif have_words:
-        try:
-            existing = args.output.read_bytes()
-        except OSError:
-            existing = b""
-        if len(set(existing)) < 2:
-            print("existing partial backup is empty; reading all words again", file=sys.stderr)
-            have_words = 0
-            try:
-                args.output.unlink()
-            except OSError:
-                pass
-        try:
-            side.unlink()
-        except OSError:
-            pass
 
     start = args.start + have_words
     remaining = args.count - have_words
@@ -126,6 +147,9 @@ def main() -> int:
     usb = None
     try:
         if remaining:
+            prefix = args.output.read_bytes() if have_words else b""
+            # Bind the partial file to this area, start index and prefix before adding any new words.
+            write_sidecar(args.output, prefix, args.area, args.start, partial=True, total_bytes=args.count * 2)
             usb = LibUSB()
             usb.open(0x04DA, 0x2370)
             with args.output.open(mode, buffering=0) as out:
@@ -133,6 +157,12 @@ def main() -> int:
                     index = start + i
                     value = usb.exchange_word(index, args.area, args.delay)
                     out.write(value.to_bytes(2, "little"))
+                    if (i + 1) % 2048 == 0 or i + 1 == remaining:
+                        try:
+                            write_sidecar(args.output, args.output.read_bytes(), args.area, args.start,
+                                          partial=True, total_bytes=args.count * 2)
+                        except OSError:
+                            pass
                     if i % 512 == 0 or i + 1 == remaining:
                         print(f"area=0x{args.area:02x} index=0x{index:04x} "
                               f"{have_words + i + 1}/{args.count}", file=sys.stderr)
@@ -158,6 +188,14 @@ def main() -> int:
     finally:
         if usb is not None:
             usb.close()
+        try:
+            if args.output.exists():
+                size = args.output.stat().st_size
+                if 0 < size < args.count * 2 and size % 2 == 0:
+                    write_sidecar(args.output, args.output.read_bytes(), args.area, args.start,
+                                  partial=True, total_bytes=args.count * 2)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
