@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build NOVA for the camera.   ./build.sh [base]   (default 0x80c000: right after the SD monitor; _end must stay below 0x910000)
+# Build NOVA for the camera.   ./build.sh [base]   (default 0x80c000: right after the SD monitor; _end must stay below 0x90a800)
 #
 # Two flavours, both built every time (slim, phase 1):
 #   release  out/NOVA.BIN, out/nova.sym, out/GX80LDR_nova.BIN (SD-boot payload), out/nova_payload.sym
@@ -73,7 +73,7 @@ one() {   # $1 = flavour (release|test), $2 = output dir
   ld.lld -T nova_payload.ld --gc-sections $LU $T/*.o -o $T/novap.elf
   llvm-objcopy -O binary $T/novap.elf $2/GX80LDR_nova.BIN; llvm-nm $T/novap.elf | sort > $2/nova_payload.sym
   [ -n "$KEEP" ] && cp $T/nova.elf $T/novap.elf $2/; rm -rf $T
-  echo "$1: $(stat -c %s $2/NOVA.BIN) B NOVA.BIN, $(stat -c %s $2/GX80LDR_nova.BIN) B payload; _end $(grep ' _end$' $2/nova.sym | cut -c1-8) / payload $(grep ' _end$' $2/nova_payload.sym | cut -c1-8) (limit 00910000)"
+  echo "$1: $(stat -c %s $2/NOVA.BIN) B NOVA.BIN, $(stat -c %s $2/GX80LDR_nova.BIN) B payload; _end $(grep ' _end$' $2/nova.sym | cut -c1-8) / payload $(grep ' _end$' $2/nova_payload.sym | cut -c1-8) (limit 0090a800)"
 }
 FLAVOUR=${FLAVOUR:-both}
 [ "$FLAVOUR" = test ] || one release out

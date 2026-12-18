@@ -6,7 +6,7 @@
  * tables, choices, titles, toasts and help lines need no changes. A string that is not in the table (numbers, film names,
  * file names, a text changed since it was translated) is drawn as it is.
  * Card file a:\NOVALANG.BIN (gen/mklang.py from lang/<code>.txt): a directory and one block per language; only the block of
- * the current language is read, into the free RAM between NOVA's image and 0x90f800 (no fixed buffer: the payload build
+ * the current language is read, into the free RAM between NOVA's image and the warm-restart journal at 0x90a800 (no fixed buffer: the payload build
  * has ~48 KiB more there than NOVA.BIN). A block = the sorted id table + UTF-8 texts + glyph packs for the letters the
  * language needs that the built-in fonts do not have (Cyrillic, Greek), one pack per text font (FONTS[] order).
  * Language: cfg.lang 0 = follow the camera (its language byte 0x3c64e70, mapped in CAM[]), else LANGS[cfg.lang]. */

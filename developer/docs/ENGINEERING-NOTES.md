@@ -2,6 +2,9 @@
 > (newest first). It records memory maps, hook sites, test results and decisions. Paths such as `out/b3/`, `tmp/…`,
 > `map/…` or `live/…` refer to the original working tree and are not part of this repository. For an overview start
 > with [DEVELOPERS.md](../DEVELOPERS.md).
+>
+> **Size limit:** older entries below quote the earlier `0x910000` end limit. The current limit is `0x90a800`, where the
+> warm-restart journal starts (`src/unhook.h`).
 
 # NOVA — a run-time mod for the Lumix GX80 (firmware 1.2)
 
@@ -376,7 +379,8 @@ then `host/sim out/sim "<keys>"` (U D L R S B H X P, `!name` saves a screenshot)
 ## How it runs on the camera
 
 - `NOVA.BIN` is linked at `0x80c000` (free tail of the firmware image, next to the SD monitor at `0x800000`); `_end`
-  must stay below `0x910000` (see "Memory" below for the build-2 map and headroom). `live/nova.py load` makes the
+  must stay below `0x90a800` (the warm-restart journal starts there; see "Memory" below for the build-2 map and headroom).
+  `live/nova.py load` makes the
   monitor read it from the card, flushes caches and calls the entry.
 - `GX80LDR_nova.BIN` is the same code linked at `0x800000` with the loader header and its own USB mailbox. **Not installed.**
 - One task (priority 150, own 32 KiB stack) draws, runs timers and feeds the HUD. Code patches stay inside one cache

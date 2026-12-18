@@ -87,9 +87,8 @@ Output (`developer/out/`, ignored by git):
 | `test/…` | the same with `-DNOVA_TEST`: emulator entry points kept, screenshot tool in the menu |
 
 The build prints the image end (`_end`); it **must stay below `0x90a800`** (the warm-restart journal of `src/unhook.h`
-starts there `0x90a800..0x90ff00`). The linker script `nova.ld` asserts this limit for both flavours; `0x910000` is the
-older, looser limit (the PC tools' scratch area starts there). The build was tested with **clang 22.1.8** (current outputs:
-release `_end` `0x908e00`, test `_end` `0x90a400`). Clang 18.1.3 makes a larger image and already fails the `0x90a800`
+starts there `0x90a800..0x90ff00`). The linker script `nova.ld` asserts this limit for both flavours. The build was tested
+with **clang 22.1.8** (current outputs: release `_end` `0x908e00`, test `_end` `0x90a400`). Clang 18.1.3 makes a larger image and already fails the `0x90a800`
 assert on the unmodified baseline, so use clang 22.1.8 or a newer version. Options:
 
 | Variable | Effect |
@@ -268,8 +267,8 @@ defaults. Video modes are re-applied through the same precondition checks as a m
 
 ### 5.9 Memory
 
-NOVA's image and BSS live between 0x80c000 (payload: 0x800000) and **0x90a800** (the warm-restart journal starts there;
-the old limit 0x910000 is the PC tools' scratch area); a NOLOAD `FAR` region
+NOVA's image and BSS live between 0x80c000 (payload: 0x800000) and **0x90a800** (the warm-restart journal starts there),
+below the PC tools' scratch area; a NOLOAD `FAR` region
 0x7dd300..0x800000 (free tail of the firmware image) holds the theme pool and LUT work tables. The 4 extra film-label
 slots are leased from a firmware memory pool only while the menu is open; the webcam ring lives in the R1 arena.
 Details and history: [docs/ENGINEERING-NOTES.md](docs/ENGINEERING-NOTES.md).
