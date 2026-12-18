@@ -37,7 +37,7 @@ public partial class MainWindow : Window
         {
             drop.AddHandler(DragDrop.DropEvent, (_, e) =>
             {
-                var f = e.Data.GetFiles()?.FirstOrDefault();
+                var f = e.DataTransfer.TryGetFiles()?.FirstOrDefault();
                 var path = f?.TryGetLocalPath();
                 if (!string.IsNullOrEmpty(path)) _vm.ChooseFileDropped(path);
             });

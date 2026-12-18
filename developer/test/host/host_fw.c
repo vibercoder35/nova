@@ -17,14 +17,15 @@ static int fails;
 static void put_i386_inc(void *at, volatile u32 *counter, int inc)
 {
     unsigned char *p = (unsigned char *)at;
+    p[0] = 0xf3; p[1] = 0x0f; p[2] = 0x1e; p[3] = 0xfa; /* endbr64: required for an indirect call with CET IBT */
     if (inc) {
         uintptr_t a = (uintptr_t)counter;
-        p[0] = 0x48; p[1] = 0xb8;                       /* mov rax, imm64 */
-        for (int i = 0; i < 8; i++) p[2 + i] = (unsigned char)(a >> (8 * i));
-        p[10] = 0xff; p[11] = 0x00;                     /* inc dword [rax] */
-        p[12] = 0xc3;                                   /* ret */
+        p[4] = 0x48; p[5] = 0xb8;                       /* mov rax, imm64 */
+        for (int i = 0; i < 8; i++) p[6 + i] = (unsigned char)(a >> (8 * i));
+        p[14] = 0xff; p[15] = 0x00;                     /* inc dword [rax] */
+        p[16] = 0xc3;                                   /* ret */
     } else {
-        p[0] = 0xc3;
+        p[4] = 0xc3;
     }
 }
 static void zero_bytes(volatile void *p, u32 n) { volatile u8 *b = (volatile u8 *)p; for (u32 i = 0; i < n; i++) b[i] = 0; }
@@ -55,7 +56,9 @@ int main(void)
         ippage == MAP_FAILED || touchpage == MAP_FAILED || dcache_page == MAP_FAILED) return 1;
     put_i386_inc((void *)0x31cccu, &irq_locks, 1);
     put_i386_inc((void *)0x31d60u, &irq_restores, 1);
-    ((unsigned char *)dcache_page)[0x13c] = 0xc3;       /* dcache_clean() at 0x43413c: ret */
+    { unsigned char *dc = (unsigned char *)dcache_page + 0x13c;   /* dcache_clean() at 0x43413c */
+      dc[0] = 0xf3; dc[1] = 0x0f; dc[2] = 0x1e; dc[3] = 0xfa;    /* endbr64 */
+      dc[4] = 0xc3; }                                            /* ret */
 
     /* q_push protects its slot write and head update with irq_lock/irq_restore */
     q_head = q_tail = 0; irq_locks = irq_restores = 0;
