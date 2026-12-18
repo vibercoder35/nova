@@ -73,9 +73,23 @@ jobs:
       - name: Run host tests
         working-directory: developer
         run: |
-          python test/host/test_firmware_fixes.py
-          python test/host/test_core_fixes.py
-          python test/host/test_hook_fixes.py
+          rc=0
+          for t in test/host/test_firmware_fixes.py test/host/test_core_fixes.py test/host/test_hook_fixes.py; do
+            log="$RUNNER_TEMP/$(basename "$t").log"
+            if python "$t" >"$log" 2>&1; then
+              tail -20 "$log"
+            else
+              rc=1
+              cat "$log"
+              errors=$(grep -E '^FAIL|FAILED|Traceback|Error|error:|Segmentation|raised|compile failed' "$log" | head -20 || true)
+              if [ -n "$errors" ]; then
+                printf '%s\n' "$errors" | while IFS= read -r line; do echo "::error title=$(basename "$t")::$line"; done
+              else
+                tail -20 "$log" | while IFS= read -r line; do echo "::error title=$(basename "$t") tail::$line"; done
+              fi
+            fi
+          done
+          exit $rc
 
   apps:
     name: App tests
