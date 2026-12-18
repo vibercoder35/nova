@@ -51,6 +51,30 @@ class TestCardLayouts(CardBase):
         self.assertTrue((self.card / "GX80_V13.bin").is_file())
         self.assertTrue((self.card / "GX80LDR.BIN").is_file())
 
+    def test_card_file_name_follows_the_body(self):
+        from gx80inst.targets import card_file_name
+        for prof0, model, want in ((P12, "DMC-GX7MK2", "GX7M2V12.bin"),
+                                   (P13, "DMC-GX85", "GX85_V13.bin"),
+                                   (P13, "DMC-GX80", "GX80_V13.bin")):
+            prof = fake_profile(self.work, prof0)
+            prof["card_name"] = card_file_name(prof, model)
+            card = make_card(self.work, "CARD_" + want.split(".")[0])
+            cardmod.prepare(T, prof, card, "flash:key", quiet_ui(["y"]))
+            self.assertTrue((card / want).is_file(), want)
+            self.assertFalse((card / "GX80LDR.BIN").exists(), "flash:key needs no test payload")
+            cardmod.check_card(T, prof, card, "flash:key", quiet_ui())
+
+    def test_final_cleanup_parks_a_file_renamed_for_another_body(self):
+        for alt in ("GX85_V13.bin", "GX7M2V13.bin"):
+            p13 = fake_profile(self.work, P13)
+            card = make_card(self.work, "FINAL_" + alt.split(".")[0])
+            cardmod.prepare(T, p13, card, "flash:loader6", quiet_ui(["y"]))
+            (card / "GX80_V13.bin").rename(card / alt)
+            cardmod.prepare(T, p13, card, "final", quiet_ui(["y"]))
+            self.assertFalse((card / alt).exists(), alt)
+            self.assertEqual(len(list((card / "GX80HOLD").rglob(alt))), 1, alt)
+            self.assertFalse((card / "GX80LDR.BIN").exists(), alt)
+
     def test_flash_loader_layout_has_test_payload(self):
         cardmod.prepare(T, self.prof, self.card, "flash:loader6", quiet_ui(["y"]))
         self.assertEqual((self.card / "GX80LDR.BIN").read_bytes(), (REPO / "loader/payload_a.bin").read_bytes())

@@ -1,7 +1,8 @@
 """Prepare the SD card (in the computer's card reader) for each camera-side step, and verify the copy.
 
-Card layouts reproduce the owner's flashes (GX80_MOD_STATUS.md): the package alone in the card root as
-GX80_V12.bin (flashes 1 and 2: "altri file in hold/"), plus the test GX80LDR.BIN for the loader flash (flash 3).
+Card layouts reproduce the owner's flashes (GX80_MOD_STATUS.md): the package alone in the card root under the
+file name the detected camera model looks for (e.g. GX85_V13.bin for a DMC-GX85; flashes 1 and 2:
+"altri file in hold/"), plus the test GX80LDR.BIN for the loader flash (flash 3).
 Card helpers (DCIM check, case-insensitive names, fsync'd writes) are reused from dist/nova_card.py.
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ from typing import Optional
 
 from . import EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError, paths
 from .package import package_path, sha_file, verify_package
-from .targets import Targets
+from .targets import Targets, card_file_names
 
 HOLD_DIR = "GX80HOLD"
 LOADER_FILE = "GX80LDR.BIN"
@@ -431,11 +432,12 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
 
     # what to move out of the card root into GX80HOLD/<stamp>/
     tp_sha = prof["test_payload"]["sha256"]
+    package_names = {n.upper() for n in card_file_names(prof)}
     holds = []
     for f in root_files(card):
         up = f.name.upper()
         if purpose == "final":
-            if up == prof["card_name"].upper():
+            if up in package_names:          # the model's card file, or one renamed for another body
                 holds.append(f)
             elif up == LOADER_FILE and sha_file(f) == tp_sha:
                 holds.append(f)

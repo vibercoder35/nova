@@ -3,7 +3,7 @@
   python -m gx80inst wizard                         guided installation in the terminal (text version)
   python -m gx80inst env                            check this computer (Python, libusb, permissions, files)
   python -m gx80inst check   [--simulate S]         read-only: identify the camera, decide if it is supported
-  python -m gx80inst package [--rebuild [--official GX80_V12.bin]] [--route R]
+  python -m gx80inst package [--rebuild [--official FILE]] [--route R]
   python -m gx80inst prepare-card CARD --for flash:key|flash:loader6|final|restore [--nova ZIP] [--dry-run]
   python -m gx80inst check-card   CARD --for ...     re-read the card and compare hashes
   python -m gx80inst install [--dry-run] [--route tested|direct|with-rehearsal] [--card CARD] [--nova ZIP]
@@ -348,7 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--build", action="store_true", help="build missing package files from the official file")
     s.add_argument("--force", action="store_true", help="with --build: rebuild even if the file exists")
     s.add_argument("--firmware", help="v1.2 or v1.3 (default: all)")
-    s.add_argument("--official", help="path to the official GX80_V1x.bin or .zip (for --build / --rebuild)")
+    s.add_argument("--official", help="official Panasonic firmware file (GX80_V1x, GX85_V1x or GX7M2V1x; .bin or "
+                                        ".zip) for --build / --rebuild")
     s.add_argument("--route")
     s.add_argument("--all", action="store_true", help="all packages, not just the route's")
     s.add_argument("--keep", action="store_true", help="keep rebuilt files in the work folder")

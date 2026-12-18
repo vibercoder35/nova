@@ -197,6 +197,40 @@ UNKNOWN_VERSION = ("This camera has firmware version word 0x{v:04x}, which the i
                    "site, MENU > Setup > Version Disp. shows the version), then start the installer again.")
 
 
+# Panasonic uses one file name per body, and each camera looks only for its own: DMC-GX80 -> GX80_V13.bin,
+# DMC-GX85 -> GX85_V13.bin, DMC-GX7MK2 -> GX7M2V13.bin. Firmware 1.2 uses _V12; the image is the same.
+CARD_PREFIX = {"DMC-GX80": "GX80_", "DMC-GX85": "GX85_", "DMC-GX7MK2": "GX7M2"}
+
+
+def _body_suffix(name: str) -> str:
+    """The part after the body prefix ('V13.bin' for 'GX80_V13.bin')."""
+    for pre in CARD_PREFIX.values():
+        if len(name) > len(pre) and name.upper().startswith(pre):
+            return name[len(pre):]
+    return name
+
+
+def body_file_names(name: str) -> set:
+    """Every body's name for a firmware file (GX80_V13.bin -> GX80_V13.bin, GX85_V13.bin, GX7M2V13.bin)."""
+    suffix = _body_suffix(name)
+    if suffix == name:
+        return {name}
+    return {pre + suffix for pre in CARD_PREFIX.values()}
+
+
+def card_file_name(prof: dict, model: Optional[str]) -> str:
+    """The card file name the detected model looks for (GX80_V13.bin -> GX85_V13.bin for a DMC-GX85)."""
+    name = prof["card_name"]
+    suffix = _body_suffix(name)
+    pre = CARD_PREFIX.get((model or "").strip().upper())
+    return pre + suffix if pre and suffix != name else name
+
+
+def card_file_names(prof: dict) -> set:
+    """Every body's card file name for this version (to park a leftover file for another body too)."""
+    return body_file_names(prof["card_name"])
+
+
 def decide(t: Targets, facts: CameraFacts) -> Decision:
     if facts.version_word is None:
         return Decision(False, "n/a", EXIT_REFUSED, ["The camera's firmware version could not be read."])
@@ -215,6 +249,7 @@ def decide(t: Targets, facts: CameraFacts) -> Decision:
     else:
         man, model = parse_identity(facts.identity)
         d.model = model
+        d.profile = dict(prof, card_name=card_file_name(prof, model))
         d.notes.append(f"model: {man} {model}")
         if man != ident["manufacturer"] or model not in ident["models"]:
             d.reasons.append(f"This camera reports itself as '{man} {model}'. Only the Panasonic DMC-GX80 / "

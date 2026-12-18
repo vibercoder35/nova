@@ -213,7 +213,7 @@ class Flow:
         if self.demo:
             self.ui.say("(demo) The project firmware packages would be built from Panasonic's official file now.")
             self.ui.ask_file("(demo) In the real installation the official Panasonic firmware file is needed here. "
-                             "Choose any file, or none.", prof["official_package"]["name"],
+                             "Choose any file, or none.", prof["card_name"],
                              prof["official_package"].get("download_site", ""))
             return
         for name in route:
@@ -280,7 +280,7 @@ class Flow:
                 raise
             first = e
         for _ in range(4):
-            given = self.ui.ask_file(official_missing_text(prof), prof["official_package"]["name"],
+            given = self.ui.ask_file(official_missing_text(prof), prof["card_name"],
                                      prof["official_package"].get("download_site", ""))
             if not given:
                 raise first
@@ -762,7 +762,7 @@ class Flow:
         if card is None:
             writes, _ = cardmod.plan_files(self.t, prof, purpose)
             if purpose == "final":
-                self.ui.say("  [dry-run] final card: GX80_V12.bin and the test GX80LDR.BIN moved to GX80HOLD/"
+                self.ui.say(f"  [dry-run] final card: {prof['card_name']} and the test GX80LDR.BIN moved to GX80HOLD/"
                             + (f", then NOVA release {self.nova_zip.name} installed" if self.nova_zip else ""))
             else:
                 self.ui.say(f"  [dry-run] card layout for {purpose}: " + ", ".join(w[0] for w in writes)

@@ -3,10 +3,11 @@ import hashlib
 import json
 import struct
 import unittest
+import zipfile
 import zlib
 
-from helpers import (P12, P13, REPO, T, MemCamera, ScriptRunner, have, isolate_state, pkgmod, quiet_ui, thumb_bl,
-                     paths)
+from helpers import (P12, P13, REPO, T, MemCamera, ScriptRunner, fresh, have, isolate_state, pkgmod, quiet_ui,
+                     thumb_bl, paths)
 from gx80inst import EXIT_OK, EXIT_REFUSED, EXIT_VERIFY, InstallerError
 from gx80inst.camera import FakeCamera, collect_facts
 from gx80inst.targets import Targets, decide
@@ -147,8 +148,24 @@ class TestOfficialFile(unittest.TestCase):
         with self.assertRaises(InstallerError) as cm:
             pkgmod.find_official(p)
         msg = str(cm.exception)
-        for s in ("GX80_V13.bin", "firmware", "75681792", P13["official_package"]["sha256"], "panasonic"):
+        for s in ("GX80_V13.bin", "GX85_V13.bin", "GX7M2V13.bin", "firmware", "75681792",
+                  P13["official_package"]["sha256"], "panasonic"):
             self.assertIn(s, msg)
+
+    def test_official_file_for_another_body_is_accepted(self):
+        work = fresh("officialbodies")
+        fwdir = work / "firmware"
+        fwdir.mkdir()
+        data = b"same official image for every body" * 100
+        p = json.loads(json.dumps(P13))
+        p["official_package"].update(size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                                     search=[str(fwdir / "GX80_V13.zip")])
+        with zipfile.ZipFile(fwdir / "GX85_V13.zip", "w") as zf:
+            zf.writestr("GX85_V13.bin", data)
+        self.assertEqual(pkgmod.find_official(p).read_bytes(), data)      # found under the GX85 zip name
+        (fwdir / "GX7M2V13.bin").write_bytes(data)
+        self.assertEqual(pkgmod.find_official(p, str(fwdir / "GX7M2V13.bin")).read_bytes(), data)
+        self.assertEqual(set(pkgmod.official_names(p)), {"GX80_V13.bin", "GX85_V13.bin", "GX7M2V13.bin"})
 
     @unittest.skipUnless(have("ext/opencode_tmp/gx80-firmware/GX80_V13.zip"), "official v1.3 zip missing")
     def test_official_zip_accepted(self):
@@ -279,6 +296,30 @@ class TestReplayOwnerCamera(unittest.TestCase):
         f = collect_facts(cam, T)
         self.assertEqual(cam.reads, [T.version_word_addr])
         self.assertEqual(decide(T, f).exit_code, EXIT_REFUSED)
+
+
+class TestBodyFileNames(unittest.TestCase):
+    """Each body's camera only looks for Panasonic's firmware file named for its own model."""
+
+    def test_card_file_name_follows_model(self):
+        from gx80inst.targets import card_file_name
+        for prof, v in ((P12, "V12"), (P13, "V13")):
+            for model, pre in (("DMC-GX80", "GX80_"), ("DMC-GX85", "GX85_"), ("DMC-GX7MK2", "GX7M2")):
+                self.assertEqual(card_file_name(prof, model), f"{pre}{v}.bin")
+        self.assertEqual(card_file_name(P13, "DMC-GX9"), "GX80_V13.bin")
+
+    def test_card_file_names_cover_every_body(self):
+        from gx80inst.targets import card_file_names
+        for prof, v in ((P12, "V12"), (P13, "V13")):
+            self.assertEqual(card_file_names(prof), {f"GX80_{v}.bin", f"GX85_{v}.bin", f"GX7M2{v}.bin"})
+
+    def test_decision_profile_carries_the_body_card_name(self):
+        for fw, model, want in (("v1.2", "DMC-GX85", "GX85_V12.bin"), ("v1.3", "DMC-GX7MK2", "GX7M2V13.bin"),
+                                ("v1.3", "DMC-GX80", "GX80_V13.bin")):
+            d = decide(T, FakeCamera(T, f"stock,fw={fw},model={model}").facts())
+            self.assertTrue(d.supported, (fw, model, d.reasons))
+            self.assertEqual(d.profile["card_name"], want)
+        self.assertEqual(P13["card_name"], "GX80_V13.bin")      # the shared profile is not changed
 
 
 if __name__ == "__main__":

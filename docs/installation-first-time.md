@@ -65,13 +65,16 @@ reads it, and refuses anything it cannot identify.
 - The camera, its **fully charged** battery (charge until the charger light goes out) and its USB cable.
 - Its SD card, **formatted in the camera** (MENU > Setup > Format; this erases the card) with **one photo taken**
   afterwards, and at least 1 GB in size. A card reader on the computer.
-- **Panasonic's firmware file** for your version, which the installer asks for and checks (it must be the genuine
-  file, byte for byte): for 1.2 it is `GX80_V12.bin`, for 1.3 `GX80_V13.bin` (the 1.3 download is a `.zip` that the
-  installer reads directly). Get it from [Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/). The
-  1.2 download is a Windows self-extracting `GX80_V12.exe`: unpack it to get the `.bin` (on Mac and Linux with 7-Zip or
-  The Unarchiver). If you cannot find version 1.2 there, update the camera to Panasonic's 1.3 first. I cannot distribute
-  Panasonic's firmware directly. Save the file in your **Downloads** folder with its original name and the installer
-  finds it by itself.
+- **Panasonic's firmware file** for your camera model and version, which the installer asks for and checks (it must
+  be the genuine file, byte for byte). The file name depends on the model: `GX80_V12.bin` / `GX80_V13.bin` for the
+  DMC-GX80, `GX85_V12.bin` / `GX85_V13.bin` for the DMC-GX85, and `GX7M2V12.bin` / `GX7M2V13.bin` for the DMC-GX7
+  Mark II. Panasonic uses the same firmware image under these three names. Get it from
+  [Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/). The 1.3 download is a `.zip`
+  (`GX80_V13.zip`, `GX85_V13.zip` or `GX7M2V13.zip`) that the installer reads directly. For 1.2, unpack Panasonic's
+  download for your model (for the DMC-GX80 it is a Windows self-extracting `GX80_V12.exe`) to get the `.bin`; on Mac
+  and Linux, use 7-Zip or The Unarchiver. If you cannot find version 1.2 there, update the camera to Panasonic's 1.3
+  first. I cannot distribute Panasonic's firmware directly. Save the file in your **Downloads** folder with its
+  original name and the installer finds it by itself.
 - The installer for your computer: `NOVA-Installer-<version>-windows-x64.zip`, `…-macos-arm64.zip` (Apple Silicon:
   M1 and later), `…-macos-x64.zip` (Intel Mac) or `…-linux-x64.tar.gz`, from the
   [Releases page](https://github.com/frxncyyy/nova/releases). Check its SHA-256 against `SHA256SUMS`.

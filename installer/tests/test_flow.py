@@ -90,6 +90,18 @@ class TestDryRun(FlowBase):
         self.assertIn("GX80_V13.bin", out)
         self.assertNotIn("pubkey", [c[0] for c in runner.history])
 
+    def test_dry_run_card_file_name_follows_model(self):
+        for fw, model, want, other in (("v1.2", "DMC-GX85", "GX85_V12.bin", "GX80_V12.bin"),
+                                       ("v1.3", "DMC-GX7MK2", "GX7M2V13.bin", "GX80_V13.bin"),
+                                       ("v1.3", "DMC-GX80", "GX80_V13.bin", "GX85_V13.bin")):
+            ui = quiet_ui([])
+            runner = RecordingRunner(ui, dry_run=True)
+            code = Flow(T, ui, FakeCamera(T, f"stock,fw={fw},model={model}"), runner, dry_run=True).install()
+            self.assertEqual(code, EXIT_OK, (fw, model, ui.out.getvalue()[-1500:]))
+            out = ui.out.getvalue()
+            self.assertIn(want, out, (fw, model))
+            self.assertNotIn(other, out, (fw, model))
+
     def test_dry_run_from_keyed_does_only_the_loader_update(self):
         ui = quiet_ui([])
         self.assertEqual(Flow(T, ui, FakeCamera(T, "keyed"), RecordingRunner(ui, True), dry_run=True).install(),
@@ -774,6 +786,23 @@ class TestUninstall(FlowBase):
         self.assertEqual(self.prep, ["restore"], "exactly one card step, the restore package")
         self.assertIn("back to Panasonic firmware", flow.result_line)
         self.assertEqual(cam.f.blocks["key"], cam.prof["blocks"]["key"]["official"], "official key back in flash")
+
+    def test_remove_nova_uses_the_model_card_file_name(self):
+        from gx80inst import flow as flowmod
+        for fw, model, want in (("v1.2", "DMC-GX85", "GX85_V12.bin"),
+                                ("v1.3", "DMC-GX7MK2", "GX7M2V13.bin")):
+            cam = FakeCamera(T, f"installed,fw={fw},model={model}")
+            order = []
+            flow, ui = self.flow_for(cam, lambda p, cam=cam, order=order: self.answers(cam, order)(p))
+            seen = []
+            flow.prepare_card = lambda prof, purpose, seen=seen: (seen.append((purpose, prof["card_name"])),
+                                                                    ui.say(f"(card {purpose})"))[1]
+            with mock.patch.object(flowmod, "package_path", lambda prof, name: Path("unused-package")), \
+                    mock.patch.object(flowmod, "verify_package", lambda *a: {"ok": True}), \
+                    mock.patch.object(flow, "build_missing", lambda prof, name: None):
+                code = flow.uninstall()
+            self.assertEqual(code, EXIT_OK, (fw, model, ui.out.getvalue()[-1800:]))
+            self.assertEqual(seen, [("restore", want)], (fw, model))
 
     def test_removing_on_a_stock_camera_is_a_no_op(self):
         cam = FakeCamera(T, "stock")

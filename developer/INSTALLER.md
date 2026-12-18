@@ -217,13 +217,13 @@ A firmware version is one entry in `data/targets.json`; adding one needs no code
 | field | what |
 |---|---|
 | `version_word` | the version in `[0xa0002]` (`0x0120`, `0x0130`) |
-| `official_package` | Panasonic's file: name, size, SHA-256, where to look, where to download |
+| `official_package` | Panasonic's file: canonical name (`GX80_Vxx.bin`), size, SHA-256, where to look, where to download. The installer also looks for and accepts each body's name (`GX85_Vxx.bin`, `GX7M2Vxx.bin`); the extracted image is byte-identical |
 | `identity`, `settings` | where the camera's identity and settings are read; area codes and the model they mean |
 | `blocks` | SHA-256 of the 1 KiB RAM blocks that identify the state: `key` (official / custom), `hook`, `ldr`, `version` |
 | `ram_key` | the key location (`0x65b8d2` on 1.2, `0x65b9d2` on 1.3) |
 | `packages` | the three packages, their recipe (which bytes change), expected SHA-256 and result state |
 | `header_bump` | the two bytes of the header version that are raised by one |
-| `card_name` | the file name the camera looks for on the card (`GX80_V12.bin`, `GX80_V13.bin`) |
+| `card_name` | base card file name (`GX80_V12.bin`, `GX80_V13.bin`); `decide()` replaces it with the detected model's name (`GX80_`, `GX85_` or `GX7M2` + `Vxx.bin`) |
 | `calibration_ram` | where the settings area sits in RAM (`0x49000`, 49 152 bytes) |
 | `restore_package` | the package that removes NOVA (`identical`) |
 | `routes` | the order of the packages (`tested`: key, loader6) |
@@ -269,7 +269,8 @@ The project cannot distribute Panasonic's firmware, so the installer builds the 
 copy (`package.build_package`):
 
 1. find Panasonic's file (`~/Downloads`, the data folder, or the user's choice) and check size and SHA-256
-   (`.bin`, or the `.zip` that contains it);
+   (`.bin`, or the `.zip` that contains it). Any body's name is accepted (`GX80_V13.bin`, `GX85_V13.bin`,
+   `GX7M2V13.bin`); Panasonic uses the same image under all three names;
 2. decrypt the `program` component (five-round AES-128-CBC, [`aes5.py`](../installer/gx80inst/aes5.py): a port of the research
    tool's C codec with 32-bit tables, ~10 s) and apply the recipe's patches (key: 64 bytes; loader6: the loader blob, its
    hooks and the key);
@@ -309,7 +310,9 @@ from `/proc/mounts` or `GetVolumeInformationW`) and drops those on `DISK_FILESYS
 with nothing selected; *Refresh the list* re-reads.
 
 **Writing** (`card.prepare`): the root files are moved to `GX80HOLD/<date-time>/` (never deleted), the package is written
-as `GX80_V12.bin` / `GX80_V13.bin`, and for the second update the SD loader's test file `GX80LDR.BIN`. Writes go through
+under the file name the detected camera model looks for (`GX80_Vxx.bin` for a DMC-GX80, `GX85_Vxx.bin` for a DMC-GX85,
+`GX7M2Vxx.bin` for a DMC-GX7 Mark II), and for the second update the SD loader's test file `GX80LDR.BIN`. The final
+step parks a leftover package of any of the three names. Writes go through
 `nova_card.write_file`: data written to a temporary name, **fsynced**, renamed, and **the directory fsynced** too.
 
 **Settling** (`card.settle_card`). On Linux: `sync`, `udisksctl unmount`, `udisksctl mount`, hash every expected file again

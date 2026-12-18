@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 [Semantic Versioning](https://semver.org/). Each release lists the archive's SHA-256 and the
 loader API level it requires.
 
+## [Unreleased]
+
+### Fixed
+- **NOVA Installer on GX85 / GX7 Mark II**: write the firmware update on the SD card under the detected camera model's
+  file name (`GX80_Vxx.bin`, `GX85_Vxx.bin` or `GX7M2Vxx.bin`) for install and Remove NOVA, accept Panasonic's official
+  download under any of the three names, and park any of those file names at the final card cleanup. Panasonic uses
+  the same image for all three.
+
 ## [1.0.0] - 2026-12-02
 
 Initial public release.

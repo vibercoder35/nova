@@ -258,9 +258,11 @@ is one firmware update, which I tested on my GX80 (region EG) for both 1.2 and 1
 <summary><b>Where do I get Panasonic's firmware file?</b></summary>
 
 The installer needs it to build the update files, and I cannot distribute Panasonic's firmware directly. Download it from
-[Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/): `GX80_V12.bin` for 1.2, `GX80_V13.bin` for 1.3
-(the 1.3 download is a `.zip` the installer reads as it is). Put it in your Downloads folder and the installer finds
-it; it checks that the file is exactly Panasonic's. If you cannot find 1.2, update the camera to 1.3 first.
+[Panasonic's support page](http://panasonic.jp/support/global/cs/dsc/) for your camera model: `GX80_V12.bin` /
+`GX80_V13.bin` for the DMC-GX80, `GX85_V12.bin` / `GX85_V13.bin` for the DMC-GX85, and `GX7M2V12.bin` / `GX7M2V13.bin`
+for the DMC-GX7 Mark II (Panasonic uses the same image under these names; the 1.3 download is a `.zip` the installer
+reads as it is). Put it in your Downloads folder and the installer finds it; it checks that the file is exactly
+Panasonic's. If you cannot find 1.2, update the camera to 1.3 first.
 </details>
 
 <details>

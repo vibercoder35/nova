@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import EXIT_START, EXIT_VERIFY, InstallerError, paths
-from .targets import Targets, h
+from .targets import Targets, body_file_names, h
 
 UPD_MAGIC = b"UPD\0"
 MODEL_CODE = b"MC262"     # package model field at file offset 0x0c (GX80 internal model code, research doc 01)
@@ -108,22 +108,34 @@ def check_project_key(t: Targets) -> Path:
 
 # ---------------------------------------------------------------------------- rebuild self-test
 
+def official_names(prof: dict) -> list[str]:
+    """Every name Panasonic uses for this firmware (same image for DMC-GX80, DMC-GX85 and DMC-GX7 Mark II)."""
+    o = prof["official_package"]
+    return [o["name"]] + sorted(n for n in body_file_names(o["name"]) if n != o["name"])
+
+
 def official_candidates(prof: dict, explicit: Optional[str] = None) -> list[Path]:
     o = prof["official_package"]
     cands = [explicit] if explicit else []
     env = os.environ.get("GX80_OFFICIAL_" + prof["id"].replace("v", "V").replace(".", ""))
     if env:
         cands.append(env)
+    alt_stems = [Path(n).stem for n in official_names(prof)[1:]]
     for s in o["search"]:
         s = os.path.expanduser(s)
-        cands.append(s if os.path.isabs(s) else str(paths.repo_root() / s))
+        p = Path(s if os.path.isabs(s) else str(paths.repo_root() / s))
+        cands.append(str(p))
+        # Panasonic's download for the other bodies is the same image, with a different file name.
+        cands.extend(str(p.with_name(stem + p.suffix)) for stem in alt_stems)
     return [Path(c) for c in cands if c]
 
 
 def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
     """The official Panasonic package (only needed to build or self-test project packages). Accepts the .bin or
-    Panasonic's .zip that contains it (the .zip is unpacked into the work folder)."""
+    Panasonic's .zip that contains it (the .zip is unpacked into the work folder), under any body's file name."""
     o = prof["official_package"]
+    names = official_names(prof)
+    wanted = tuple(n.upper() for n in names)
     cands = official_candidates(prof, explicit)
     for p in cands:
         if not p.is_file():
@@ -132,7 +144,7 @@ def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
             import zipfile
             try:
                 with zipfile.ZipFile(p) as z:
-                    member = next((n for n in z.namelist() if n.upper().endswith(o["name"].upper())), None)
+                    member = next((n for n in z.namelist() if n.upper().endswith(wanted)), None)
                     if member is None:
                         continue
                     dst = paths.work_dir() / "official" / o["name"]
@@ -146,18 +158,22 @@ def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
                 continue
         if p.stat().st_size == o["size"] and sha_file(p) == o["sha256"]:
             return p
-        raise InstallerError(f"{p} is not Panasonic's official {o['name']} (size or SHA-256 differs; expected "
-                             f"{o['size']} bytes, SHA-256 {o['sha256']}).", EXIT_VERIFY)
+        raise InstallerError(f"{p} is not Panasonic's official {prof['label']} firmware (Panasonic ships it as "
+                             f"{', '.join(names)}; expected {o['size']} bytes, SHA-256 {o['sha256']}).", EXIT_VERIFY)
     raise InstallerError(official_missing_text(prof), EXIT_START)
 
 
 def official_missing_text(prof: dict) -> str:
     o = prof["official_package"]
-    return (f"The official Panasonic firmware file {o['name']} (version {prof['label']}) is needed for this step "
-            f"but was not found.\n  Download '{o['download']}' from Panasonic's support site "
-            f"({o['download_site']}), unpack it if needed, and put {o['name']} into the folder "
-            f"{paths.repo_root() / 'firmware'}.\n  The file must be exactly {o['size']} bytes with SHA-256 "
-            f"{o['sha256']}.")
+    names = official_names(prof)
+    return (f"The official Panasonic firmware file for version {prof['label']} is needed for this step "
+            f"but was not found.\n"
+            f"  Download: {o['download']}\n"
+            f"  Panasonic support site: {o['download_site']}\n"
+            f"  Unpack it if needed and put it into the folder {paths.repo_root() / 'firmware'}.\n"
+            f"  File names: {', '.join(names)} (the same image for DMC-GX80, DMC-GX85 and DMC-GX7 Mark II; "
+            f"a .zip is read directly).\n"
+            f"  The file must be exactly {o['size']} bytes with SHA-256 {o['sha256']}.")
 
 
 def rebuild_prerequisites() -> list[str]:
