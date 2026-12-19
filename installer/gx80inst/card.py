@@ -110,20 +110,29 @@ def unmounted_removables(lsblk_json: str) -> list[str]:
     """Device paths of removable FAT/exFAT volumes that are not mounted (the output of `lsblk -J`). Pure function."""
     import json
     try:
-        devices = json.loads(lsblk_json).get("blockdevices", [])
-    except (ValueError, AttributeError):
+        root = json.loads(lsblk_json)
+        devices = root.get("blockdevices", []) if isinstance(root, dict) else []
+    except (ValueError, AttributeError, TypeError):
+        return []
+    if not isinstance(devices, list):
         return []
     found: list[str] = []
 
     def walk(node, removable=False):
+        if not isinstance(node, dict):
+            return
         rm = node.get("rm")
         removable = removable or rm is True or str(rm) == "1"
         mounts = node.get("mountpoints")
-        mounted = bool(node.get("mountpoint")) or any(m for m in (mounts or []) if m)
+        if not isinstance(mounts, list):
+            mounts = []
+        mounted = bool(node.get("mountpoint")) or any(m for m in mounts if m)
         if removable and node.get("fstype") in ("vfat", "exfat") and not mounted and node.get("path"):
             found.append(node["path"])
-        for child in node.get("children") or []:
-            walk(child, removable)
+        children = node.get("children") or []
+        if isinstance(children, list):
+            for child in children:
+                walk(child, removable)
 
     for d in devices:
         walk(d)
@@ -506,7 +515,12 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
         # (findmnt --target also answers for a folder somewhere on a system disk; that must never be unmounted.)
         import shlex
         rc, info = out(["findmnt", "-n", "-P", "-o", "SOURCE,TARGET,FSTYPE", "--target", str(card)])
-        fields = dict(kv.split("=", 1) for kv in shlex.split(info) if "=" in kv) if rc == 0 and info else {}
+        fields: dict = {}
+        if rc == 0 and info:
+            try:
+                fields = dict(kv.split("=", 1) for kv in shlex.split(info) if "=" in kv)
+            except ValueError:
+                fields = {}
         src = fields.get("SOURCE", "")
         is_card = (src.startswith("/dev/") and fields.get("FSTYPE") in ("vfat", "exfat")
                    and os.path.realpath(fields.get("TARGET", "")) == os.path.realpath(str(card)))

@@ -38,6 +38,33 @@ static u32 make_jpeg(int attr, int rating)
     flen = p; rpos = wpos = 0;
     return p;
 }
+/* big-endian Exif JPEG whose IFD0 stores the thumbnail offset/length as SHORT (type 3) inline values.
+ * bad: 0 = valid, 1 = offset stored as type 2 (ASCII), 2 = offset with count 2. */
+static u32 make_be_exif_jpeg(int bad)
+{
+    u32 p = 0, tlen = 1188;
+    file[p++] = 0xFF; file[p++] = 0xD8;
+    u32 L = 2 + 6 + tlen;
+    file[p++] = 0xFF; file[p++] = 0xE1; file[p++] = (u8)(L >> 8); file[p++] = (u8)L;
+    memcpy(file + p, "Exif\0\0", 6); p += 6;           /* TIFF header starts at byte 12 */
+    u32 t = p;
+    memcpy(file + p, "MM\0*", 4); p += 4;
+    file[p++] = 0; file[p++] = 0; file[p++] = 0; file[p++] = 8;
+    file[p++] = 0; file[p++] = 2;                        /* 2 entries */
+    file[p++] = 0x02; file[p++] = 0x01; file[p++] = 0; file[p++] = bad == 1 ? 2 : 3;
+    file[p++] = 0; file[p++] = 0; file[p++] = 0; file[p++] = bad == 2 ? 2 : 1;
+    file[p++] = 0; file[p++] = bad == 1 ? 0 : 0x30; file[p++] = 0; file[p++] = bad == 1 ? 0x30 : 0;   /* BE inline SHORT: high half */
+    file[p++] = 0x02; file[p++] = 0x02; file[p++] = 0; file[p++] = 3;
+    file[p++] = 0; file[p++] = 0; file[p++] = 0; file[p++] = 1;
+    file[p++] = 0; file[p++] = 0x04; file[p++] = 0; file[p++] = 0;
+    file[p++] = 0; file[p++] = 0; file[p++] = 0; file[p++] = 0;   /* next IFD */
+    while (p < t + 0x30) file[p++] = 0x00;
+    file[p++] = 0xFF; file[p++] = 0xD8; file[p++] = 0xFF; file[p++] = 0xD9;   /* thumbnail bytes (not 0xFF fill) */
+    while (p < t + tlen) file[p++] = 0xFF;               /* fixed-size Exif fill */
+    file[p++] = 0xFF; file[p++] = 0xDA; file[p++] = 0; file[p++] = 2;
+    flen = p; rpos = wpos = 0;
+    return p;
+}
 int main(void)
 {
     static u8 work[G9R_WORK_MIN + 16];
@@ -53,6 +80,19 @@ int main(void)
           "updates the XMP rating digit in place and verifies it");
     make_jpeg(1, 4);
     CHECK(g9_rating_get("a:\\x.JPG", work, n) == 4, "reads the attribute-form XMP rating");
+    /* big-endian Exif with SHORT thumbnail tags: the value sits in the high half of the entry word */
+    {
+        u32 ext = 0;
+        make_be_exif_jpeg(0);
+        CHECK(tiff_extent(file + 12, 1188, &ext) == 0 && ext == 0x34, "BE SHORT thumbnail tags decode to the high half");
+        make_be_exif_jpeg(1);
+        CHECK(tiff_extent(file + 12, 1188, &ext) == G9R_E_FORMAT, "thumbnail offset with a non-SHORT/LONG type is refused");
+        make_be_exif_jpeg(2);
+        CHECK(tiff_extent(file + 12, 1188, &ext) == G9R_E_FORMAT, "multi-count thumbnail offset is refused");
+        make_be_exif_jpeg(0);
+        CHECK(g9_rating_set("a:\\x.JPG", 4, work, n) == 0 && g9_rating_get("a:\\x.JPG", work, n) == 4,
+              "rating set converts the fill of a big-endian SHORT-tag Exif JPEG");
+    }
     flen = 3;
     CHECK(g9_rating_get("a:\\x.JPG", work, n) < 0, "rejects a truncated JPEG");
     if (!fails) printf("PASS g9rating\n");

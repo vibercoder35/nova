@@ -12,6 +12,7 @@ import base64
 import io
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -72,13 +73,20 @@ def environment(core, checks, helptext) -> dict:
             "ready": " ".join(x for x in (virtual, cam, "Press Start.") if x)}
 
 
+def _url_port(url: str, default: int) -> int:
+    """The port of an http://HOST:PORT/ URL (the stream server may use 8081..8089 when 8080 is busy)."""
+    m = re.match(r"^https?://(?:\[[^\]]+\]|[^/:]+):(\d+)", url or "")
+    return int(m.group(1)) if m else default
+
+
 def help_message(core, checks, helptext, url: str | None) -> dict:
     osn = helptext.os_name()
     lb = checks.find_loopback() if osn == "linux" else None
+    url = url or helptext.stream_url()
     text = helptext.setup_guide(distro=checks.distro() if osn == "linux" else "other",
                                 loopback_loaded=bool(lb and lb.module_loaded),
-                                have_pyvirtualcam=checks.pyvirtualcam_module() is not None)
-    url = url or helptext.stream_url()
+                                have_pyvirtualcam=checks.pyvirtualcam_module() is not None,
+                                port=_url_port(url, helptext.STREAM_PORT))
     actions = []
     if osn == "linux":
         actions.append({"label": "Copy the load command", "kind": "copy", "value": helptext.MODPROBE})
@@ -94,7 +102,14 @@ def help_message(core, checks, helptext, url: str | None) -> dict:
 
 def run(argv_in=None, out=None) -> int:
     real_out = out or sys.stdout
-    sys.stdout = sys.stderr                    # stray prints must never corrupt the protocol
+    saved, sys.stdout = sys.stdout, sys.stderr  # stray prints must never corrupt the protocol
+    try:
+        return _run(argv_in, real_out)
+    finally:
+        sys.stdout = saved
+
+
+def _run(argv_in, real_out) -> int:
     wire = Wire(real_out)
 
     from . import __version__, checks, core, helptext
@@ -105,7 +120,7 @@ def run(argv_in=None, out=None) -> int:
     cmds: "queue.Queue[dict | None]" = queue.Queue()
 
     def read_stdin():
-        for line in (argv_in or sys.stdin):
+        for line in (sys.stdin if argv_in is None else argv_in):
             line = line.strip()
             if not line:
                 continue
@@ -152,6 +167,7 @@ def run(argv_in=None, out=None) -> int:
             if eng and eng.running:
                 wire.send(t="warn", text="The previous camera stream or webcam output is still stopping. "
                                          "Wait a moment, then press Start again.")
+                wire.send(t="stopped")        # no start happened: the app returns to idle and keeps the warning
             else:
                 res = cmd.get("res") or core.default_resolution()
                 eng = core.Engine(res, test=bool(cmd.get("test")), events=events, hud=bool(cmd.get("hud")))
@@ -159,11 +175,11 @@ def run(argv_in=None, out=None) -> int:
                     eng.start()
                 except Exception as e:
                     wire.send(t="warn", text=str(e))
+                    wire.send(t="stopped")    # the start failed: never leave the app waiting for 'started'
                 else:
                     threading.Thread(target=preview_thread, args=(eng,), name="gx80-preview", daemon=True).start()
         elif t == "stop" and eng and eng.running:
             eng.stop_evt.set()                 # the worker reports 'stopped'
-            eng.frame_evt.set()
             wire.send(t="status", text="Stopping...")
         elif t == "help":
             wire.send(t="help", **help_message(core, checks, helptext, eng.url if eng else None))
@@ -173,7 +189,6 @@ def run(argv_in=None, out=None) -> int:
             quit_now = True
             if eng and eng.running:
                 eng.stop_evt.set()
-                eng.frame_evt.set()
         try:
             while True:
                 handle_event(*events.get_nowait())
@@ -265,6 +280,16 @@ def self_check() -> int:
         time.sleep(0.05)
     ok = eng.frames >= 10
     eng.stop()
+    errs = []
+    try:
+        while True:
+            kind, payload = ev.get_nowait()
+            if kind == "error":
+                errs.append(payload)
+    except queue.Empty:
+        pass
+    for p in errs:
+        print("problem:", getattr(p, "title", ""), "-", getattr(p, "text", str(p)))
     print("test picture: %d frames -> %s" % (eng.frames, "OK" if ok else "FAILED"))
     return 0 if ok else 1
 

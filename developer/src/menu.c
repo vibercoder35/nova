@@ -210,6 +210,10 @@ static void enter(int fresh);
 static void (*s9_ret)(int);                         /* S9: set while a NOVA screen runs on behalf of the S9 menu */
 static void s9_return(int closed) { void (*r)(int) = s9_ret; s9_ret = 0; g_open = 0; app_draw = 0; picker = confirm = 0; adj = 0; sp = 0; if (r) r(closed); }   /* S9: */
 static int force_classic;                           /* S9 (build 3): held MENU opens this menu even in the S9 style */
+/* film detail caches: reset when the detail screen is entered so Fine-tune changes show at once */
+static u8 dt_tab[2187] FAR; static int dt_tab_key = -1, dt_tab_want = -1, dt_tab_ok; static u32 dt_tab_t;
+static u32 dt_orig[24], dt_patch[24];
+static short dt_ys[220], dt_yl[220]; int dt_curve_film = -1;
 void menu_open_classic(void) { force_classic = 1; menu_open(); force_classic = 0; }
 void menu_open(void)
 {
@@ -337,7 +341,7 @@ static void enter(int fresh)
     case SC_PAGE: build_view(f); break;
     case SC_LUT: build_lut(); break;
     case SC_SHELF: if (fresh) shelf_enter(); break;
-    case SC_DETAIL: dt_spin.x = -Q16(1) / 5; dt_spin.v = 0; dt_focus = 0; break;
+    case SC_DETAIL: dt_spin.x = -Q16(1) / 5; dt_spin.v = 0; dt_focus = 0; dt_tab_key = -1; dt_curve_film = -1; break;
     default: break;
     }
     if (f->scr == SC_HOME || f->scr == SC_PAGE || f->scr == SC_LUT) {
@@ -475,7 +479,13 @@ static void key_lut(u32 k)
     if (k & (K_LEFT | K_RIGHT)) {
         int d = k & K_LEFT ? -1 : 1;
         if (lr_kind[r] == LR_STRENGTH || lr_kind[r] == LR_MODE || lr_kind[r] == LR_BASE) lut_activate(r, d);
-        else { int i = r + d; while (i >= 0 && i < nlr && lr_kind[i] != LR_HEADER) i += d; if (i >= 0 && i < nlr) { L.sel = i; list_move(1, 0); } else if (d < 0) { L.sel = 1; list_move(-1, 0); } }
+        else if (d > 0) { int i = r + 1; while (i < nlr && lr_kind[i] != LR_HEADER) i++; if (i < nlr) { L.sel = i; list_move(1, 0); } }
+        else {                                          /* previous LUT group: the same jump as RIGHT, the other way */
+            int i = r; while (i > 0 && lr_kind[i - 1] == LR_LUT) i--;      /* first LUT of our own group */
+            int j = i - 1; while (j >= 0 && lr_kind[j] == LR_HEADER) j--;  /* own group and umbrella headers */
+            if (j >= 0 && lr_kind[j] == LR_LUT) { while (j > 0 && lr_kind[j - 1] == LR_LUT) j--; L.sel = j; list_show(j, 0); help_t0 = now; }
+            else if (i > 0) { L.sel = i; list_move(-1, 0); }               /* first LUT group: the rows above it */
+        }
     }
     if (k & K_MENU) lut_activate(r, 0);
 }
@@ -609,8 +619,6 @@ static u32 lut_rgb(const u8 *t, int R, int G, int B, int s)
 }
 /* film detail (build 2): the film's own table, read from NOVALUTS.BIN 220 ms after the film shown settles; the tone
  * curve and the colour chart on the detail screen are computed from it (what the camera will do) */
-static u8 dt_tab[2187] FAR; static int dt_tab_key = -1, dt_tab_want = -1, dt_tab_ok; static u32 dt_tab_t;
-static u32 dt_orig[24], dt_patch[24];
 static int dt_var(int f) { return f == cfg.look ? cfg.film_var : 0; }
 static int dt_strength(int f) { return f == cfg.look ? cfg.look_strength : 100; }
 static void detail_preview_tick(void)
@@ -620,7 +628,7 @@ static void detail_preview_tick(void)
     if (key < 0 || key == dt_tab_key || now - dt_tab_t < 220 || tc.drag) return;
     dt_tab_key = key; dt_tab_ok = feat_film_table(f, dt_var(f), dt_tab);
     for (int i = 0; i < 24; i++) { dt_orig[i] = RGB(CHART[i][0], CHART[i][1], CHART[i][2]); dt_patch[i] = dt_tab_ok ? lut_rgb(dt_tab, CHART[i][0], CHART[i][1], CHART[i][2], dt_strength(f)) : dt_orig[i]; }
-    extern int dt_curve_film; dt_curve_film = -1;                                            /* recompute the curve from the table */
+    dt_curve_film = -1;                                            /* recompute the curve from the table */
 }
 static void lut_preview_tick(void)
 {
@@ -683,7 +691,7 @@ static void fire(int id, int x, int y)
     case T_DONE: case T_SCRIM: if (t == T_SCRIM && i) break; adj = 0; picker = 0; confirm = 0; pick_pend = -1; break;
     case T_MINUS: case T_PLUS: if (adj) { int st = adj->step ? adj->step : 1; set_int(adj, *adj->val + (t == T_PLUS ? 1 : -1) * st * rep_mult); } break;
     case T_SHTAB: if (i != sh_group && shelf_visible(i)) { int g = 0; while (sh_group != i && g++ < SH_COUNT) shelf_switch(i > sh_group ? 1 : -1); } break;
-    case T_CAN: if (!sh_loading) { int d = i - 8; if (!d) shelf_load(); else sh_target = clampi(sh_target + d, 0, sh_n - 1); } break;
+    case T_CAN: if (!sh_loading) { int d = i - 8; if (!d) shelf_load(); else if (sh_n) sh_target = clampi(sh_target + d, 0, sh_n - 1); } break;
     case T_INFO: if (sh_n && !sh_loading) { dt_film = sh_list[sh_target]; push(SC_DETAIL, -1, 0); } break;
     case T_DTBTN: dt_focus = i; key_detail(K_MENU); break;
     case T_DTNAV: detail_step(i ? 1 : -1); break;
@@ -1208,7 +1216,6 @@ static void draw_shelf(void)
       ui_hit(SCR_W - 160, SCR_H - 84, 160, 84, HT(T_PEEK, 3), 0); }
 }
 /* ---------------------------------------------------------------- film detail */
-static short dt_ys[220], dt_yl[220]; int dt_curve_film = -1;
 static void detail_curve(int x, int y, int w, int h)
 {
     int W = w > 220 ? 220 : w;
@@ -1364,6 +1371,8 @@ static void draw_sheets(void)
  * presses SET / arrows on the row it means instead of counting rows. On the shelf: a film by look or stock name. */
 static int s_eq(const char *a, const char *b) { while (*a && *b && (*a | 32) == (*b | 32)) a++, b++; return !*a && !*b; }
 void menu_set_touch_mode(int on) { touch_mode = on; }
+int menu_test_curve_y(int i) { return i >= 0 && i < 220 ? dt_yl[i] : 0; }   /* film curve height at x index i (after a detail draw) */
+u32 menu_test_patch(int i) { return i >= 0 && i < 24 ? dt_patch[i] : 0; }    /* colour chart patch after the table load */
 int menu_test_screen(void) { return g_open ? (stk[sp].scr | sp << 8 | compact << 12) : -1; }
 int menu_test_sel(void) { return stk[sp].scr == SC_SHELF ? sh_target : L.sel; }
 static const char *test_label(int i)

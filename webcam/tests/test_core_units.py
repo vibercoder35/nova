@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(APP))
 sys.dont_write_bytecode = True
 
-from gx80webcam import core, helptext  # noqa: E402
+from gx80webcam import checks, core, helptext, paths  # noqa: E402
 from gx80webcam import engine as web_engine  # noqa: E402
 
 gx80cam = core.gx80cam
@@ -408,6 +408,18 @@ class TestCommandFiltering(unittest.TestCase):
         self.assertIn("help", kinds)
         self.assertEqual(kinds[-1], "done")
 
+    def test_run_restores_stdout_and_empty_argv_does_not_read_stdin(self):
+        class NoStdin:
+            def __iter__(self):
+                raise AssertionError("an explicit empty argv_in must not read stdin")
+        saved, out = sys.stdout, io.StringIO()
+        with mock.patch.object(sys, "stdin", NoStdin()):
+            code = web_engine.run(argv_in=[], out=out)
+        self.assertEqual(code, 0)
+        self.assertIs(sys.stdout, saved)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual(msgs[-1]["t"], "done")
+
 
 class TestUsbClose(unittest.TestCase):
     def make_source(self, alive):
@@ -442,7 +454,7 @@ class TestUsbClose(unittest.TestCase):
 
         src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
         src.ring, src.th, src.u = FakeRing(), FakeThread(alive), FakeU()
-        src.pool = src.ppool = None
+        src.pool = None
         src.started, src.stop_on_exit = False, False
         return src
 
@@ -545,6 +557,31 @@ class TestCliSinkCleanup(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue(any("gx80cam_selftest" in str(c) for c in lg.call_args_list))
 
+    def test_self_check_prints_the_problem_when_the_test_picture_fails(self):
+        problem = helptext.Problem("no_frame", "No test picture", "the camera gave no picture")
+
+        class FakeEngine:
+            def __init__(self, res, test=False, plan=None, events=None, **kw):
+                self.frames, self.events, self.thread = 0, events, None
+
+            def start(self):
+                self.events.put(("error", problem))
+                self.events.put(("stopped", None))
+
+            def stop(self, timeout=5.0):
+                return True
+
+        out = io.StringIO()
+        with mock.patch.object(core, "Engine", FakeEngine), mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(checks, "find_loopback", return_value=checks.LoopbackStatus(False, [], False)), \
+                mock.patch.object(checks, "usb_status", return_value=("absent", None)), \
+                mock.patch.object(paths, "install_usbshim", return_value="/fake/libusb.so"):
+            code = web_engine.self_check()
+        self.assertEqual(code, 1)
+        self.assertIn("No test picture", out.getvalue())
+        self.assertIn("the camera gave no picture", out.getvalue())
+        self.assertIn("FAILED", out.getvalue())
+
 
 class TestWireAndPreviewWakeup(unittest.TestCase):
     def test_try_send_skips_when_the_wire_is_busy(self):
@@ -598,7 +635,7 @@ class TestEngineShutdown(unittest.TestCase):
 
         def __init__(self, res, test=False, events=None, hud=True, **kw):
             self.url, self.events = None, events
-            self.stop_evt, self.frame_evt = threading.Event(), threading.Event()
+            self.stop_evt = threading.Event()
             self.stop_calls, self._alive = [], True
             self.results = list(TestEngineShutdown.FakeEngine.stop_results)
             self.thread = self
@@ -654,8 +691,84 @@ class TestEngineShutdown(unittest.TestCase):
         self.assertEqual(len(eng.stop_calls), 2)
         self.assertEqual(msgs[-1]["t"], "done")
 
+    def test_start_while_running_warns_and_reports_stopped(self):
+        self.FakeEngine.stop_results = [True]
+        self.FakeEngine.instances = []
+        out = io.StringIO()
+        cmds = io.StringIO('{"t":"start","res":"320x240","test":true}\n'
+                           '{"t":"start","res":"320x240","test":true}\n{"t":"quit"}\n')
+        with mock.patch.object(core, "Engine", self.FakeEngine):
+            code = web_engine.run(argv_in=cmds, out=out)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual(code, 0)
+        warn = next(i for i, m in enumerate(msgs) if m["t"] == "warn")
+        self.assertIn("still stopping", msgs[warn]["text"])
+        self.assertEqual(msgs[warn + 1]["t"], "stopped")
+        self.assertEqual(len(self.FakeEngine.instances), 1)     # the second start did not create an engine
+        self.assertEqual(msgs[-1]["t"], "done")
+
+    def test_start_exception_warns_and_reports_stopped(self):
+        class BadEngine(self.FakeEngine):
+            def start(self):
+                raise RuntimeError("cannot start")
+        self.FakeEngine.stop_results = []
+        self.FakeEngine.instances = []
+        out = io.StringIO()
+        cmds = io.StringIO('{"t":"start","res":"320x240","test":true}\n{"t":"quit"}\n')
+        with mock.patch.object(core, "Engine", BadEngine):
+            code = web_engine.run(argv_in=cmds, out=out)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual(code, 0)
+        warn = next(i for i, m in enumerate(msgs) if m["t"] == "warn")
+        self.assertEqual(msgs[warn]["text"], "cannot start")
+        self.assertEqual(msgs[warn + 1]["t"], "stopped")
+        self.assertEqual(msgs[-1]["t"], "done")
+
 
 class TestHelpText(unittest.TestCase):
+    def test_no_frame_and_missing_new_nova_are_explained(self):
+        p = helptext.explain(gx80cam.UsbError('no frame for 5 s (source LCD obj 0x1 | state 1 produced 0 | x)'),
+                             during_stream=True)
+        self.assertEqual(p.kind, 'no_frame')
+        self.assertIn('no picture', p.title.lower())
+        self.assertIn('recording mode', p.text.replace('\n', ' '))
+        p = helptext.explain(gx80cam.UsbError('no 1920x1080 frame (state 1, last_err 0, encoder frames 0; a; b)'))
+        self.assertEqual(p.kind, 'no_frame')
+        p = helptext.explain(SystemExit('the webcam needs NOVA b24 or newer (usbcam v6)'))
+        self.assertEqual(p.kind, 'no_nova')
+        self.assertIn('Update NOVA', p.text)
+        self.assertNotIn('b24', p.text)
+
+    def test_camera_side_stop_errors_are_not_reported_as_cable_loss(self):
+        cases = ((-10, 'left the webcam mode'), (-12, 'could not keep up'), (-4, 'recording mode'),
+                 (-5, 'plain live view'), (-7, 'sending frames'), (-8, 'hd output'), (-9, 'hdmi output changed'))
+        for code, want in cases:
+            with self.subTest(code=code):
+                e = gx80cam.UsbError('camera stopped the stream: error %d (x)' % code)
+                p = helptext.explain(e, during_stream=True)
+                self.assertEqual(p.kind, 'cam_stopped')
+                self.assertIn(want, p.title.lower())
+                self.assertNotIn('check the cable and that the camera is still on', p.text.lower())
+        p = helptext.explain(gx80cam.UsbError('camera stopped the stream: error state'), during_stream=True)
+        self.assertEqual(p.kind, 'cam_stopped')
+        self.assertEqual(helptext.explain(gx80cam.UsbError('bulk IN ep 0x82: rc -4'), during_stream=True).kind,
+                         'lost')
+
+    def test_udev_help_fallback_has_a_copyable_command(self):
+        with mock.patch.object(helptext.paths, 'udev_rule', return_value=None):
+            txt = helptext.udev_help()
+        self.assertIn("sudo cp '/path/to/60-gx80-service.rules' /etc/udev/rules.d/", txt)
+        self.assertIn('in the NOVA Installer folder', txt)
+        self.assertNotIn('sudo cp \'60-gx80-service.rules (', txt)
+
+    def test_help_message_uses_the_running_stream_port(self):
+        self.assertEqual(web_engine._url_port('http://127.0.0.1:8087/', 8080), 8087)
+        self.assertEqual(web_engine._url_port('http://[::1]:9000/', 8080), 9000)
+        self.assertEqual(web_engine._url_port(None, 8080), 8080)
+        with mock.patch.object(helptext, 'os_name', return_value='linux'):
+            msg = web_engine.help_message(core, checks, helptext, 'http://127.0.0.1:8083/')
+        self.assertIn('http://127.0.0.1:8083/', msg['text'])
+
     def test_oserror_about_libusb_is_no_libusb(self):
         p = helptext.explain(OSError("libusb-1.0.so.0: cannot open shared object file"))
         self.assertEqual(p.kind, "no_libusb")
@@ -795,6 +908,37 @@ class TestWifiSourceStop(unittest.TestCase):
         self.assertTrue(src.sock.closed)
         self.assertTrue(src.stop.is_set())
 
+    def test_bind_failure_closes_the_socket(self):
+        created = []
+
+        class Sock:
+            def __init__(self):
+                self.closed = False
+                created.append(self)
+
+            def setsockopt(self, *a):
+                pass
+
+            def bind(self, addr):
+                raise OSError("address already in use")
+
+            def close(self):
+                self.closed = True
+        with mock.patch.object(gx80cam.socket, "socket", lambda *a: Sock()):
+            with self.assertRaises(OSError):
+                gx80cam.WifiSource()
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+
+    def test_no_datagrams_times_out_with_a_clear_error(self):
+        src = self.make()
+        src.IDLE_TIMEOUT = 0.05
+        t0 = time.monotonic()
+        with self.assertRaises(OSError) as cm:
+            next(src)
+        self.assertIn("Wi-Fi live view data", str(cm.exception))
+        self.assertLess(time.monotonic() - t0, 1.0)
+
     def test_make_source_passes_stop_event(self):
         ev = threading.Event()
         captured = {}
@@ -925,6 +1069,63 @@ class TestMjpegFileSourceClose(unittest.TestCase):
             src.close()
 
 
+JPEG_OK = b"\xff\xd8\xff\xda\x00\x02abc\xff\xd9"
+
+
+class TestMjpegFileSourceLoop(unittest.TestCase):
+    def source(self, data, name="a.mjpg"):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = Path(d.name) / name
+        path.write_bytes(data)
+        src = gx80cam.MjpegFileSource(str(path), fps=0, loop=True)
+        self.addCleanup(src.close)
+        return src
+
+    def test_empty_file_with_loop_ends_instead_of_spinning(self):
+        src = self.source(b"")
+        t0 = time.monotonic()
+        with self.assertRaises(StopIteration):
+            next(src)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_file_without_jpegs_with_loop_ends_instead_of_spinning(self):
+        src = self.source(b"no jpeg in this file at all")
+        t0 = time.monotonic()
+        with self.assertRaises(StopIteration):
+            next(src)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_file_with_jpeg_loops(self):
+        src = self.source(JPEG_OK)
+        self.assertEqual(next(src).data, JPEG_OK)
+        self.assertEqual(next(src).data, JPEG_OK)
+        self.assertEqual(next(src).seq, 3)
+
+    def test_seek_failure_ends_the_loop(self):
+        src = self.source(JPEG_OK)
+        src.close()
+
+        class NotSeekable:
+            def __init__(self):
+                self.chunks = [JPEG_OK]
+                self.closed = False
+
+            def read1(self, n):
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def seek(self, pos):
+                raise OSError("not seekable")
+
+            def close(self):
+                self.closed = True
+        fake = NotSeekable()
+        src.f = fake
+        self.assertEqual(next(src).data, JPEG_OK)
+        with self.assertRaises(StopIteration):
+            next(src)
+
+
 class TestRingFrames(unittest.TestCase):
     def header(self, **kw):
         d = dict(state=1, last_err=0, seq=0, latest=0, nslots=1, slots=((0, 0, 0, 0),), format=gx80cam.FMT_MJPEG,
@@ -949,10 +1150,12 @@ class TestRingFrames(unittest.TestCase):
         ring.hdr = lambda: next(it)
         return ring, ring.tr
 
-    def raw_hdr(self, slot_size=0x1000, slots=((1, 4, 0x1000, 0),)):
+    def raw_hdr(self, slot_size=0x1000, slots=((1, 4, 0x1000, 0),), nslots=None, fmt=None, state=1):
         raw = bytearray(512)
-        struct.pack_into('<5I2H18I', raw, 0, gx80cam.UCAM_MAGIC, 1, 512, 1, gx80cam.FMT_MJPEG, 16, 16,
-                         0, len(slots), 0, 1, 0, 0, 0, 0, 0, 0, 0, slot_size, 0, 0, 0, 0, 0, 0)
+        struct.pack_into('<5I2H18I', raw, 0, gx80cam.UCAM_MAGIC, 1, 512, state,
+                         gx80cam.FMT_MJPEG if fmt is None else fmt, 16, 16,
+                         0, len(slots) if nslots is None else nslots, 0, 1, 0, 0, 0, 0, 0, 0, 0, slot_size,
+                         0, 0, 0, 0, 0, 0)
         for i, (seq, ln, addr, tick) in enumerate(slots):
             struct.pack_into('<4I', raw, 0x80 + 16 * i, seq, ln, addr, tick)
         return bytes(raw)
@@ -994,6 +1197,47 @@ class TestRingFrames(unittest.TestCase):
         self.assertFalse(gx80cam.Hdr(self.raw_hdr(slot_size=gx80cam.UCAM_MAX_SLOT_SIZE + 1)).ok())
         self.assertTrue(gx80cam.Hdr(self.raw_hdr(slot_size=gx80cam.UCAM_MAX_SLOT_SIZE)).ok())
 
+    def test_hdr_rejects_empty_ring_zero_slot_size_and_unknown_format(self):
+        for kw in (dict(nslots=0), dict(nslots=5), dict(fmt=0), dict(fmt=3), dict(slot_size=0)):
+            with self.subTest(kw=kw):
+                self.assertFalse(gx80cam.Hdr(self.raw_hdr(**kw)).ok())
+        for fmt in (gx80cam.FMT_MJPEG, gx80cam.FMT_NV16):
+            self.assertTrue(gx80cam.Hdr(self.raw_hdr(fmt=fmt)).ok())
+
+    def test_idle_boot_header_is_identified_but_not_a_running_ring(self):
+        # ucam_init() publishes the header with state OFF and format/nslots/slot_size still 0 (usbcam.c)
+        raw = self.raw_hdr(state=0, fmt=0, nslots=0, slot_size=0)
+        h = gx80cam.Hdr(raw)
+        self.assertTrue(h.ident())
+        self.assertFalse(h.ok())
+        self.assertTrue(gx80cam.Hdr(self.raw_hdr()).ident())
+        for off, val in ((0, 0), (4, 2), (8, 256)):     # magic, version, hdr_size
+            bad = bytearray(raw)
+            struct.pack_into('<I', bad, off, val)
+            self.assertFalse(gx80cam.Hdr(bytes(bad)).ident())
+
+    def test_locate_finds_the_idle_header_written_at_boot(self):
+        raw = self.raw_hdr(state=0, fmt=0, nslots=0, slot_size=0)
+        blk = bytearray(0x10000)
+        blk[0x400:0x400 + 512] = raw
+        tr = types.SimpleNamespace(read=lambda a, n: bytes(blk))
+        self.assertEqual(gx80cam.Ring.locate(tr, lo=0x800000, hi=0x810000), 0x800400)
+
+    def test_slot_length_above_header_slot_size_is_not_read(self):
+        ring, tr = self.ring([])
+        ring.hdr = lambda: self.header(state=1, seq=1, latest=0, slot_size=0x1000,
+                                       slots=((1, 0x2000, 0x1000, 0),))
+        sleeps = []
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            if len(sleeps) >= 3:
+                ring.stop.set()
+        with mock.patch.object(gx80cam.time, 'sleep', side_effect=fake_sleep):
+            self.assertEqual(list(ring.frames()), [])
+        self.assertEqual(tr.reads, [])
+        self.assertGreaterEqual(len(sleeps), 3)
+
     def test_invalid_slot_length_and_address_are_not_read(self):
         bad_slots = [
             (1, gx80cam.UCAM_MAX_SLOT_SIZE + 1, 0x1000, 0),    # oversized length
@@ -1026,7 +1270,160 @@ class TestRingFrames(unittest.TestCase):
             gx80cam.build_cbw_e2(1, 0x20000000, 512)
 
 
+class TestE2Transport(unittest.TestCase):
+    DATA = bytes(range(256)) * 2          # 512 bytes
+
+    @staticmethod
+    def csw(tag, status=0):
+        return b"USBS" + struct.pack("<I", tag) + b"\0" * 4 + bytes([status])
+
+    class FakeUsb:
+        def __init__(self, responses):
+            self.responses, self.tag, self.resets, self.halts = list(responses), None, 0, []
+            self.ins = 0
+
+        def bulk_out(self, ep, data, timeout=1000):
+            self.tag = struct.unpack_from("<I", data, 4)[0]
+
+        def bulk_in(self, ep, size, timeout=1000):
+            self.ins += 1
+            r = self.responses.pop(0)
+            return r(self.tag) if callable(r) else r
+
+        def clear_halt(self, ep):
+            self.halts.append(ep)
+
+        def reset(self):
+            self.resets += 1
+            return True
+
+    def transport(self, responses, prefix="auto"):
+        usb = self.FakeUsb(responses)
+        return usb, gx80cam.E2Transport(usb, chunk=512, prefix=prefix, timeout_ms=10)
+
+    def test_data_then_separate_csw(self):
+        usb, tr = self.transport([self.DATA, lambda tag: self.csw(tag)])
+        self.assertEqual(tr.read(0x1000, 512), self.DATA)
+        self.assertEqual((tr.calls, tr.bytes, usb.resets, usb.ins), (1, 512, 0, 2))
+
+    def test_data_and_csw_in_one_transfer(self):
+        usb, tr = self.transport([lambda tag: self.DATA + self.csw(tag)])
+        self.assertEqual(tr.read(0x1000, 512), self.DATA)
+        self.assertEqual((tr.calls, usb.ins, tr.prefix), (1, 1, "auto"))
+
+    def test_one_byte_prefix_with_csw_in_the_same_transfer(self):
+        usb, tr = self.transport([lambda tag: b"\x08" + self.DATA + self.csw(tag)])
+        self.assertEqual(tr.read(0x1000, 512), self.DATA)
+        self.assertEqual((tr.calls, usb.ins, tr.prefix), (1, 1, "1"))
+
+    def test_one_byte_prefix_then_separate_csw(self):
+        usb, tr = self.transport([b"\x08" + self.DATA, lambda tag: self.csw(tag)])
+        self.assertEqual(tr.read(0x1000, 512), self.DATA)
+        self.assertEqual((tr.calls, usb.ins, tr.prefix), (1, 2, "1"))
+
+    def test_csw_instead_of_data_raises_status_error_without_usb_reset(self):
+        usb, tr = self.transport([lambda tag: self.csw(tag, 1), lambda tag: self.csw(tag, 1)])
+        with self.assertRaises(gx80cam.UsbStatusError) as cm:
+            tr._one(0x1000, 512)
+        self.assertIn("CSW instead of data", str(cm.exception))
+        self.assertEqual((usb.resets, tr.calls, usb.ins), (0, 0, 2))
+
+    def test_bad_csw_tag_recovers_and_retries(self):
+        usb, tr = self.transport([self.DATA, lambda tag: self.csw(tag ^ 1),
+                                  self.DATA[::-1], lambda tag: self.csw(tag)])
+        with mock.patch.object(gx80cam, "log"):
+            got = tr.read(0x1000, 512)
+        self.assertEqual(got, self.DATA[::-1])
+        self.assertEqual((usb.resets, tr.calls, usb.halts), (1, 1, [0x82, 0x01, 0x82, 0x01]))
+
+    def test_nonzero_csw_status_is_retried_once_without_usb_reset(self):
+        usb, tr = self.transport([self.DATA, lambda tag: self.csw(tag, 1),
+                                  self.DATA[::-1], lambda tag: self.csw(tag)])
+        with mock.patch.object(gx80cam, "log"):
+            got = tr.read(0x1000, 512)
+        self.assertEqual(got, self.DATA[::-1])
+        self.assertEqual((usb.resets, tr.calls, usb.ins), (0, 1, 4))
+
+    def test_persistent_nonzero_csw_status_fails_after_one_retry(self):
+        usb, tr = self.transport([self.DATA, lambda tag: self.csw(tag, 2),
+                                  self.DATA, lambda tag: self.csw(tag, 2)])
+        with self.assertRaises(gx80cam.UsbStatusError) as cm:
+            tr.read(0x1000, 512)
+        self.assertIn("CSW status 2", str(cm.exception))
+        self.assertEqual((usb.resets, tr.calls, usb.ins), (0, 0, 4))
+
+
+class TestHudWithoutDependencies(unittest.TestCase):
+    def source(self, hud="on", layer=True, hdr=None):
+        hdr = hdr or types.SimpleNamespace(cap_wh=0, osd_addr=0x05000000, tvosd_addr=0x05000000, tvosd_slot0=0,
+                                           osd_flags=2 | 4, osd_pic_xy=0, osd_pic_wh=(480 << 16) | 720, tvosd_wh=0,
+                                           tvosd_stride=0, width=1920, height=1080)
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.args = types.SimpleNamespace(hud=hud, no_keepalive=True, hud_order="abgr", hud_source="auto",
+                                         hud_dump="", hud_addr=0)
+        src.ring = types.SimpleNamespace(addr=0x800000, hdr=lambda: hdr)
+        src.tr = types.SimpleNamespace(read=lambda a, n: b"\0" * n, poke16=lambda a, v: None)
+        src.layer, src._ka, src._t_ka, src._t_osd, src._t_lcd, src._tv_t_sample = layer, 0, 0.0, 0.0, -10.0, 0.0
+        src.hud = None
+        return src, hdr
+
+    def test_hud_without_numpy_stays_off_and_does_not_raise(self):
+        src, hdr = self.source()
+        with mock.patch.object(gx80cam, "np", None):
+            src._tick()
+            self.assertIsNone(src.hud)
+            self.assertIsNone(src._read_osd_tv_chunk(hdr))
+            self.assertIn("Pillow and numpy", src._hud_last_msg)
+
+    def test_hud_without_pillow_stays_off_and_does_not_raise(self):
+        src, hdr = self.source(layer=False)
+        with mock.patch.object(gx80cam, "np", types.SimpleNamespace()), mock.patch.object(gx80cam, "Image", None):
+            src._tick()
+        self.assertIsNone(src.hud)
+
+    def test_unexpected_hud_error_is_logged_not_raised(self):
+        src, _ = self.source(layer=False)
+
+        def bad_hdr():
+            raise RuntimeError("header read boom")
+        src.ring.hdr = bad_hdr
+        with mock.patch.object(gx80cam, "np", types.SimpleNamespace()), \
+                mock.patch.object(gx80cam, "Image", object()):
+            src._tick()
+        self.assertIn("header read boom", src._hud_last_msg)
+
+
 class TestEngineOutputCleanup(unittest.TestCase):
+    def test_outputs_are_closed_when_the_pump_cannot_start(self):
+        out, ev = FakeOut(), queue.Queue()
+
+        class Src:
+            closed = False
+
+            def __init__(self):
+                self.n = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.n += 1
+                return frame(self.n)
+
+            def close(self):
+                Src.closed = True
+
+        eng = core.Engine('320x240', test=True, plan=core.OutputPlan('fake', http=False), events=ev,
+                          opener=lambda args: Src(), factories={'fake': lambda: out})
+        with mock.patch.object(core, 'OutputPump', side_effect=RuntimeError('no threads')):
+            eng.start()
+            self.assertTrue(wait_for(lambda: not eng.running))
+        self.assertEqual(out.closes, 1)
+        self.assertTrue(Src.closed)
+        kinds = [k for k, _ in drain(ev)]
+        self.assertIn('error', kinds)
+        self.assertEqual(kinds[-1], 'stopped')
+
     def test_stuck_output_is_reported_and_blocks_start_until_released(self):
         class Blocking(core.Output):
             name = 'blocking'
@@ -1330,6 +1727,51 @@ class TestTvHudAddressBounds(unittest.TestCase):
         self.assertEqual(src._tv_slot0(h, size), 0x05000000)
 
 
+class TestUseRealTv(unittest.TestCase):
+    def source(self, cfg):
+        raw = struct.pack('<12I', *cfg)
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.tr = types.SimpleNamespace(read=lambda a, n: raw, poke16=lambda a, v: None)
+        src.args = types.SimpleNamespace(use_real_tv=True, rec_exp='', budget=0, small=False, no_attach=False,
+                                         no_tv_cond=False, no_fallback=False, layer_jpeg=False, tv_hd=False,
+                                         force_tv=False, fw_aspect=False, capwin_scan=False, monitor='auto',
+                                         hd_timeout=0.01, res='')
+        src._check_stop = lambda: None
+        src._start = mock.Mock()
+        src._await_first_frame = lambda args, tv: True
+        src._plan = lambda args, h: [(3, 0, '1920x1080')]
+        src.res = '1920x1080'
+        return src
+
+    def test_non_1080p_monitors_are_rejected_with_a_clear_message(self):
+        for fmt, name in ((2, '1280x720'), (5, '3840x2160')):
+            with self.subTest(fmt=fmt):
+                cfg = [0] * 12
+                cfg[1], cfg[3] = fmt, 3
+                src = self.source(cfg)
+                with self.assertRaises(SystemExit) as cm:
+                    src._start_chain(src.args, types.SimpleNamespace(caps=0))
+                self.assertIn(name, str(cm.exception))
+                self.assertIn('1920x1080', str(cm.exception))
+                self.assertIn('1080p', str(cm.exception))
+                src._start.assert_not_called()
+        cfg = [0] * 12
+        cfg[1], cfg[3] = 9, 3
+        src = self.source(cfg)
+        with self.assertRaises(SystemExit) as cm:
+            src._start_chain(src.args, types.SimpleNamespace(caps=0))
+        self.assertIn('format 9', str(cm.exception))
+
+    def test_1080p_monitor_is_accepted(self):
+        cfg = [0] * 12
+        cfg[1], cfg[3] = 4, 3
+        src = self.source(cfg)
+        src._start_chain(src.args, types.SimpleNamespace(caps=0))
+        self.assertEqual(src.args.res, '1920x1080')
+        self.assertTrue(src.args.layer_jpeg)
+        src._start.assert_called_once()
+
+
 class TestCliValidationAndMjpegDirectory(unittest.TestCase):
     def test_invalid_cli_values_are_clean_parser_errors(self):
         cases = (['--fps', '0'], ['--fps', 'nan'], ['--width', '61'], ['--height', '0'],
@@ -1392,6 +1834,22 @@ class TestCliValidationAndMjpegDirectory(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             gx80cam.make_sink(args, gx80cam.Frame('nv16', 4, 4, b'\0' * 32, 1, stride=4))
         self.assertIn('out-width', str(cm.exception))
+
+
+class TestParseHttpSink(unittest.TestCase):
+    def test_hosts_ports_and_ipv6(self):
+        cases = (("http", ("127.0.0.1", 8080)), ("http:9000", ("127.0.0.1", 9000)),
+                 ("http:0.0.0.0:9000", ("0.0.0.0", 9000)), ("http:[::1]:9000", ("::1", 9000)),
+                 ("http:[::1]", ("::1", 8080)))
+        for spec, want in cases:
+            with self.subTest(spec=spec):
+                self.assertEqual(gx80cam.parse_http_sink(spec), want)
+
+    def test_bad_addresses_are_clean_errors(self):
+        for spec in ("http:abc", "http:[::1", "http:[::1]x", "http:70000", "http:1:2:3"):
+            with self.subTest(spec=spec):
+                with self.assertRaises(SystemExit):
+                    gx80cam.parse_http_sink(spec)
 
 
 class TestHttpOutputClose(unittest.TestCase):

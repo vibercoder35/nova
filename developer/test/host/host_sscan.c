@@ -58,6 +58,12 @@ int main(void)
     memcpy(m_hook, "\xAA\xBB\xCC\xDD", 4);           /* hook was already foreign before sscan_set */
     CHECK(sscan_set(5000) == -4 && ss_patched == 0 && ss_hz == 0 && memcmp(m_hook, "\xAA\xBB\xCC\xDD", 4) == 0,
           "sscan_set refuses a foreign hook instead of reporting success");
+    /* enc_bw: Thumb-2 B.W (T4) only reaches +/-16 MiB; farther targets must be rejected, not wrapped */
+    { u8 o[4];
+      CHECK(enc_bw(0x28498eu, 0x284992u + 0xfffffeu, o) == 0, "enc_bw accepts the largest positive branch offset");
+      CHECK(enc_bw(0x28498eu, 0x284992u - 0x1000000u, o) == 0, "enc_bw accepts the largest negative branch offset");
+      CHECK(enc_bw(0x28498eu, 0x284992u + 0x1000004u, o) == -1, "enc_bw rejects a forward branch beyond 16 MiB");
+      CHECK(enc_bw(0x28498eu, 0x284992u - 0x1000001u, o) == -1, "enc_bw rejects a backward branch beyond 16 MiB"); }
     if (!fails) printf("PASS sscan\n");
     return fails ? 1 : 0;
 }

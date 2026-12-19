@@ -50,11 +50,15 @@ def _udev_camera_rules(rules_dir: Optional[Path] = None) -> list[Path]:
     found = []
     for p in paths:
         try:
-            text = p.read_text(errors="ignore").lower()
+            text = p.read_text(errors="ignore")
         except OSError:
             continue
-        if "04da" in text and "2370" in text:
-            found.append(p)
+        # Only active (non-comment) lines count, and one line must name both IDs.
+        for line in text.splitlines():
+            active = line.split("#", 1)[0].lower()
+            if "04da" in active and "2370" in active:
+                found.append(p)
+                break
     return found
 
 
@@ -92,7 +96,7 @@ def cmd_env(t, ui, a) -> int:
     for extra in ("decrypted_v12/program.plaintext.bin", "dumps"):
         ui.say(f"  {extra}: {'found' if (root / extra).exists() else 'MISSING (needed by gx80_pubkey_patch.py)'}")
     miss = rebuild_prerequisites()
-    ui.say("  rebuild self-test (maintainer only): " + ("available" if not miss else "not available here"))
+    ui.say("  rebuild self-test: " + ("available" if not miss else "not available here"))
     ui.say("Result: " + ("ready" if ok else "NOT READY (see the problems above)"))
     return EXIT_OK if ok else EXIT_START
 
@@ -117,8 +121,13 @@ def cmd_package(t, ui, a) -> int:
     profs = [t.profile_by_id(a.firmware)] if a.firmware else t.data["firmware"]
     ok = True
     for prof in profs:
-        names = list(prof["packages"]) if a.all or a.build else \
-            list(prof["routes"][a.route or prof["default_route"]]["packages"])
+        if a.all or a.build:
+            names = list(prof["packages"])
+        else:
+            rname = a.route or prof["default_route"]
+            if rname not in prof["routes"]:
+                raise InstallerError(f"unknown route {rname!r}; choose one of {', '.join(prof['routes'])}")
+            names = list(prof["routes"][rname]["packages"])
         ui.title(f"Firmware {prof['label']}: project package(s)")
         if a.build:
             for n in names:
@@ -312,7 +321,7 @@ def selftest(t, ui, quiet: bool = False, demo: bool = False) -> int:
             notes.append("Windows: the camera's USB driver (WinUSB via Zadig) can only be checked with the camera "
                          "connected; see the guide.")
     for s in paths.SCRIPTS:
-        if not paths.script(s).is_file() and s not in ("rebuild",):
+        if not paths.script(s).is_file():
             probs.append(f"Project file {paths.SCRIPTS[s]} is missing. Fix: download the complete project folder.")
     try:
         check_project_key(t)

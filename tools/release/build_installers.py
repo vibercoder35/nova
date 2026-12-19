@@ -155,16 +155,21 @@ def merge_checksums(sums: Path, made: list[Path], match_prefix: str | None = Non
     Returns the mapping."""
     sums = Path(sums)
     entries: dict[str, str] = {}
+    def plain_name(n: str) -> bool:
+        return bool(n) and n not in (".", "..") and not any(c in n for c in "/\\\x00")
+
     if sums.is_file():
         for line in sums.read_text(encoding="ascii", errors="replace").splitlines():
             parts = line.split(None, 1)
             if len(parts) == 2 and len(parts[0]) == 64:
-                entries[parts[1].strip()] = parts[0]
+                name = parts[1].strip()
+                if plain_name(name):
+                    entries[name] = parts[0]
     if match_prefix is not None:
         entries = {n: h for n, h in entries.items() if n.startswith(match_prefix)}
     for f in made:
         entries[Path(f).name] = sha256(Path(f))
-    entries = {n: h for n, h in entries.items() if (sums.parent / n).is_file()}
+    entries = {n: h for n, h in entries.items() if plain_name(n) and (sums.parent / n).is_file()}
     tmp = sums.with_name(sums.name + ".tmp")
     try:
         tmp.write_text("".join(f"{h}  {n}\n" for n, h in sorted(entries.items())), encoding="ascii")
@@ -183,10 +188,14 @@ def fetch(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     log("downloading", url)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "nova-installer-build"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f)
-    tmp.replace(dest)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "nova-installer-build"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -306,8 +315,9 @@ def engine_python(key: str, eng: Path) -> Path:
 def copy_docs(dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for name, src in DOC_SOURCES.items():
-        if src.is_file():
-            shutil.copy2(src, dest / name)
+        if not src.is_file():
+            raise SystemExit(f"guide file missing: {src}")
+        shutil.copy2(src, dest / name)
 
 
 def build_engine(key: str, stage: Path, ver: str | None = None) -> Path:
@@ -378,8 +388,20 @@ REQUIRED_ENGINE_FILES = [
 ]
 
 
+def required_engine_files() -> list[str]:
+    """The static list plus every module in installer/gx80inst, so a new module cannot be left out by accident."""
+    files = list(REQUIRED_ENGINE_FILES)
+    src = INSTALLER / "gx80inst"
+    if src.is_dir():
+        for p in sorted(src.glob("*.py")):
+            rel = f"gx80inst/{p.name}"
+            if rel not in files:
+                files.append(rel)
+    return files
+
+
 def check_engine(key: str, eng: Path) -> None:
-    missing = [f for f in REQUIRED_ENGINE_FILES if not (eng / f).is_file()]
+    missing = [f for f in required_engine_files() if not (eng / f).is_file()]
     if missing:
         raise SystemExit(f"engine for {key} is missing: {', '.join(missing)}")
     if not any((eng / "libusb").glob("libusb-1.0*")):
@@ -477,41 +499,59 @@ def mode_for(path: Path, rel: str) -> int:
     return 0o755 if executable else 0o644
 
 
+def _atomic_archive(dest: Path, write) -> None:
+    """Run write(tmp_path) next to dest, then rename it into place; never leave a half-written archive."""
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_zip(root: Path, dest: Path, top: str | None = None, mode_fn=None) -> None:
     mode = mode_fn or mode_for
     files = sorted(p for p in root.rglob("*") if p.is_file() or p.is_symlink())
-    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for p in files:
-            rel = p.relative_to(root).as_posix()
-            arc = f"{top}/{rel}" if top else rel
-            if p.is_symlink():
-                zi = zipfile.ZipInfo(arc)
+
+    def write(tmp: Path) -> None:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for p in files:
+                rel = p.relative_to(root).as_posix()
+                arc = f"{top}/{rel}" if top else rel
+                if p.is_symlink():
+                    zi = zipfile.ZipInfo(arc)
+                    zi.create_system = 3
+                    zi.external_attr = (stat.S_IFLNK | 0o755) << 16
+                    z.writestr(zi, os.readlink(p))
+                    continue
+                zi = zipfile.ZipInfo.from_file(p, arc)
                 zi.create_system = 3
-                zi.external_attr = (stat.S_IFLNK | 0o755) << 16
-                z.writestr(zi, os.readlink(p))
-                continue
-            zi = zipfile.ZipInfo.from_file(p, arc)
-            zi.create_system = 3
-            zi.external_attr = (stat.S_IFREG | mode(p, rel)) << 16
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            with open(p, "rb") as f:
-                z.writestr(zi, f.read(), zipfile.ZIP_DEFLATED, 9)
+                zi.external_attr = (stat.S_IFREG | mode(p, rel)) << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                with open(p, "rb") as f:
+                    z.writestr(zi, f.read(), zipfile.ZIP_DEFLATED, 9)
+
+    _atomic_archive(dest, write)
 
 
 def write_targz(root: Path, dest: Path, top: str, mode_fn=None) -> None:
     mode = mode_fn or mode_for
-    with tarfile.open(dest, "w:gz", compresslevel=9) as t:
-        for p in sorted(root.rglob("*")):
-            rel = p.relative_to(root).as_posix()
-            ti = t.gettarinfo(str(p), f"{top}/{rel}")
-            ti.uid = ti.gid = 0
-            ti.uname = ti.gname = ""
-            if p.is_file():
-                ti.mode = mode(p, rel)
-                with open(p, "rb") as f:
-                    t.addfile(ti, f)
-            else:
-                t.addfile(ti)
+
+    def write(tmp: Path) -> None:
+        with tarfile.open(tmp, "w:gz", compresslevel=9) as t:
+            for p in sorted(root.rglob("*")):
+                rel = p.relative_to(root).as_posix()
+                ti = t.gettarinfo(str(p), f"{top}/{rel}")
+                ti.uid = ti.gid = 0
+                ti.uname = ti.gname = ""
+                if p.is_file():
+                    ti.mode = mode(p, rel)
+                    with open(p, "rb") as f:
+                        t.addfile(ti, f)
+                else:
+                    t.addfile(ti)
+
+    _atomic_archive(dest, write)
 
 
 def package(key: str, ver: str) -> Path:

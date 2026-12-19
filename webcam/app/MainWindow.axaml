@@ -30,7 +30,7 @@
           <TextBlock Foreground="#8E97AB" FontSize="13.5" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="460"
                      Text="Camera on with NOVA running, in a recording mode, USB cable connected. Then press Start." />
         </StackPanel>
-        <Border IsVisible="{Binding IsBusy}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="14" Padding="10,5"
+        <Border IsVisible="{Binding HasReadout}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="14" Padding="10,5"
                 CornerRadius="8" Background="#99000000">
           <TextBlock Text="{Binding Readout}" Foreground="White" FontSize="12.5" />
         </Border>

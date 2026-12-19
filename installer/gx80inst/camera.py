@@ -18,22 +18,49 @@ from . import EXIT_START, InstallerError, paths, usbshim
 from .targets import CameraFacts, Targets, h, sha
 
 
-def usb_hint(msg: str) -> str:
+class CameraNotFound(InstallerError):
+    """libusb lists no camera in service mode (cable, service-mode start, or the camera is off). Retrying or
+    following the service-mode instructions can help."""
+
+
+class CameraSetupError(InstallerError):
+    """The USB stack or the project's USB scripts cannot be loaded on this computer. Retrying cannot help."""
+
+
+def usb_error_kind(msg: str) -> str:
+    """Classify a libusb or project-script error message once, so callers do not parse free text."""
     if "found 0" in msg:
+        return "notfound"
+    if "found 2" in msg or "found 3" in msg:
+        return "multiple"
+    if "libusb -3" in msg:
+        return "denied"
+    if "libusb -12" in msg or "libusb -5" in msg:
+        return "nodriver"
+    if "libusb -6" in msg:
+        return "busy"
+    if "libusb -4" in msg or "libusb -7" in msg or "-71" in msg:
+        return "stopped"
+    return "other"
+
+
+def usb_hint(msg: str) -> str:
+    kind = usb_error_kind(msg)
+    if kind == "notfound":
         return ("The camera's service USB interface (04da:2370) was not found. Check: camera switched on, cable "
                 "plugged into the camera's USB port and directly into the computer, then see the guide, step "
                 "'Connect the camera' (service-mode key combination).")
-    if "found 2" in msg or "found 3" in msg:
+    if kind == "multiple":
         return "More than one camera in service mode is connected. Connect only one."
-    if "libusb -3" in msg:
+    if kind == "denied":
         return ("Access to the USB device was denied. Linux: allow USB access (the installer offers it: choose Allow) and "
                 "replug the camera. Windows: the WinUSB driver is not bound to the camera (see the guide, Zadig).")
-    if "libusb -12" in msg or "libusb -5" in msg:
+    if kind == "nodriver":
         return ("The operating system has no usable driver for the camera's service interface. Windows: bind "
                 "WinUSB to 04DA:2370 with Zadig (see the guide).")
-    if "libusb -6" in msg:
+    if kind == "busy":
         return "Another program is using the camera (close Lumix Tether, Image App bridges, gphoto, etc.)."
-    if "libusb -4" in msg or "libusb -7" in msg or "-71" in msg:
+    if kind == "stopped":
         return "The camera stopped answering. Unplug and replug the USB cable and try again."
     return "USB error."
 
@@ -57,13 +84,13 @@ class RealCamera:
             import gx80_usb_probe  # noqa: WPS433 (existing project script)
             import gx80_ram_patch  # noqa: WPS433
         except ImportError as e:
-            raise InstallerError(f"cannot load the project's USB scripts from {root}: {e}") from None
+            raise CameraSetupError(f"cannot load the project's USB scripts from {root}: {e}") from None
         self._probe, self._ramread = gx80_usb_probe, gx80_ram_patch
 
     def open(self) -> None:
         if not usbshim.libusb_available():
-            raise InstallerError("The USB library (libusb) was not found. The installer carries its own copy: download "
-                                 "the installer again and keep its folder together.")
+            raise CameraSetupError("The USB library (libusb) was not found. The installer carries its own copy: "
+                                   "download the installer again and keep its folder together.")
         self._import()
         vid, pid = self.t.usb
         buf = io.StringIO()
@@ -74,7 +101,8 @@ class RealCamera:
         except (RuntimeError, OSError) as e:
             self.ui.log(buf.getvalue())
             self.close()
-            raise InstallerError(f"{usb_hint(str(e))}\n  (detail: {e})", EXIT_START) from None
+            cls = CameraNotFound if usb_error_kind(str(e)) == "notfound" else InstallerError
+            raise cls(f"{usb_hint(str(e))}\n  (detail: {e})", EXIT_START) from None
         self.ui.log(buf.getvalue())
 
     def close(self) -> None:
@@ -261,7 +289,7 @@ class FakeCamera:
         self.calls.append("open")
         if self.unplugged:
             self.unplugged -= 1
-            raise InstallerError("The camera was not found (simulated: cable unplugged).", EXIT_START)
+            raise CameraNotFound("The camera was not found (simulated: cable unplugged).", EXIT_START)
 
     def close(self):
         self.calls.append("close")

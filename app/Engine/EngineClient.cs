@@ -42,9 +42,6 @@ public class EngineClient : IDisposable
         get { try { return _proc is { HasExited: false }; } catch (Exception) { return false; } }
     }
 
-    internal void RaiseMessage(EngineMessage m) => Message?.Invoke(m);
-    internal void RaiseExited(int code, string stderr) => Exited?.Invoke(code, stderr);
-
     /// <summary>Remove inherited Python variables that can redirect imports or stop the bundled interpreter, then set
     /// the small controlled environment the engine needs.</summary>
     internal static void ConfigurePythonEnvironment(ProcessStartInfo psi)
@@ -73,14 +70,28 @@ public class EngineClient : IDisposable
         {
             var parts = SplitCommandLine(env);
             if (parts.Count == 0) throw new InvalidOperationException("GX80_ENGINE_CMD is empty.");
-            var wd = Environment.GetEnvironmentVariable("GX80_ENGINE_DIR") ?? Directory.GetCurrentDirectory();
+            var wd = EngineDirOrCurrent(Environment.GetEnvironmentVariable("GX80_ENGINE_DIR"));
             var a = new List<string>(parts[1..]); a.AddRange(extra);
             return (parts[0], a, wd);
         }
 
+        return LocateFrom(AppContext.BaseDirectory, extra)
+            ?? throw new FileNotFoundException("The installer engine was not found next to the application.");
+    }
+
+    /// <summary>An empty or blank GX80_ENGINE_DIR means "unset", like an empty environment variable in Python.</summary>
+    internal static string EngineDirOrCurrent(string? dir) =>
+        string.IsNullOrWhiteSpace(dir) ? Directory.GetCurrentDirectory() : dir!;
+
+    /// <summary>The bundled engine writes only to the user's own folder; an empty GX80_DATADIR is treated as unset, like Python.</summary>
+    internal static bool ShouldSetDataDir(string? env, bool bundled) => string.IsNullOrEmpty(env) && bundled;
+
+    /// <summary>Find the engine relative to a base folder: the bundled layout first, then the development tree.
+    /// Returns null when neither exists.</summary>
+    internal static (string file, List<string> args, string workDir)? LocateFrom(string baseDir, List<string> extra)
+    {
         // installed app: <app>/engine/{python, gx80inst, data, project, libusb}. On macOS the app is
         // NOVA Installer.app/Contents/MacOS/..., and the engine sits in Contents/Resources/engine.
-        var baseDir = AppContext.BaseDirectory;
         var pyRel = OperatingSystem.IsWindows() ? Path.Combine("python", "python.exe") : Path.Combine("python", "bin", "python3");
         foreach (var engineDir in new[] { Path.Combine(baseDir, "engine"),
                                            Path.GetFullPath(Path.Combine(baseDir, "..", "Resources", "engine")) })
@@ -106,7 +117,7 @@ public class EngineClient : IDisposable
                 return (py, a, inst);
             }
         }
-        throw new FileNotFoundException("The installer engine was not found next to the application.");
+        return null;
     }
 
     /// <summary>Splits a command line into arguments. Single and double quotes keep spaces inside one argument
@@ -190,7 +201,7 @@ public class EngineClient : IDisposable
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
         ConfigurePythonEnvironment(psi);
-        if (Environment.GetEnvironmentVariable("GX80_DATADIR") == null && IsBundled(wd))
+        if (ShouldSetDataDir(Environment.GetEnvironmentVariable("GX80_DATADIR"), IsBundled(wd)))
         {
             // an installed app writes only to the user's own folder (logs, calibration copy, built packages);
             // a development run from the source tree keeps its files under the checkout

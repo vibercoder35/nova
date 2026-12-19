@@ -49,13 +49,11 @@ def engine_args(res: str, test: bool = False, fps: float = 30, hud: bool = True)
 
 # ------------------------------------------------------------------------------------------- sources
 def _close_libusb(u) -> None:
-    """Release a LibUsb left behind by a UsbSource whose __init__ failed (gx80cam does not clean up then)."""
+    """Release a LibUsb left behind by a UsbSource whose __init__ failed (gx80cam does not clean up then).
+    LibUsb.close() releases the interface when claimed and always closes the handle and context."""
     if u is None:
         return
     try:
-        if getattr(u, "h", None) and not hasattr(u, "iface"):     # opened but claim failed: close handle only
-            u.L.libusb_close(u.h)
-            u.h = None
         u.close()
     except Exception:
         pass
@@ -376,7 +374,6 @@ class Engine:
         self.opener = opener or open_source
         self.factories = factories
         self.stop_evt = threading.Event()
-        self.frame_evt = threading.Event()
         self.frame_cond = threading.Condition()
         self.frame_seq = 0
         self.lock = threading.Lock()
@@ -398,14 +395,12 @@ class Engine:
         if self.running:
             raise RuntimeError("the previous capture session or output is still stopping")
         self.stop_evt.clear()
-        self.frame_evt.clear()
         self.thread = threading.Thread(target=self._run, name="gx80-engine", daemon=True)
         self.thread.start()
 
     def stop(self, timeout: float = 5.0) -> bool:
         """Ask the worker to stop and wait; returns True when it has finished and no output is still open."""
         self.stop_evt.set()
-        self.frame_evt.set()
         if self.thread is not None:
             self.thread.join(timeout)
             if self.thread.is_alive():
@@ -463,7 +458,15 @@ class Engine:
                     for s in warns:
                         self._emit("warn", s)
                     self.url = next((o.url for o in outs if isinstance(o, HttpOutput)), None)
-                    pump = OutputPump(outs, on_warn=lambda s: self._emit("warn", s))
+                    try:
+                        pump = OutputPump(outs, on_warn=lambda s: self._emit("warn", s))
+                    except Exception:          # e.g. the pump thread could not start: never leak the outputs
+                        for o in outs:
+                            try:
+                                o.close()
+                            except Exception:
+                                pass
+                        raise
                     self.pump = pump
                     self._emit("started", {"outputs": [o.label or o.name for o in outs], "url": self.url})
                 pump.put(fr)
@@ -479,7 +482,6 @@ class Engine:
                 with self.frame_cond:
                     self.frame_seq += 1
                     self.frame_cond.notify_all()
-                self.frame_evt.set()
         except Interrupted:
             pass
         except (SystemExit, Exception) as e:
@@ -488,7 +490,6 @@ class Engine:
         finally:
             with self.frame_cond:
                 self.frame_cond.notify_all()
-            self.frame_evt.set()
             try:
                 src.close()                    # stops the camera-side stream (--stop-on-exit)
             except Exception as e:

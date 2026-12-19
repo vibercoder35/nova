@@ -287,6 +287,12 @@ class TestBundledNova(ReleaseCase):
 
 
 class TestVersionAndChecksums(unittest.TestCase):
+    def test_nova_card_uses_strict_semver(self):
+        for good in ("1.0.0", "1.2.3-rc.1", "2.0.0+build.5"):
+            self.assertTrue(nc.SEMVER_RE.fullmatch(good), good)
+        for bad in ("1.2", "v1.2.3", "01.2.3", "1.2.3-", "1.2.3-a..b", "1.2.3-01", "1.2.3\n"):
+            self.assertIsNone(nc.SEMVER_RE.fullmatch(bad), bad)
+
     def test_validate_version(self):
         for good in ("1.0.0", "1.2.3-rc.1", "2.0.0+build.5"):
             self.assertEqual(bi.validate_version(good), good)

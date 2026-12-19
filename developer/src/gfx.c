@@ -156,9 +156,9 @@ static void glyph_draw(const glyph *g, const u8 *blob, int x, int ytop, u32 c)
     while (row < h) {
         int b = *p++, run, val;
         if (b & 0x80) { run = (b & 0x7f) + 1; val = 0; } else { run = (b >> 4) + 1; val = b & 15; }
-        if (!val) { col += run; while (col >= w) { col -= w; row++; } continue; }
+        if (!val) { col += run; while (col >= w && row < h) { col -= w; row++; } if (row >= h) break; continue; }
         int yy = gy + row;
-        while (run--) {
+        while (run-- && row < h) {
             if (yy >= cy0 && yy < cy1) { int xx = gx + col; if (full || (xx >= cx0 && xx < cx1)) blend(ROW(yy) + xx, c, (u32)val * 17); }
             if (++col == w) { col = 0; row++; yy = gy + row; }
         }

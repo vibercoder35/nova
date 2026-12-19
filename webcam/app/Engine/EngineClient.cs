@@ -39,9 +39,6 @@ public class EngineClient : IDisposable
         get { try { return _proc is { HasExited: false }; } catch (Exception) { return false; } }
     }
 
-    internal void RaiseMessage(EngineMessage m) => Message?.Invoke(m);
-    internal void RaiseExited(int code, string stderr) => Exited?.Invoke(code, stderr);
-
     /// <summary>Remove inherited Python variables that can redirect imports or stop the bundled interpreter, then set
     /// the small controlled environment the engine needs.</summary>
     internal static void ConfigurePythonEnvironment(ProcessStartInfo psi)
@@ -64,11 +61,22 @@ public class EngineClient : IDisposable
         {
             var parts = SplitCommandLine(env);
             if (parts.Count == 0) throw new InvalidOperationException("GX80_ENGINE_CMD is empty.");
-            var wd = Environment.GetEnvironmentVariable("GX80_ENGINE_DIR") ?? Directory.GetCurrentDirectory();
+            var wd = EngineDirOrCurrent(Environment.GetEnvironmentVariable("GX80_ENGINE_DIR"));
             var a = new List<string>(parts[1..]) { "-m", "gx80webcam", "engine" };
             return (parts[0], a, wd);
         }
-        var baseDir = AppContext.BaseDirectory;
+        return LocateFrom(AppContext.BaseDirectory)
+            ?? throw new FileNotFoundException("The webcam engine was not found next to the application.");
+    }
+
+    /// <summary>An empty or blank GX80_ENGINE_DIR means "unset", like an empty environment variable in Python.</summary>
+    internal static string EngineDirOrCurrent(string? dir) =>
+        string.IsNullOrWhiteSpace(dir) ? Directory.GetCurrentDirectory() : dir!;
+
+    /// <summary>Find the engine relative to a base folder: the bundled layout first, then the development tree.
+    /// Returns null when neither exists.</summary>
+    internal static (string file, List<string> args, string workDir)? LocateFrom(string baseDir)
+    {
         var pyRel = OperatingSystem.IsWindows() ? Path.Combine("python", "python.exe") : Path.Combine("python", "bin", "python3");
         foreach (var engineDir in new[] { Path.Combine(baseDir, "engine"),
                                            Path.GetFullPath(Path.Combine(baseDir, "..", "Resources", "engine")) })
@@ -86,7 +94,7 @@ public class EngineClient : IDisposable
                 return (FindPython(repo), new List<string> { "-W", "ignore", "-m", "gx80webcam", "engine" }, eng);
             }
         }
-        throw new FileNotFoundException("The webcam engine was not found next to the application.");
+        return null;
     }
 
     internal static string FindPython(string repoRoot)
@@ -134,6 +142,7 @@ public class EngineClient : IDisposable
 
     public virtual void Start()
     {
+        if (Running) throw new InvalidOperationException("The webcam engine is already running.");
         var (file, args, wd) = Locate();
         var psi = new ProcessStartInfo(file)
         {

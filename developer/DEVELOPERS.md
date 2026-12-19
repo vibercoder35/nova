@@ -356,8 +356,10 @@ The checklist is [tools/release/RELEASING.md](../tools/release/RELEASING.md); in
 
 ```sh
 cd developer && CARD=1 ./build.sh && python3 gen/mklang.py
-# build outputs: developer/out/ (GX80LDR_nova.BIN, NOVALUTS.BIN, NOVALANG.BIN, THEME2UI.BIN, THEMEDCW.BIN)
-# and developer/out/card/ (GX80LDR.BIN dispatcher, NOVA12.BIN, NOVA13.BIN)
+# firmware outputs: developer/out/ (NOVA.BIN, GX80LDR_nova.BIN) and developer/out/card/
+# (GX80LDR.BIN dispatcher, NOVA12.BIN, NOVA13.BIN)
+# data: out/NOVALANG.BIN comes from gen/mklang.py; copy ready-made NOVALUTS.BIN, THEME2UI.BIN
+# and THEMEDCW.BIN from the shipped release archive (see §7)
 cd ../tools/release
 python3 make_release.py ../../developer/out ../../developer/out/card \
     --version X.Y.Z --api-level 1 --build-date YYYY-MM-DDTHH:MM:SSZ --out out

@@ -97,7 +97,7 @@ static int utf8_pool_ok(const u8 *p, u32 n)
     return 1;
 }
 /* Check one glyph pack against its declared blob size: code points sorted, every glyph at a valid offset,
- * and the 4-bit RLE stream long enough to fill w*h pixels. The renderers read exactly that many pixels. */
+ * and the 4-bit RLE stream fills exactly w*h pixels (a run must not overshoot the glyph box). */
 static int pack_glyphs_ok(const pack_t *p, u32 blob_len)
 {
     if (!p->data || !p->g || !p->cp) return 0;
@@ -112,7 +112,8 @@ static int pack_glyphs_ok(const pack_t *p, u32 blob_len)
             if (q >= end) return 0;
             u8 b = *q++;
             u32 run = (b & 0x80) ? (u32)(b & 0x7f) + 1u : (u32)(b >> 4) + 1u;
-            got += run; if (got > need) got = need;
+            if (run > need - got) return 0;
+            got += run;
         }
     }
     return 1;

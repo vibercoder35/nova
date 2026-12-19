@@ -116,9 +116,12 @@ static int tiff_extent(const u8 *t, u32 tlen, u32 *ext)
             } else if (tag == 0x927C && bytes >= 14 && memeq(t + val, "Panasonic\0\0\0", 12)) {
                 if (nq >= MAXIFD) return G9R_E_FORMAT;                        /* Panasonic maker note: offsets are TIFF-relative */
                 q[nq] = val + 12; chain[nq++] = 0;
-            } else if ((tag == 0x0201 || tag == 0x0111) && cnt == 1) { thumb_off = (type == 3) ? (val & 0xFFFF) : val; have_to = 1; }
-            else if ((tag == 0x0202 || tag == 0x0117) && cnt == 1) { thumb_len = (type == 3) ? (val & 0xFFFF) : val; have_tl = 1; }
-            else if ((tag == 0x0111 || tag == 0x0117) && cnt != 1) return G9R_E_FORMAT;   /* multi-strip: not handled */
+            } else if (tag == 0x0201 || tag == 0x0111 || tag == 0x0202 || tag == 0x0117) {
+                if (cnt != 1 || (type != 3 && type != 4)) return G9R_E_FORMAT;   /* multi-strip / unexpected type: not handled */
+                u32 v = (type == 3) ? (be ? (val >> 16) : (val & 0xFFFF)) : val;   /* SHORT sits in the high half of a big-endian value */
+                if (tag == 0x0201 || tag == 0x0111) { thumb_off = v; have_to = 1; }
+                else { thumb_len = v; have_tl = 1; }
+            }
         }
         if (have_to && have_tl) {
             if (thumb_off > tlen || thumb_len > tlen - thumb_off) return G9R_E_FORMAT;

@@ -170,7 +170,7 @@ its streams to UTF-8 itself, whatever the console's code page). The full specifi
 | `working` | `{"headline","body"}`: busy, in plain words |
 | `progress` | `{"done","total"}`: determinate progress (the calibration copy only) |
 | `facts` | `{"items":[["Camera","DMC-GX80"],…]}`: the strip at the bottom |
-| `say`, `raw`, `title`, `box` | text for the Details pane; lines starting `PROBLEM`, `STOP`, `ERROR`, `WARNING` become banners |
+| `say`, `raw`, `title`, `box` | `say`, `raw` and `title` go to the Details pane; a `say` line starting `PROBLEM`, `STOP`, `ERROR` or `UNEXPECTED` becomes a red banner, one starting `WARNING` or with `level: "warn"` becomes a yellow banner; every non-empty `box` becomes a yellow banner; a new `step` clears the banners |
 | `prompt` | a question; the engine waits for the matching `reply` |
 | `done` | `{"code","result","next":[…],"help":[…],"log"}`; the engine exits |
 
@@ -293,9 +293,10 @@ The camera's factory calibration (service area `0x20`, 24 576 words) is copied t
 is flashed. There is no tested way to write it back; the copy is for the owner and for support.
 
 - **Quick copy (default):** the same area sits in RAM at `0x49000` and is read with the 1 KiB block reads already used
-  for the camera check: ~2 seconds. On the developer's camera it matched the word-by-word copy to within one run-time
-  byte (`0x9f52`), on 1.2 and on 1.3. The read is accepted only if it looks like the calibration: the identity block
-  (`"Panasonic"` + model) at `+0xBD40`, and not constant.
+  for the camera check: ~2 seconds. On the developer's camera (firmware 1.2) it matched the word-by-word copy to
+  within one run-time byte (`0x9f52`). On firmware 1.3 the address is the same but has not yet been read on a 1.3
+  camera. The read is accepted only if it looks like the calibration: the identity block (`"Panasonic"` + model) at
+  `+0xBD40`, and not constant; otherwise the slow copy is used.
 - **Slow copy (fallback):** opcode `0x38` word by word (`gx80_backup_area.py`): ~20 minutes, and on a real run it
   **timed out** (`libusb -7`) on the first thousand words and left the camera's USB interface needing a replug. It is
   kept only as a fallback when the quick copy fails its check. *(tests: `TestQuickBackup`)*

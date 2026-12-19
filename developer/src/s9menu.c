@@ -78,7 +78,7 @@ static u32 now, last, native_t0, fade_t0, toast_t0, toast_ms, values_t;
 static const char *toast_msg;
 static int ov, ov_sel, ov_scroll, ov_n, ov_row, ov_t0;
 static int num_val, num_orig; static item *num_it;
-static const char *msg_text; static char msg_buf[160];
+static const char *msg_text; static char msg_buf[320];
 static int cf_kind, cf_arg; static item *cf_item; static char cf_text[160];
 typedef struct { int kind; const page *pg; int sel, scroll, grab, grab_orig; const char *title; } sscreen;
 static sscreen ss[4]; static int ssp = -1;
@@ -144,7 +144,7 @@ static void glyph_1x(const glyph *g, const u8 *blob, int x, int ytop, u32 c)
         int b = *p++, run, v;
         if (b & 0x80) { run = (b & 0x7f) + 1; col += run; while (col >= w) { col -= w; row++; } continue; }
         run = (b >> 4) + 1; v = b & 15;
-        while (run--) { int yy = gy + row, xx = gx + col;
+        while (run-- && row < h) { int yy = gy + row, xx = gx + col;
             if (yy >= cy0 && yy < cy1 && xx >= cx0 && xx < cx1) { u32 *d = g_row(yy) + xx; *d = v == 15 && (c >> 24) == 255 ? c : g_mix(*d, c, (u32)v * 17); }
             if (++col == w) { col = 0; row++; } }
     }
@@ -506,12 +506,14 @@ int s9_is_open(void) { return s_open && native_item < 0; }
 void s9_open(void)
 {
     if (!ntabs) s9_init();
+    int keep_msg = ov == OV_MSG;                        /* a message raised just before (s9_native_poll failure, E23) survives the reopen */
     s_open = 1; ov = OV_NONE; ssp = -1; tc.down = 0; deleg = 0; add_mode = 0; toast_msg = 0;
     nm_refresh();
     if (my.flags & 1 && my.count) { cur_tab = tab_my; cur_sub[tab_my] = 0; focus = F_LIST; }
     else { int mr = nm_find(0x0bb); if (mr >= 0 && nm_get(mr) == 0) { cur_tab = 0; for (int t = 0; t < 8; t++) cur_sub[t] = 0; for (int i = 0; i < MAXSUBS; i++) cur_row[i] = 0; } }   /* Menu Resume OFF */
     if (focus == F_TAB) focus = F_LIST;
     cache_sub = -1; enter_sub();
+    if (keep_msg) { ov = OV_MSG; ov_t0 = (int)now; }
 }
 /* build 3: My Menu (and the S9 options) persist in NOVA.CFG without "Save settings": on close, if anything changed, the
  * file is read back, its s9.* lines are dropped and the current ones appended; every other line stays as it was (nothing
@@ -854,7 +856,7 @@ void s9_touch(int x, int y, int state)
     if (tc.zone == 2) { sscreen *s = &ss[ssp]; int n = screen_rows(s), m = n > SS_ROWS ? n - SS_ROWS : 0; s->scroll = clampi(s->scroll - tc.vel / 4 / SS_PITCH, 0, m);   /* touch pass: a flick carries on */
         if (s->sel < s->scroll) s->sel = s->scroll; if (s->sel >= s->scroll + SS_ROWS) s->sel = s->scroll + SS_ROWS - 1; }
     if (tc.zone == 3) { int m = ov_n > 8 ? ov_n - 8 : 0; ov_scroll = clampi(ov_scroll - tc.vel / 4 / (pitch2() / 2), 0, m); }
-    if (tc.zone == 0 && tc.x0 < 300 && x - tc.x0 > 90) back();      /* swipe right: back */
+    if (ov == OV_NONE && tc.zone == 0 && tc.x0 < 300 && x - tc.x0 > 90) back();      /* swipe right: back (not while a modal overlay is open) */
 }
 /* ------------------------------------------------------------------ tick */
 static int anim;
@@ -1025,7 +1027,7 @@ static void draw_popup(void)
     }
     scrollbar(x0 + w - 16, top + 10, h - 20, ov_scroll, 8, ov_n);
 }
-static int wrap_lines(const char *s, int maxw, int sx, const char **starts, int *lens, int maxl)
+static int wrap_lines(const char *s, int maxw, int sx, const char **starts, int *lens, int maxl, int *more)
 {
     int n = 0; const char *p = s;
     while (*p && n < maxl) {
@@ -1034,23 +1036,44 @@ static int wrap_lines(const char *s, int maxw, int sx, const char **starts, int 
         starts[n] = line; lens[n] = (int)(p - line); n++;
         if (*p == ' ' || *p == '\n') p++;
     }
+    if (more) *more = *p != 0;
     return n;
 }
-static void draw_lines(const char *s, int x, int y, int maxw, int lh, u32 c, int centre, int sx)
+/* one wrapped line at baseline y; ell cuts the line and appends "..." until it fits maxw */
+static void put_line(const char *src, int len, int x, int y, int maxw, u32 c, int centre, int sx, int ell)
 {
-    const char *st[8]; int ln[8]; s = tr(s); int n = wrap_lines(s, maxw, sx, st, ln, 8);
-    for (int i = 0; i < n; i++) { char t[160]; int k = 0; for (; k < ln[i] && k < 159; k++) t[k] = st[i][k]; t[k] = 0;
-        int w = centre ? txt_raw(&F_S9L, 0, 0, t, 0, sx, sx, 0) : 0; txt_raw(&F_S9L, centre ? x - w / 2 : x, y + i * lh, t, c, sx, sx, 1); }
+    char t[160]; int k = 0; for (; k < len && k < 155; k++) t[k] = src[k]; t[k] = 0;   /* room for "..." below */
+    if (ell) {
+        int ew = txt_raw(&F_S9L, 0, 0, "...", 0, sx, sx, 0);
+        while (k > 0 && txt_raw(&F_S9L, 0, 0, t, 0, sx, sx, 0) + ew > maxw) {
+            do { k--; } while (k > 0 && ((unsigned char)t[k] & 0xc0) == 0x80);   /* keep UTF-8 intact */
+            t[k] = 0;
+        }
+        t[k] = '.'; t[k + 1] = '.'; t[k + 2] = '.'; t[k + 3] = 0;
+    }
+    int w = centre ? txt_raw(&F_S9L, 0, 0, t, 0, sx, sx, 0) : 0;
+    txt_raw(&F_S9L, centre ? x - w / 2 : x, y, t, c, sx, sx, 1);
+}
+static void draw_wrapped(const char *const *st, const int *ln, int n, int x, int y, int maxw, int lh, u32 c, int centre, int sx, int more)
+{
+    for (int i = 0; i < n; i++) put_line(st[i], ln[i], x, y + i * lh, maxw, c, centre, sx, more && i == n - 1);
 }
 static void draw_help(void)
 {
-    int x0 = 258, x1 = 704, h = 208, rt = ov_row >= 0 ? row_top(ov_row) : 100, y0 = rt + pitch2() / 2 + 2;
+    int x0 = 258, x1 = 704, w = x1 - x0 - 24, rt = ov_row >= 0 ? row_top(ov_row) : 100, y0 = rt + pitch2() / 2 + 2;
+    const char *s = tr(msg_buf), *st[16]; int ln[16], more = 0;
+    int n = wrap_lines(s, w, 256, st, ln, 16, &more), sx = 256, lh = 42, tw = w;
+    if (n > 4) {                                        /* long help (or a long translation): small print, room for the DISP chip */
+        sx = SX_SMALL; lh = 28; tw = w - 92;
+        n = wrap_lines(s, tw, sx, st, ln, 13, &more);
+    }
+    int h = 38 + n * lh + 12; if (h < 208) h = 208;
     if (help_from_screen) y0 = 260;
     if (y0 + h > 478) y0 = rt - 2 - h;
     if (y0 < 46) y0 = 46;
     if (!band_hit(y0, y0 + h)) return;
     g_fill(x0, y0, x1 - x0, h, C9_BG); frame9(x0, y0, x1 - x0, h, 0, 2, C9_FRAME);
-    draw_lines(msg_buf, x0 + 12, y0 + 38, x1 - x0 - 24, 42, C9_TEXT, 0, 256);
+    draw_wrapped(st, ln, n, x0 + 12, y0 + 38, tw, lh, C9_TEXT, 0, sx, more);
     frame9(x1 - 86, y0 + h - 34, 80, 28, 0, 2, C9_FRAME); small(x1 - 80, y0 + h - 13, "DISP.", C9_TEXT);
     g_line(x1 - 26, y0 + h - 27, x1 - 14, y0 + h - 13, 2, C9_TEXT); g_line(x1 - 26, y0 + h - 13, x1 - 14, y0 + h - 27, 2, C9_TEXT);
 }
@@ -1060,7 +1083,11 @@ static void draw_box(const char *text, int with_options)
     g_dim(0, 0, 720, 480, 60);
     if (!band_hit(y0, y1)) return;
     g_fill(x0, y0, x1 - x0, y1 - y0, C9_BG); frame9(x0, y0, x1 - x0, y1 - y0, 0, 2, C9_FRAME);
-    draw_lines(text, 360, y0 + 62, x1 - x0 - 40, 42, C9_TEXT, 1, 256);
+    const char *s = tr(text), *st[16]; int ln[16], more = 0;
+    int maxw = x1 - x0 - 40, sx = 256, lh = 42, nl = with_options ? 2 : 4;
+    int n = wrap_lines(s, maxw, sx, st, ln, nl + 1, &more);
+    if (n > nl) { sx = SX_SMALL; lh = 28; nl = with_options ? 4 : 6; n = wrap_lines(s, maxw, sx, st, ln, nl, &more); }
+    draw_wrapped(st, ln, n, 360, y0 + 62, maxw, lh, C9_TEXT, 1, sx, more);
     if (with_options) { static const char *const yn[2] = { "Yes", "No" };
         for (int i = 0; i < 2; i++) { int y = 260 + i * 48; if (i == ov_sel) g_fill(x0 + 60, y, x1 - x0 - 120, 46, C9_YEL);
             const char *t = yn[i]; int w = txt(&F_S9L, 0, 0, t, 0, 256, 256, 0); txt(&F_S9L, 360 - w / 2, y + 33, t, i == ov_sel ? C9_INK : C9_TEXT, 256, 256, 1); } }
@@ -1112,7 +1139,8 @@ void s9_draw(void)
         draw_toast(); return;
     }
     g_clear(C9_BG);
-    draw_tabs(); draw_subs(); draw_header(); draw_list(); draw_guide();
+    draw_tabs(); draw_subs(); draw_header(); draw_list();
+    if (ov != OV_POPUP && ov != OV_NUM) draw_guide();     /* pop-ups redraw the guide above the dim */
     switch (ov) {
     case OV_POPUP: case OV_NUM: draw_popup(); draw_guide(); break;
     case OV_HELP: draw_help(); break;

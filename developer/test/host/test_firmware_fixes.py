@@ -162,7 +162,7 @@ def make_block(entries=None, text=b"Ciao\0", packs=None, ns=None, np=None, sb=No
     if entries is None:
         entries = [(fnv("Hello"), 0)]
     if packs is None:
-        packs = [make_pack([0x10D], b"\xAB\xCD")] + [make_pack([], b"") for _ in range(7)]
+        packs = [make_pack([0x10D], b"\x0F")] + [make_pack([], b"") for _ in range(7)]
     ns = len(entries) if ns is None else ns
     np = len(packs) if np is None else np
     sb = len(text) if sb is None else sb
@@ -194,16 +194,19 @@ def test_i18n(tmp):
             ok(False, msg + ": " + san_res.stderr.strip()[:160])
         else:
             print("SKIP " + msg)
-    good_pack = make_pack([0x10D], b"\xAB\xCD")
+    good_pack = make_pack([0x10D], b"\x0F")
     valid_block = make_block()
     cases = {
         # name: (file bytes, want_err, want_tr, want_glyph)
-        "valid": (lang_file(valid_block), "0", "Ciao", "123 171"),
-        "valid_np2": (lang_file(make_block(packs=[good_pack, make_pack([], b"")])), "0", "Ciao", "123 171"),
+        "valid": (lang_file(valid_block), "0", "Ciao", "123 15"),
+        "valid_np2": (lang_file(make_block(packs=[good_pack, make_pack([], b"")])), "0", "Ciao", "123 15"),
         "glyph_off_oob": (lang_file(make_block(packs=[make_pack([0x10D], b"\xAB\xCD", [struct.pack("<IbbBBHxx", 3, 0, 0, 1, 1, 123)])])), "-5", "Hello", "none"),
         "glyph_off_end": (lang_file(make_block(packs=[make_pack([0x10D], b"\xAB\xCD", [struct.pack("<IbbBBHxx", 2, 0, 0, 1, 1, 123)])])), "-5", "Hello", "none"),
         "glyph_rle_short": (lang_file(make_block(packs=[make_pack([0x10D], b"\x80", [struct.pack("<IbbBBHxx", 0, 0, 0, 2, 2, 123)])])), "-5", "Hello", "none"),
-        "glyph_valid_rle": (lang_file(make_block(packs=[make_pack([0x10D], b"\x20", [struct.pack("<IbbBBHxx", 0, 0, 0, 2, 1, 123)])])), "0", "Ciao", "123 32"),
+        # a run that overshoots w*h would make the 1:1 renderers paint past the glyph cell
+        "glyph_rle_long": (lang_file(make_block(packs=[make_pack([0x10D], b"\x8F", [struct.pack("<IbbBBHxx", 0, 0, 0, 2, 1, 123)])])), "-5", "Hello", "none"),
+        "glyph_paint_over": (lang_file(make_block(packs=[make_pack([0x10D], b"\x41", [struct.pack("<IbbBBHxx", 0, 0, 0, 2, 1, 123)])])), "-5", "Hello", "none"),
+        "glyph_valid_rle": (lang_file(make_block(packs=[make_pack([0x10D], b"\x20", [struct.pack("<IbbBBHxx", 0, 0, 0, 3, 1, 123)])])), "0", "Ciao", "123 32"),
         "pack_cp_unsorted": (lang_file(make_block(packs=[make_pack([0x110, 0x10D], b"\xAB\xCD")])), "-5", "Hello", "none"),
         "ns_wrap": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0x20000000, np=0)), "-5", "Hello", "none"),
         "ns_huge": (lang_file(make_block(entries=[], text=b"", packs=[], ns=0x40000000, np=0)), "-5", "Hello", "none"),
@@ -235,7 +238,7 @@ def test_i18n(tmp):
         ok(r.returncode == 0 and got == (werr, wtr, wglyph), "i18n %-19s -> %s" % (name, got))
         if san_ok and name in ("valid", "valid_np2", "ns_wrap", "entry_oob", "pack_glyph_trunc", "pack_blob_pad_cross",
                                "pack_blob_over_glyph", "pack_blob_underflow_next", "glyph_off_oob", "glyph_off_end",
-                               "glyph_rle_short", "glyph_valid_rle", "pack_cp_unsorted"):
+                               "glyph_rle_short", "glyph_rle_long", "glyph_paint_over", "glyph_valid_rle", "pack_cp_unsorted"):
             rs = run([str(san), str(p)], env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
             ok(rs.returncode == 0, "i18n %-19s no sanitizer error" % name)
     # directory entry larger than the file: short read, clean negative error
@@ -256,9 +259,8 @@ def test_i18n(tmp):
 def test_usbcam(tmp):
     exe = compile_exe(tmp / "host_usbcam", [HERE / "host_usbcam.c"], ["-DUCAM_HOST", "-DCUBE_HOST"])
     r = run([str(exe)])
-    ok(r.returncode == 0 and "PASS usbcam" in r.stdout, "usbcam: arena_ok overflow, pick_slot clamp, sl_flush underflow " + r.stdout.strip())
-    src = (SRC / "usbcam.c").read_text()
-    ok("if (h >= sl_len)" in src, "usbcam.c sl_flush guards h >= sl_len before subtracting")
+    ok(r.returncode == 0 and "PASS usbcam" in r.stdout,
+       "usbcam: arena_ok overflow, pick_slot clamp, sl_flush underflow, lay_post posted-job count " + r.stdout.strip())
 
 
 # ----------------------------------------------------------------------------------------------- 20/21/24 static
@@ -548,6 +550,7 @@ def test_host_bins(tmp):
         ("host_g9ae", [HERE / "host_g9ae.c"], inc + ["-no-pie"] + gc, "PASS g9ae"),
         ("host_sscan", [HERE / "host_sscan.c"], inc + ["-no-pie"] + gc, "PASS sscan"),
         ("host_s9ref", [HERE / "host_s9ref.c"], inc + gc, "PASS s9ref"),
+        ("host_s9fit", [HERE / "host_s9fit.c", SRC / "assets.c"], inc + gc, "PASS s9fit"),
         ("host_gfxfit", [HERE / "host_gfxfit.c"], inc + gc, "PASS gfxfit"),
     ]
     for name, sources, flags, want in bins:

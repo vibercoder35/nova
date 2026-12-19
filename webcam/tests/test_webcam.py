@@ -189,14 +189,17 @@ class TestUsbHelpers(unittest.TestCase):
             def libusb_close(self, h):
                 calls.append(("close", h))
 
-        class U:                                            # no 'iface': claim failed
+        class U:                                            # like LibUsb: iface is None when no interface was claimed
             def __init__(self):
-                self.L, self.h = L(), 99
+                self.L, self.h, self.iface = L(), 99, None
 
             def close(self):
-                calls.append(("u.close", self.h))
+                if self.h:
+                    self.L.libusb_close(self.h)
+                    self.h = None
+                calls.append(("u.close",))
         core._close_libusb(U())
-        self.assertEqual(calls, [("close", 99), ("u.close", None)])
+        self.assertEqual(calls, [("close", 99), ("u.close",)])
 
     def test_interruptible_ring(self):
         class Ring:
@@ -305,6 +308,17 @@ class TestLoopbackDetection(unittest.TestCase):
             plan = core.plan_outputs("linux", loopback=st)
             self.assertIsNone(plan.primary)
             self.assertIn("video", plan.why_no_primary)
+
+    def test_first_writable_device_is_selected_over_a_non_writable_gx80_label(self):
+        with tmpdir() as d:
+            root = self.make_root(d, ["video2", "video10"])
+            caps = {"video2": ("v4l2 loopback", "Dummy video device"), "video10": ("v4l2 loopback", "GX80 Webcam")}
+            st = checks.find_loopback(root, lambda dev: caps[os.path.basename(dev)],
+                                      lambda p, m: os.path.basename(p) != "video10")
+            self.assertEqual(os.path.basename(st.device), "video2")
+            self.assertTrue(st.writable)
+            self.assertEqual(os.path.basename(st.devices[1][0]), "video10")
+            self.assertEqual(core.plan_outputs("linux", loopback=st).device, st.device)
 
     def test_unreadable_loopback_uses_sysfs_and_shows_permission_help(self):
         with tmpdir() as d:
@@ -540,6 +554,88 @@ class TestHudCompositorTiles(unittest.TestCase):
                 self.assertTrue(any(y0 + pre.shape[0] == h for y0, x0, x1, pre, inv in tiles))
                 f = np.zeros((h, w, 3), np.uint8)
                 comp._blend_tiles(f, tiles)                    # must not raise on partial edge tiles
+
+    def test_blend_rounding_keeps_full_scale_and_transparent_pixels(self):
+        import numpy as np
+        from PIL import Image
+        comp = gx80cam.HudCompositor()
+        opaque = np.zeros((32, 32, 4), np.uint8)
+        opaque[:, :, :3] = 255
+        opaque[:, :, 3] = 255
+        comp.set_osd(opaque, (32, 32))
+        # blend space: RGB with simplejpeg, YCbCr with Pillow (white is luma 255 there, not 255 on every channel)
+        want = Image.new('RGB', (1, 1), (255, 255, 255)).convert('RGB' if comp.rgb else 'YCbCr').getpixel((0, 0))
+        f = np.zeros((32, 32, 3), np.uint8)
+        comp._blend_tiles(f, comp.tiles)
+        for c in range(3):                                      # exact /255 rounding: full-scale values stay exact (not -1)
+            self.assertTrue((f[:, :, c] == want[c]).all(), 'channel %d: want %d' % (c, want[c]))
+        half = np.zeros((32, 32, 4), np.uint8)                  # alpha 1 over black: 255 * 1 / 255 = 1
+        half[:, :, :3] = 255
+        half[:, :, 3] = 1
+        comp.set_osd(half, (32, 32))
+        f = np.zeros((32, 32, 3), np.uint8)
+        comp._blend_tiles(f, comp.tiles)
+        self.assertTrue((f == 1).all())
+
+    def test_blend_output_decodes_and_keeps_transparent_areas(self):
+        import numpy as np
+        from PIL import Image
+        src = next(gx80cam.TestSource(64, 48, 1000))
+        osd = np.zeros((48, 64, 4), np.uint8)
+        osd[:24, :32] = (255, 0, 0, 255)                        # opaque red top-left quadrant
+        for rgb in ([False, True] if gx80cam.HudCompositor().sj is not None else [False]):
+            with self.subTest(simplejpeg_rgb=rgb):
+                comp = gx80cam.HudCompositor()
+                comp.rgb = rgb
+                comp.set_osd(osd, (64, 48))
+                out = comp.blend(src.data, (64, 48))
+                im = Image.open(io.BytesIO(out)).convert("RGB")
+                r, g, b = im.getpixel((4, 4))
+                self.assertGreater(r, 200)
+                self.assertLess(g, 70)
+                self.assertLess(b, 70)
+                orig = Image.open(io.BytesIO(src.data)).convert("RGB")
+                for a, c in zip(orig.getpixel((50, 40)), im.getpixel((50, 40))):
+                    self.assertLessEqual(abs(a - c), 4)
+
+
+class TestJpegHelpers(unittest.TestCase):
+    def test_split_skips_garbage_and_app1_thumbnail_eoi(self):
+        from PIL import Image
+        im = Image.new("RGB", (16, 12), (10, 20, 30))
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=80)
+        jpeg = b.getvalue()
+        thumb = jpeg[:12]                                       # tiny JPEG-like payload with SOI..EOI inside APP1
+        payload = b"Exif\x00\x00" + thumb
+        fake = b"\xff\xd8\xff\xe1" + struct.pack(">H", 2 + len(payload)) + payload + jpeg[2:]
+        self.assertEqual(gx80cam.jpeg_dims(fake), (16, 12))
+        buf = bytearray(b"garbage" + fake + jpeg)
+        got = list(gx80cam.split_jpegs(buf))
+        self.assertEqual(len(got), 2)
+        self.assertEqual(got[0], fake)
+        self.assertEqual(got[1], jpeg)
+        self.assertEqual(buf, b"")
+
+    def test_incomplete_jpeg_is_kept_and_junk_is_dropped(self):
+        buf = bytearray(b"\xff\xd8\xff\xda\x00\x02abc")
+        self.assertEqual(list(gx80cam.split_jpegs(buf)), [])
+        self.assertEqual(bytes(buf), b"\xff\xd8\xff\xda\x00\x02abc")   # kept until the rest arrives
+        buf += b"more\xff\xd9"
+        self.assertEqual(list(gx80cam.split_jpegs(buf)), [b"\xff\xd8\xff\xda\x00\x02abcmore\xff\xd9"])
+        buf = bytearray(b"junk without any marker" * 100)
+        self.assertEqual(list(gx80cam.split_jpegs(buf)), [])
+        self.assertLessEqual(len(buf), 1)
+
+    def test_jpeg_dims_edge_cases(self):
+        self.assertIsNone(gx80cam.jpeg_dims(b""))
+        self.assertIsNone(gx80cam.jpeg_dims(b"\xff\xd8"))
+        self.assertIsNone(gx80cam.jpeg_dims(b"\xff\xd8\xff\xda\x00\x02\xff\xd9"))   # SOS before any SOF
+        from PIL import Image
+        im = Image.new("RGB", (33, 17))
+        b = io.BytesIO()
+        im.save(b, "JPEG")
+        self.assertEqual(gx80cam.jpeg_dims(b.getvalue()), (33, 17))
 
 
 class TestTvHudOrderAndSignature(unittest.TestCase):

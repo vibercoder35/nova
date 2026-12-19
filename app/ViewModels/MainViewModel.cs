@@ -39,6 +39,7 @@ public sealed class MainViewModel : Observable
         _mode = m;
         foreach (var n in new[] { nameof(IsWelcome), nameof(IsWorking), nameof(IsScreen), nameof(IsDone), nameof(InProgress), nameof(CanClose), nameof(CanPrimary) }) Raise(n);
         StartCommand.Refresh(); RemoveCommand.Refresh(); DemoCommand.Refresh(); PrimaryCommand.Refresh(); CancelCommand.Refresh();
+        OpenUrlCommand.Refresh();
     }
 
     // ------------------------------------------------------------ the big stages
@@ -114,7 +115,6 @@ public sealed class MainViewModel : Observable
     public bool HasTextInput => _kind is "text" or "word";
     public bool HasOptions => _kind == "choice";
     public bool ShowButtons => _kind != "file" && _kind != "choice";
-    public bool ShowDanger => IsScreen && _lock;
     private string _typed = "";
     public string Typed { get => _typed; set { if (Set(ref _typed, value)) { Raise(nameof(CanPrimary)); PrimaryCommand.Refresh(); } } }
 
@@ -236,13 +236,15 @@ public sealed class MainViewModel : Observable
     // ------------------------------------------------------------ engine events
     internal void Handle(EngineMessage m)
     {
-        if (_closing) return;
+        if (_closing || IsDone) return;
         switch (m.Type)
         {
             case "hello":
                 if (m.Int("protocol", -1) != 1)
                 {
                     _engine.Cancel();
+                    // Stop the incompatible engine too: it must not keep waiting for replies in the background.
+                    _ = Task.Run(() => { try { _engine.Quit(2000); } catch (Exception) { } });
                     Finish(false, "The installer engine is not compatible with this app.", Array.Empty<string>(),
                            new[] { "Download NOVA Installer again so the app and engine come from the same release." }, "");
                 }
@@ -356,9 +358,11 @@ public sealed class MainViewModel : Observable
         IconBrush = new SolidColorBrush(Color.Parse(tint));
         var c = Color.Parse(tint);
         IconBack = new SolidColorBrush(Color.FromArgb(0x26, c.R, c.G, c.B));
-        IconGeometry = Icons.Get(icon);
-        foreach (var nme in new[] { nameof(HasUrl), nameof(IsSelect), nameof(IsFile), nameof(HasTextInput), nameof(HasOptions), nameof(ShowButtons), nameof(CanPrimary), nameof(ShowDanger) }) Raise(nme);
+        // A prompt must still appear even if the icon cannot be built (for example a broken render backend).
+        try { IconGeometry = Icons.Get(icon); } catch (Exception) { IconGeometry = null; }
+        foreach (var nme in new[] { nameof(HasUrl), nameof(IsSelect), nameof(IsFile), nameof(HasTextInput), nameof(HasOptions), nameof(ShowButtons), nameof(CanPrimary) }) Raise(nme);
         PrimaryCommand.Refresh();
+        OpenUrlCommand.Refresh();
         Log("? " + headline + (body.Length > 0 ? " " + body : ""));
         SetMode(Mode.Screen);
         AutoPilot(_kind);
@@ -560,6 +564,7 @@ public sealed class MainViewModel : Observable
         if (_closing) return;
         _closing = true; CloseNote = "";
         StartCommand.Refresh(); RemoveCommand.Refresh(); DemoCommand.Refresh(); PrimaryCommand.Refresh(); CancelCommand.Refresh();
+        OpenUrlCommand.Refresh();
     }
 
     public void ShutDown() { _closing = true; _engine.Quit(); _engine.Dispose(); }

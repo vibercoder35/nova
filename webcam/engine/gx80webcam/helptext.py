@@ -2,6 +2,7 @@
 """User-facing texts: setup guides per OS and friendly explanations of engine errors."""
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 
@@ -56,9 +57,14 @@ def v4l2loopback_help(distro: str = "other", module_loaded: bool = False) -> str
 
 def udev_help() -> str:
     rule = paths.udev_rule()
-    src = str(rule) if rule else "60-gx80-service.rules (in the NOVA Installer folder, engine/udev)"
+    if rule:
+        src, note = str(rule), ""
+    else:                                                 # dev copy without engine/udev: keep the command copyable
+        src = "/path/to/60-gx80-service.rules"
+        note = "The file 60-gx80-service.rules is in the NOVA Installer folder (engine/udev).\n"
     return ("Linux needs a udev rule so that you may use the camera's USB connection (04da:2370) without root.\n"
             "The NOVA Installer offers it the first time you run it (button Allow). To add it by hand:\n"
+            + note +
             "  sudo cp '%s' /etc/udev/rules.d/\n"
             "  sudo udevadm control --reload-rules && sudo udevadm trigger\n"
             "Then unplug and replug the camera." % src)
@@ -98,19 +104,19 @@ def obs_help(platform: str | None = None, have_pyvirtualcam: bool = False, port:
 
 
 def setup_guide(platform: str | None = None, distro: str = "other", loopback_loaded: bool = False,
-                have_pyvirtualcam: bool = False) -> str:
+                have_pyvirtualcam: bool = False, port: int = STREAM_PORT) -> str:
     osn = os_name(platform)
     head = ("GX80 Webcam turns the camera into a webcam. Before you start: the camera runs NOVA, is in\n"
             "recording mode and is connected with its USB cable.\n")
     if osn == "linux":
         body = [v4l2loopback_help(distro, loopback_loaded), "", udev_help(), "",
                 "Without v4l2loopback the picture is still available at %s (OBS Media Source / browser)."
-                % stream_url()]
+                % stream_url(port)]
     elif osn == "windows":
-        body = [zadig_help(), "", obs_help(platform, have_pyvirtualcam)]
+        body = [zadig_help(), "", obs_help(platform, have_pyvirtualcam, port)]
     else:
         body = ["macOS opens the camera's USB connection directly; no driver is needed.", "",
-                obs_help(platform, have_pyvirtualcam)]
+                obs_help(platform, have_pyvirtualcam, port)]
     tail = ["", "Tips: set the camera's video Rec Quality to a 30p or 60p mode (e.g. 4K 30p or FHD 60p) for a steady 30 fps\n"
             "(24p modes run the live view at 24 fps). If the camera refuses the stream: plain live view (not playback or the\n"
             "menus), HDMI cable unplugged."]
@@ -120,7 +126,7 @@ def setup_guide(platform: str | None = None, distro: str = "other", loopback_loa
 # ------------------------------------------------------------------------------------------- engine errors
 @dataclass
 class Problem:
-    kind: str                  # refused | not_found | no_permission | claim | no_libusb | no_nova | no_ack | lost | other
+    kind: str                  # refused | not_found | no_permission | claim | no_libusb | no_nova | no_ack | no_frame | cam_stopped | lost | other
     title: str
     text: str
     offer_res: str | None = None    # a resolution the user could retry with (none since b25: the webcam is 1080p only)
@@ -170,6 +176,40 @@ def explain(exc: BaseException, res: str = "", fallback_res: str | None = None, 
         return Problem("no_ack", "The camera did not respond",
                        "NOVA did not answer the start command. Put the camera in recording mode with live view\n"
                        "on the screen, wait a few seconds and press Start again.")
+    if "the webcam needs nova" in low:
+        return Problem("no_nova", "NOVA on the card is too old",
+                       "This version of NOVA Webcam needs a newer NOVA on the card.\n"
+                       "Update NOVA on the SD card to the current release, then press Start again.")
+    if "no frame for" in low or " frame (state" in low:
+        return Problem("no_frame", "The camera gave no picture",
+                       "The camera is connected, but it did not send a picture. Check that the camera is in recording\n"
+                       "mode with live view on the screen (not playback, a menu or a recording), and unplug HDMI.\n"
+                       "Then press Start again.\nDetails: %s" % msg)
+    if "camera stopped the stream" in low:
+        m = re.search(r"error (-?\d+)", low)
+        code = int(m.group(1)) if m else None
+        hints = {
+            -4: ("The camera is not in recording mode",
+                 "Put the camera in recording mode with live view on the screen, then press Start again."),
+            -5: ("The camera is not in plain live view",
+                 "Close the camera menu or playback view, go back to plain live view in recording mode, then press Start again."),
+            -7: ("The camera stopped sending frames",
+                 "The camera is on, but it sent no frame. Press Start again. If it happens again, reconnect the USB cable."),
+            -8: ("The camera did not switch to HD output",
+                 "The HDMI output did not become HD. Press Start again. If it happens again, unplug HDMI and use plain live view."),
+            -9: ("The HDMI output changed",
+                 "The HDMI output changed or was unplugged during the stream. Plug the cable back in (or leave it\n"
+                 "unplugged), then press Start again."),
+            -10: ("The camera left the webcam mode",
+                  "You opened the camera's menu, playback or changed the mode dial. Close it and press Start again."),
+            -11: ("The camera stopped the stream", "The PC stopped answering the camera. Press Start again."),
+            -12: ("The camera could not keep up",
+                  "Encoding was too slow, so the camera stopped before it could hang. Press Start again."),
+        }
+        if code in hints:
+            return Problem("cam_stopped", hints[code][0], hints[code][1])
+        return Problem("cam_stopped", "The camera stopped the stream",
+                       "The camera stopped the stream (%s).\nPress Start again." % msg)
     if during_stream:
         return Problem("lost", "Connection to the camera lost",
                        "The stream stopped: %s\nCheck the cable and that the camera is still on, then press Start." % msg)

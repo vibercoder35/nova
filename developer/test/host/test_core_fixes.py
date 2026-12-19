@@ -4,6 +4,7 @@ menu activation, wrap buffers, HUD chip locking)."""
 from __future__ import annotations
 
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -178,6 +179,40 @@ def test_wrap(tmp: Path):
        (r.stdout + r.stderr).strip().splitlines()[-1])
 
 
+def test_menu_lut(tmp: Path):
+    """Real menu.c via the simulator sources: Live LUT group jumps and film detail cache refresh."""
+    sys.path.insert(0, str(DEV / "host"))
+    import sim_sources
+    exe = tmp / "host_menu"
+    srcs = [HERE / "host_menu.c"] + [DEV / s for s in sim_sources.SIM_SOURCES if s != "host/sim.c"]
+    cmd = [CC, "-O2", "-w", "-DCUBE_HOST", "-I" + str(SRC), "-I" + str(DEV / "sdk"), "-o", str(exe)] + \
+          [str(s) for s in srcs]
+    r = run(cmd)
+    if r.returncode != 0:
+        ok(False, "menu host test compile failed: " + r.stderr.strip()[-300:]); return
+    work = tmp / "menuwork"
+    (work / "out").mkdir(parents=True)
+    rec_size = 2212
+
+    def rec(name, group, table=None):
+        b = bytearray(rec_size)
+        nb = name.encode()[:19]; b[:len(nb)] = nb; b[20] = group
+        if table is not None:
+            b[24:24 + 2187] = table
+        return bytes(b)
+
+    table = bytes((255 - ((i // 3) * 255) // 728) & 255 for i in range(2187))   # inverted grey ramp
+    recs = [rec("FILL %02d" % i, 9) for i in range(60)]
+    recs[0] = rec("PACK ALPHA", 0); recs[1] = rec("PACK ALPHA 2", 0)
+    recs[2] = rec("PACK BETA", 1); recs[3] = rec("PACK BETA 2", 1)
+    recs[48] = rec("Kodak Portra 400", 8, table); recs[49] = rec("Kodak Portra 400 NC", 8, table)
+    (work / "out" / "NOVALUTS.BIN").write_bytes(b"NLUT" + struct.pack("<HH", len(recs), rec_size) + b"".join(recs))
+    r = run([str(exe)], cwd=str(work), timeout=60)
+    tail = " | ".join(l for l in r.stdout.splitlines() if l.startswith("FAIL")) or (r.stdout + r.stderr).strip()[-160:]
+    ok(r.returncode == 0 and "PASS menu" in r.stdout,
+       "menu: Live LUT group jumps and film detail cache refresh " + tail)
+
+
 def test_hud(tmp: Path):
     exe = build(tmp, "host_hud", [HERE / "host_hud.c"],
                 ["-I" + str(DEV / "sdk"), "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
@@ -190,7 +225,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nova_core_host_") as d:
         tmp = Path(d)
         for fn in (test_theme2, test_g9cam, test_decoders, test_i18n_utf8, test_i18n_retry, test_g9_extra,
-                   test_source_audit_fixes, test_wrap, test_hud):
+                   test_source_audit_fixes, test_wrap, test_hud, test_menu_lut):
             try:
                 fn(tmp)
             except Exception as e:  # noqa: BLE001

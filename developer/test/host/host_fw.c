@@ -160,6 +160,20 @@ int main(void)
     ((volatile u16 *)0x1651dau)[1] = 0x1234u;
     CHECK(key_hook_site_ok() == 0, "key hook site check rejects a changed upper halfword");
 
+    /* warm-restart acceptance only keeps the hook when the site holds NOVA's exact bl to key_tramp */
+    { u8 ours[4], fake[4] = {0x00, 0xf0, 0x00, 0xf8};      /* any bl: hw1 bits 0xf800 == 0xf000, but not to key_tramp */
+      ((volatile u16 *)0x1651dau)[0] = 0xf7ffu; ((volatile u16 *)0x1651dau)[1] = 0xfed2u;
+      CHECK(key_hook_start(1) == 1, "cold start installs the key hook");
+      key_hook_bl(ours);
+      CHECK(same_bytes((const u8 *)0x1651dau, ours, 4), "installed hook holds the bl to key_tramp");
+      CHECK(key_hook_start(0) == 1 && same_bytes((const u8 *)0x1651dau, ours, 4), "warm restart keeps our own hook");
+      copy_bytes((u8 *)0x1651dau, fake, 4);
+      CHECK((p_peek16(KEY_SITE) & 0xf800) == 0xf000 && !same_bytes(fake, ours, 4), "fake hook is a bl other than ours");
+      CHECK(key_hook_start(0) == 0, "warm restart rejects another bl at the key site");
+      ((volatile u16 *)0x1651dau)[0] = 0x1234u;
+      CHECK(key_hook_start(0) == 0, "warm restart rejects a non-bl at the key site");
+      CHECK(key_hook_start(1) == 0, "cold start rejects a foreign key site"); }
+
     /* legacy patch hooks restore only when the site still holds NOVA's generated branch */
     static const u8 IP_ORIG[4] = {0x10, 0xf0, 0xef, 0xfb};
     static const u8 TOUCH_ORIG[4] = {0xed, 0xf1, 0x75, 0xfe};

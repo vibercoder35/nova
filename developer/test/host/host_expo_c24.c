@@ -56,6 +56,23 @@ int main(void)
     CHECK(same(0x006b5c50, PFW[3].orig, 4), "full-height override site 3 restored");
     CHECK(same(0x006ba8d0, PFW[9].orig, 4) && same(PFW[0].addr, PFW[0].orig, PFW[0].n),
           "full-height restore returns owned PFW sites to stock");
+
+    /* Rec Quality must already be 4K 24p (qid 0x28); c24_poll undoes the mode when it changes */
+    seed_all();
+    put_byte(S_BASE + 0x1db, 0x27);
+    CHECK(c24_set(C24_2400_CROP) == -8 && c24_state == C24_OFF && same(PE24[0].addr, PE24[0].orig, PE24[0].n),
+          "c24_set refuses a Rec Quality other than 4K 24p without touching the tables");
+    seed_all();
+    CHECK(c24_set(C24_2400_CROP) == 0 && c24_state == C24_2400_CROP, "c24 mode set for the poll test");
+    put_byte(S_BASE + 0x1db, 0x29);
+    c24_poll();
+    CHECK(c24_state == C24_OFF && c24_reason_get() == 1 && same(PE24[0].addr, PE24[0].orig, PE24[0].n),
+          "c24_poll undoes the mode when Rec Quality leaves 4K 24p");
+    seed_all();
+    CHECK(c24_set(C24_2400_CROP) == 0 && c24_state == C24_2400_CROP, "c24 mode set for the keep test");
+    c24_poll();
+    CHECK(c24_state == C24_2400_CROP && same(PE24[0].addr, PE24[0].val, PE24[0].n),
+          "c24_poll keeps the mode while Rec Quality stays 4K 24p");
     if (!fails) printf("PASS expo_c24\n");
     return fails ? 1 : 0;
 }

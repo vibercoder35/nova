@@ -228,7 +228,7 @@ int cinelike_disable(int fallback)
 static const u8 FN_ORIG[4] = { 0x70, 0xb5, 0x01, 0x24 };
 static void (*volatile fn_handler)(int);
 static volatile u32 fn_on, fn_calls;
-static int fn_slot = -1; static u8 fn_saved_m, fn_saved_u;
+static int fn_slot = -1; static u8 fn_saved_m;
 static int (*volatile fn_extra)(int code);       /* G9P: NOVA Fn A / B codes 0x63 / 0x64 (g9menu.c) */
 
 __attribute__((used, noinline)) int nv_fn_filter(int code)       /* UI task; 1 = consumed */
@@ -298,7 +298,7 @@ int fn_assign(int slot)
     fn_unassign();
     u8 m = p_peek8(FN_MIRROR + (u32)slot), u = p_peek8(FN_U + (u32)slot);
     if (m > 0x67 || u > 0x67) return -2;                        /* not a function code: leave it */
-    fn_saved_m = m; fn_saved_u = u; fn_slot = slot;
+    fn_saved_m = m; fn_slot = slot;
     p_poke8(FN_MIRROR + (u32)slot, NV_FN_CODE);      /* working copy only (the UI reads it); the saved settings area is not touched, so nothing persists */
     return 0;
 }

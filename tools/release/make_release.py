@@ -69,8 +69,6 @@ CARD_FILES = [
     ("NOVALANG.BIN", ["NOVALANG.BIN"], False),
 ]
 
-# Files that NOVA itself creates on the card. They must never be shipped in a release,
-# because unpacking the archive would overwrite the user's settings.
 # Files that NOVA itself creates on the card. A release must never contain them,
 # because unpacking the archive would overwrite the user's settings or state.
 USER_STATE_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|NOVA\d{4}\.BMP|"
@@ -122,8 +120,8 @@ def find_source(build_dirs: list[Path], names: list[str]) -> list[Path]:
     return hits
 
 
-def collect(build_dirs: list[Path], include_luts: bool = False, extras: list[Path] | None = None,
-            warn=print) -> dict[str, Path]:
+def collect(build_dirs: list[Path], include_luts: bool = False,
+            extras: list[Path] | None = None) -> dict[str, Path]:
     """Return {card path (posix): source file}."""
     for d in build_dirs:
         if not d.is_dir():

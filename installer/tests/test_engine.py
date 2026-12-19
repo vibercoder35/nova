@@ -45,10 +45,16 @@ def run_engine(answers, extra_args=(), cancel_at=None, timeout=120):
                     break
             p.stdin.close()
             p.wait(timeout=timeout)
+            err = p.stderr.read()
         finally:
             if p.poll() is None:
                 p.kill()
-        err = p.stderr.read()
+                p.wait()
+            for stream in (p.stdin, p.stdout, p.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         return msgs, bad, p.returncode, err
 
 
@@ -135,10 +141,17 @@ class TestEngineProtocol(unittest.TestCase):
                         break
                 p.stdin.close()
                 p.wait(timeout=120)
+                stderr = p.stderr.read()
             finally:
                 if p.poll() is None:
                     p.kill()
-            self.assertEqual(p.returncode, 0, p.stderr.read())
+                    p.wait()
+                for stream in (p.stdin, p.stdout, p.stderr):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self.assertEqual(p.returncode, 0, stderr)
             self.assertFalse((Path(tmp) / "state").exists(), "demo created state files: " +
                              str(list(Path(tmp).glob("state/**"))))
             self.assertFalse((Path(tmp) / "backups").exists(), "demo created backup files")
@@ -160,16 +173,25 @@ class TestEngineEncoding(unittest.TestCase):
             p = subprocess.Popen(cmd, cwd=str(INSTALLER), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
             raw = []
-            for line in p.stdout:
-                raw.append(line)
-                m = json.loads(line.decode("utf-8"))               # must be valid UTF-8, not cp1252
-                if m["t"] == "prompt":
-                    answer = "primary" if m["kind"] == "screen" else (0 if m["kind"] == "select" else "")
-                    p.stdin.write((json.dumps({"t": "reply", "id": m["id"], "value": answer}) + "\n").encode("utf-8"))
-                    p.stdin.flush()
-                if m["t"] == "working":
-                    break
-            p.kill()
+            try:
+                for line in p.stdout:
+                    raw.append(line)
+                    m = json.loads(line.decode("utf-8"))               # must be valid UTF-8, not cp1252
+                    if m["t"] == "prompt":
+                        answer = "primary" if m["kind"] == "screen" else (0 if m["kind"] == "select" else "")
+                        p.stdin.write((json.dumps({"t": "reply", "id": m["id"], "value": answer}) + "\n").encode("utf-8"))
+                        p.stdin.flush()
+                    if m["t"] == "working":
+                        break
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                for stream in (p.stdin, p.stdout, p.stderr):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             text = b"".join(raw).decode("utf-8")
             self.assertIn("\u2026", text, "the ellipsis must arrive as UTF-8")
             self.assertNotIn(b"\r\n", b"".join(raw), "plain newlines")

@@ -60,15 +60,18 @@ def read_engine_version() -> str:
 def site_dir(eng: Path, key: str) -> Path:
     if key.startswith("win"):
         return eng / "python" / "Lib" / "site-packages"
-    lib = next((eng / "python" / "lib").glob("python3.*"))
+    lib = next((eng / "python" / "lib").glob("python3.*"), None)
+    if lib is None:
+        raise SystemExit(f"engine for {key} has no Python lib folder ({eng / 'python' / 'lib'})")
     return lib / "site-packages"
 
 
 def copy_docs(dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for name, src in DOC_SOURCES.items():
-        if src.is_file():
-            shutil.copy2(src, dest / name)
+        if not src.is_file():
+            raise SystemExit(f"guide file missing: {src}")
+        shutil.copy2(src, dest / name)
 
 
 def check_engine(key: str, eng: Path) -> None:
@@ -78,6 +81,12 @@ def check_engine(key: str, eng: Path) -> None:
     py = bi.engine_python(key, eng)
     if not py.is_file() or py.stat().st_size == 0:
         raise SystemExit(f"engine for {key} is missing its bundled Python interpreter ({py.relative_to(eng)})")
+    site = site_dir(eng, key)
+    mods = ["numpy", "PIL", "simplejpeg"] + ([] if key == "linux-x64" else ["pyvirtualcam"])
+    missing_mods = [m for m in mods if not (site / m / "__init__.py").is_file()]
+    if missing_mods:
+        raise SystemExit(f"engine for {key} is missing Python packages in {site.relative_to(eng)}: "
+                         f"{', '.join(missing_mods)}")
     if key == "linux-x64":                                    # the only target this machine can run
         env = {"PATH": "/usr/bin", "PYTHONDONTWRITEBYTECODE": "1"}
         r = subprocess.run([str(py), "-W", "ignore", "-c",
@@ -103,7 +112,7 @@ def build_engine(key: str, stage: Path) -> Path:
     site = site_dir(eng, key)
     site.mkdir(parents=True, exist_ok=True)
     lock = (ENGINE / "requirements-lock.txt").read_text()
-    if key == "linux-x64":                               # pyvirtualcam has no Linux wheel (Linux uses v4l2loopback)
+    if key == "linux-x64":                               # not needed on Linux (Linux uses v4l2loopback), so leave it out
         lock = re.sub(r"^pyvirtualcam==.*?(?=^\S|\Z)", "", lock, flags=re.S | re.M)
     req = WORK / f"requirements-{key}.txt"
     req.parent.mkdir(parents=True, exist_ok=True)

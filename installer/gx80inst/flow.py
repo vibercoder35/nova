@@ -13,6 +13,7 @@ from typing import Callable, Optional
 
 from . import (EXIT_ABORTED, EXIT_OK, EXIT_REFUSED, EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError, paths)
 from . import card as cardmod
+from .camera import CameraNotFound, CameraSetupError
 from .package import atomic_write_bytes, check_project_key, package_path, verify_package
 from .state import Progress
 from .targets import CameraFacts, Decision, Targets, decide, h, parse_identity
@@ -184,7 +185,7 @@ class Flow:
                            ("Region", d.area_name), ("Battery", "full" if d.battery_ok else "not full")])
         return d
 
-    def _connect_and_check(self, why: str, first: bool = False, screen: Optional[dict] = None) -> Decision:
+    def _connect_and_check(self, first: bool = False, screen: Optional[dict] = None) -> Decision:
         if self._modern() and screen:
             self.ui.screen(**screen)
         else:
@@ -196,16 +197,16 @@ class Flow:
                 self._working("Checking your camera…", "Reading its model, firmware and battery. Nothing is changed.")
                 return self.check()
             except InstallerError as e:
-                if e.code != EXIT_START:
+                if e.code != EXIT_START or isinstance(e, CameraSetupError):
                     raise
                 tries += 1
                 self.ui.say(str(e).split("\n  (detail")[0])
-                if tries == 1 and "not found" in str(e):
+                notfound = isinstance(e, CameraNotFound)
+                if tries == 1 and notfound:
                     self.ui.say(SERVICE_START)
                 if self.dry_run or tries > 5:
                     raise
                 if self._modern():
-                    notfound = "not found" in str(e)
                     r = self.ui.screen(
                         key="notfound", icon="alert", style="warn", headline="We can't reach the camera",
                         text=("The computer does not see the camera." if notfound else
@@ -269,8 +270,8 @@ class Flow:
             self.pending_key_problem = "\n".join(problems)
 
     def build_missing(self, prof: dict, name: str) -> None:
-        """A project package file is missing: build it from Panasonic's official file if this computer can
-        (Linux with the project's tools); otherwise say exactly what is missing."""
+        """A project package file is missing: build it from Panasonic's official file when possible; otherwise
+        say exactly what is missing."""
         from .package import build_package, rebuild_prerequisites
         out = package_path(prof, name)
         if out.is_file():
@@ -373,7 +374,7 @@ class Flow:
         self.phase_names = ["Connect", "Prepare card", "Remove", "Finish"]
         self.steps_total = 4
         self._step("connect and check the camera", phase=0)
-        d = self._connect_and_check("first check", first=True, screen=dict(
+        d = self._connect_and_check(first=True, screen=dict(
             key="connect", icon="usb", headline="Connect your camera",
             actions=["Plug the USB cable into the camera and straight into this computer (not into a hub).",
                      "Turn the mode dial to P.", "Switch the camera on."],
@@ -416,7 +417,7 @@ class Flow:
         if not self._modern():
             self.ui.say("Put the card in the camera. Take the battery out, wait 10 seconds, put it back (a FULLY "
                         "CHARGED battery).")
-        d = self._connect_and_check("pre-update check", screen=dict(
+        d = self._connect_and_check(screen=dict(
             key="uninstall-prepare", icon="battery", headline="Get the camera ready",
             text="The card is ready. Now it goes back in the camera.",
             actions=["Take the SD card out of the computer (the installer has already ejected it safely)."
@@ -466,7 +467,7 @@ class Flow:
         if (self.dry_run or self.demo) and hasattr(self.cam, "simulate_flash"):
             self.cam.simulate_flash("stock")
         self._step("check the camera", phase=3)
-        d = self._connect_and_check("post-update check", screen=dict(
+        d = self._connect_and_check(screen=dict(
             key="uninstall-after", icon="usb", headline="Reconnect the camera",
             text="This checks that Panasonic's firmware is back.",
             actions=["Plug the USB cable back in.",
@@ -501,7 +502,7 @@ class Flow:
 
         self.steps_total = 0
         self._step("connect and check the camera", phase=0)
-        d = self._connect_and_check("first check", first=True, screen=dict(
+        d = self._connect_and_check(first=True, screen=dict(
             key="connect", icon="usb", headline="Connect your camera",
             actions=["Plug the USB cable into the camera and straight into this computer (not into a hub).",
                      "Turn the mode dial to P.", "Switch the camera on."],
@@ -525,8 +526,8 @@ class Flow:
                 self.loader_repair = True
         else:
             route = self.route(prof)
-            self.preflight(prof, route)
             todo = self.remaining(prof, route, d.state)
+            self.preflight(prof, todo)              # only what is still to do (a resume skips done steps)
         # steps: check, backup, 2 per flash (card + update), final check, card clean-up, region note
         self.steps_total = 1 + 1 + 2 * len(todo) + 3
         self.phase_names = (["Connect", "Back up"] + (["Update"] if len(todo) == 1 else
@@ -557,7 +558,7 @@ class Flow:
                                if card_out and not self.card_ejected else
                                "Put the card back in the camera. " if card_out else "Leave the card in. ")
                             + "Switch the camera on.")
-            d = self._connect_and_check("cold-start check", screen=dict(
+            d = self._connect_and_check(screen=dict(
                 key="final", icon="power", headline="One last restart",
                 text="This checks that everything is in place after a cold start.",
                 actions=["Switch the camera off."]
@@ -930,7 +931,7 @@ class Flow:
         if not self._modern():
             self.ui.say("Put the card in the camera. Take the battery out, wait 10 seconds, put it back (a FULLY "
                         "CHARGED battery).")
-        d = self._connect_and_check("pre-update check", screen=dict(
+        d = self._connect_and_check(screen=dict(
             key=f"prepare-{i}", icon="battery", headline="Get the camera ready",
             text="The card is ready. Now it goes back in the camera.",
             actions=["Take the SD card out of the computer (the installer has already ejected it safely)."
@@ -1037,7 +1038,7 @@ class Flow:
         if not self._modern():
             self.ui.say("Do not press PLAYBACK now (the camera would offer the update again; if it does, choose No). "
                         "If the computer shows a USB error, unplug the cable and plug it in again.")
-        d = self._connect_and_check("post-update check", screen=dict(
+        d = self._connect_and_check(screen=dict(
             key=f"after-{i}", icon="usb", headline="Reconnect the camera",
             text="Almost there. This checks that the update worked.",
             actions=["Leave the USB cable plugged in." if need_key else "Plug the USB cable back in.",

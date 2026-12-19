@@ -414,7 +414,7 @@ static void lay_post(int from_cb)                  /* from_cb: 0 = NOVA poll, 1 
     u32 bo = (H->exp & 32u) ? 0u : p_peek32(tv + 0x20 + 0x2c);
     if (bo && (bo < 0x01000000u || bo >= 0x05000000u || (bo & 3u))) bo = 0;       /* not a plausible object: no reference */
     if (p_call(UCAM_FW_ENC_JOB | 1u, lay_desc[7], (u32)lay_desc, bo, copy_first ? 0u : 1u) != 0) lay_posted--;   /* pool full: retry later */
-    H->st_posted = bo;                             /* diag: buffer object of the last job */
+    H->st_posted = lay_posted;                     /* diag: jobs posted so far */
 }
 static int lay_start(u32 code, u32 b, u32 user_budget)
 {

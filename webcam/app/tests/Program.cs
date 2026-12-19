@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,8 +36,13 @@ internal static class Program
         public bool StopStreamResult { get; set; } = true;
         public int Starts, StartStreams, StopStreams, Helps, Envs, Quits, Disposes;
         public int QuitDelayMs;
+        public bool StartThrows { get; set; }
         public override bool Running => IsRunning;
-        public override void Start() => Starts++;
+        public override void Start()
+        {
+            Starts++;
+            if (StartThrows) throw new FileNotFoundException("The webcam engine was not found next to the application.");
+        }
         public override bool StartStream(string res, bool test, bool hud) { StartStreams++; return StartStreamResult; }
         public override bool StopStream() { StopStreams++; return StopStreamResult; }
         public override bool RequestHelp() { Helps++; return true; }
@@ -295,6 +301,136 @@ internal static class Program
                 }
             }
             finally { try { File.Delete(pidFile); } catch { } }
+        }
+
+        // A slow start that finishes after the watchdog fired clears the stale not-responding error.
+        var fakeSlow = new FakeEngine { IsRunning = true };
+        var vmSlow = new MainViewModel(fakeSlow, startEngine: false);
+        vmSlow.StartStopCommand.Execute(null);
+        vmSlow.CheckStartStopTimeout(vmSlow.OperationToken);
+        Check(vmSlow.Idle && vmSlow.HasProblem, "start watchdog shows a problem while idle");
+        vmSlow.OnMessage(Msg("started", "{\"t\":\"started\",\"outputs\":[\"http\"]}"));
+        Check(!vmSlow.HasProblem && vmSlow.Status.StartsWith("Live", StringComparison.Ordinal),
+              "started clears a stale watchdog problem");
+
+        // Dismiss is only allowed while the engine is usable, so unrecoverable errors stay visible.
+        var fakeDismiss = new FakeEngine { IsRunning = false };
+        var vmDismissOff = new MainViewModel(fakeDismiss, startEngine: false);
+        Check(!vmDismissOff.CanDismiss && !vmDismissOff.DismissProblemCommand.CanExecute(null),
+              "Dismiss is disabled when the engine is not running");
+        vmDismissOff.OnMessage(Msg("error", "{\"t\":\"error\",\"title\":\"Engine gone\",\"text\":\"Restart\"}"));
+        vmDismissOff.DismissProblemCommand.Execute(null);
+        Check(vmDismissOff.ProblemTitle == "Engine gone", "dismissing without a live engine keeps the problem");
+        fakeDismiss.IsRunning = true;
+        var vmDismissOn = new MainViewModel(fakeDismiss, startEngine: false);
+        Check(vmDismissOn.CanDismiss && vmDismissOn.DismissProblemCommand.CanExecute(null),
+              "Dismiss is enabled while the engine is running");
+        vmDismissOn.OnMessage(Msg("hello", "{\"t\":\"hello\",\"protocol\":2}"));
+        Check(!vmDismissOn.CanDismiss && !vmDismissOn.DismissProblemCommand.CanExecute(null),
+              "Dismiss is disabled after a protocol mismatch");
+
+        // A missing engine at startup leaves a problem the user cannot dismiss.
+        var fakeNotFound = new FakeEngine { StartThrows = true };
+        var vmNotFound = new MainViewModel(fakeNotFound, startEngine: true);
+        Check(vmNotFound.Status == "Not running" && vmNotFound.ProblemTitle.Contains("not found", StringComparison.Ordinal) &&
+              !vmNotFound.CanDismiss && !vmNotFound.DismissProblemCommand.CanExecute(null),
+              "a missing engine shows a non-dismissible problem");
+
+        // A refused Start sends warn then stopped: return to idle and keep the warning visible.
+        var fakeRefused = new FakeEngine { IsRunning = true };
+        var vmRefused = new MainViewModel(fakeRefused, startEngine: false);
+        vmRefused.StartStopCommand.Execute(null);
+        vmRefused.OnMessage(Msg("warn", "{\"t\":\"warn\",\"text\":\"the previous stream is still stopping\"}"));
+        vmRefused.OnMessage(Msg("stopped", "{\"t\":\"stopped\"}"));
+        Check(vmRefused.Idle && vmRefused.Status == "Stopped" && !vmRefused.HasProblem &&
+              vmRefused.Warn.Contains("still stopping", StringComparison.Ordinal) && fakeRefused.Envs == 1,
+              "refused Start returns to idle with the warning visible");
+
+        // The readout badge only shows when there is a readout to show.
+        var fakeReadout = new FakeEngine { IsRunning = true };
+        var vmReadout = new MainViewModel(fakeReadout, startEngine: false);
+        Check(!vmReadout.HasReadout, "readout badge is hidden before the first stats message");
+        vmReadout.OnMessage(Msg("stats", "{\"t\":\"stats\",\"w\":1920,\"h\":1080,\"fps\":30}"));
+        Check(vmReadout.HasReadout, "readout badge shows after a stats message");
+        vmReadout.OnMessage(Msg("stopped", "{\"t\":\"stopped\"}"));
+        Check(!vmReadout.HasReadout, "readout badge hides again when the stream stops");
+
+        // Empty GX80_ENGINE_DIR means "unset"; a custom value is used as the engine folder.
+        var oldCmd = Environment.GetEnvironmentVariable("GX80_ENGINE_CMD");
+        var oldDir = Environment.GetEnvironmentVariable("GX80_ENGINE_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("GX80_ENGINE_CMD", "python3");
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", "");
+            Check(EngineClient.Locate().workDir == Directory.GetCurrentDirectory(),
+                  "webcam empty GX80_ENGINE_DIR falls back to the current directory");
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", "   ");
+            Check(EngineClient.Locate().workDir == Directory.GetCurrentDirectory(),
+                  "webcam blank GX80_ENGINE_DIR falls back to the current directory");
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", "/tmp/custom-engine-dir");
+            Check(EngineClient.Locate().workDir == "/tmp/custom-engine-dir",
+                  "webcam GX80_ENGINE_DIR is used for the engine command");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GX80_ENGINE_CMD", oldCmd);
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", oldDir);
+        }
+
+        // Engine discovery: bundled engine, macOS Resources engine, development tree and nothing.
+        var layoutRoot = Path.Combine(Path.GetTempPath(), "nova-webcam-layout-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var pyRel = OperatingSystem.IsWindows() ? Path.Combine("python", "python.exe") : Path.Combine("python", "bin", "python3");
+            var baseDir = Path.Combine(layoutRoot, "app");
+            var bundledPy = Path.Combine(baseDir, "engine", pyRel);
+            Directory.CreateDirectory(Path.GetDirectoryName(bundledPy)!);
+            File.WriteAllText(bundledPy, "");
+            Directory.CreateDirectory(Path.Combine(baseDir, "engine", "gx80webcam"));
+            var bundled = EngineClient.LocateFrom(baseDir);
+            Check(bundled.HasValue && bundled.Value.file == bundledPy && bundled.Value.workDir == Path.Combine(baseDir, "engine") &&
+                  bundled.Value.args.SequenceEqual(new[] { "-W", "ignore", "-m", "gx80webcam", "engine" }),
+                  "webcam LocateFrom finds the bundled engine");
+            var macOsDir = Path.Combine(layoutRoot, "Contents", "MacOS");
+            Directory.CreateDirectory(macOsDir);
+            var resPy = Path.Combine(layoutRoot, "Contents", "Resources", "engine", pyRel);
+            Directory.CreateDirectory(Path.GetDirectoryName(resPy)!);
+            File.WriteAllText(resPy, "");
+            Directory.CreateDirectory(Path.Combine(layoutRoot, "Contents", "Resources", "engine", "gx80webcam"));
+            var mac = EngineClient.LocateFrom(macOsDir);
+            Check(mac.HasValue && mac.Value.file == resPy && mac.Value.workDir == Path.Combine(layoutRoot, "Contents", "Resources", "engine"),
+                  "webcam LocateFrom finds the macOS Resources engine");
+            var repo = Path.Combine(layoutRoot, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, "webcam", "engine", "gx80webcam"));
+            File.WriteAllText(Path.Combine(repo, "webcam", "engine", "gx80webcam", "__main__.py"), "");
+            var devBase = Path.Combine(repo, "webcam", "app", "bin", "Release", "net8.0");
+            Directory.CreateDirectory(devBase);
+            var dev = EngineClient.LocateFrom(devBase);
+            Check(dev.HasValue && dev.Value.workDir == Path.Combine(repo, "webcam", "engine") &&
+                  dev.Value.args.SequenceEqual(new[] { "-W", "ignore", "-m", "gx80webcam", "engine" }),
+                  "webcam LocateFrom finds the development tree");
+            Check(!EngineClient.LocateFrom(Path.Combine(layoutRoot, "empty")).HasValue,
+                  "webcam LocateFrom returns null without an engine");
+        }
+        finally { try { Directory.Delete(layoutRoot, true); } catch { } }
+
+        // Start refuses a second live engine process.
+        if (!OperatingSystem.IsWindows())
+        {
+            var liveInfo = new ProcessStartInfo("/bin/sh")
+            {
+                UseShellExecute = false, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            liveInfo.ArgumentList.Add("-c"); liveInfo.ArgumentList.Add("sleep 30");
+            using var live = Process.Start(liveInfo)!;
+            using var busyEngine = new EngineClient();
+            typeof(EngineClient).GetField("_proc", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(busyEngine, live);
+            var threw = false;
+            try { busyEngine.Start(); }
+            catch (InvalidOperationException) { threw = true; }
+            Check(threw && busyEngine.Running, "webcam EngineClient.Start refuses a second live engine");
+            busyEngine.Quit(250);
         }
 
         Console.WriteLine(_failed == 0 ? "ALL PASS" : _failed + " FAILED");

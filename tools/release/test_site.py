@@ -206,5 +206,80 @@ class TestDocs(unittest.TestCase):
             self.assertNotIn("Download v1.0.0", text, name)
 
 
+class TestMarkdownDocs(unittest.TestCase):
+    DOC_FILES = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md")),
+                 *sorted((REPO / "developer").glob("*.md")), *sorted((REPO / "tools" / "release").glob("*.md"))]
+
+    @staticmethod
+    def _strip_code(text: str) -> str:
+        out, fence = [], None
+        for line in text.splitlines():
+            s = line.lstrip()
+            m = re.match(r"(`{3,}|~{3,})", s)
+            if m:
+                if fence is None:
+                    fence = m.group(1)
+                elif s.startswith(fence):
+                    fence = None
+                out.append("")
+                continue
+            out.append("" if fence is not None else line)
+        return "\n".join(out)
+
+    @staticmethod
+    def _slugs(text: str) -> set[str]:
+        slugs, seen = set(), {}
+        for line in text.splitlines():
+            m = re.match(r"^ {0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
+            if m:
+                title = m.group(1)
+                title = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", title)
+                title = re.sub(r"`([^`]*)`", r"\1", title)
+                title = re.sub(r"<[^>]+>", "", title)
+                slug = re.sub(r"[^\w\s-]", "", title.lower())
+                slug = re.sub(r"\s", "-", slug)
+                n = seen.get(slug, 0)
+                seen[slug] = n + 1
+                slugs.add(slug if n == 0 else f"{slug}-{n}")
+            for a in re.findall(r"<a\s+[^>]*(?:name|id)=\"([^\"]+)\"", line):
+                slugs.add(a)
+        return slugs
+
+    def test_relative_links_images_and_anchors_resolve(self):
+        slug_cache: dict[Path, set[str]] = {}
+        checked = 0
+
+        def anchors(path: Path) -> set[str]:
+            if path not in slug_cache:
+                slug_cache[path] = self._slugs(self._strip_code(path.read_text(encoding="utf-8")))
+            return slug_cache[path]
+
+        for md in self.DOC_FILES:
+            text = self._strip_code(md.read_text(encoding="utf-8"))
+            targets = [m.group(1) for m in re.finditer(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", text)]
+            targets += [m.group(1) for m in re.finditer(r"\b(?:src|href)=\"([^\"]+)\"", text)]
+            for m in re.finditer(r"\bsrcset=\"([^\"]+)\"", text):
+                targets += [part.strip().split(" ")[0] for part in m.group(1).split(",") if part.strip()]
+            for url in targets:
+                url = url.strip("<>")
+                if not url or url.startswith(("http://", "https://", "mailto:", "data:", "tel:")):
+                    continue
+                rel = md.relative_to(REPO)
+                checked += 1
+                with self.subTest(file=str(rel), url=url):
+                    path_part, _, frag = url.partition("#")
+                    path_part = path_part.split("?", 1)[0]
+                    target = md if not path_part else (md.parent / path_part).resolve()
+                    self.assertTrue(target.exists(), f"{rel}: missing target {url}")
+                    if not frag or not target.is_file():
+                        continue
+                    if target.suffix.lower() == ".md":
+                        self.assertIn(frag, anchors(target), f"{rel}: missing anchor #{frag} in {target.name}")
+                    elif target.suffix.lower() == ".html":
+                        ids = set(re.findall(r"\bid=\"([^\"]+)\"", target.read_text(encoding="utf-8")))
+                        self.assertIn(frag, ids, f"{rel}: missing anchor #{frag} in {target.name}")
+        self.assertGreater(checked, 50, "the Markdown link checker found unexpectedly few links")
+
+
 if __name__ == "__main__":
     unittest.main()

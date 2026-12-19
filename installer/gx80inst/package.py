@@ -1,5 +1,5 @@
-"""The firmware package: locate the file the owner's camera runs, verify it, and (maintainer, Linux) rebuild it
-offline with the existing gx80_rebuild.py + gx80_sign.py and confirm the rebuild is bit-identical."""
+"""The firmware package: locate the file the owner's camera runs, verify it, and rebuild it offline in-process
+(gx80inst.aes5 + gx80inst.rebuild), sign it with the existing gx80_sign.py and confirm the rebuild is bit-identical."""
 from __future__ import annotations
 
 import hashlib
@@ -295,13 +295,9 @@ def official_missing_text(prof: dict) -> str:
 
 
 def rebuild_prerequisites() -> list[str]:
-    """What gx80_rebuild.py needs (hard-coded in that script): the AES-5 codec binary and the reference
-    project's record parser. Returns a list of missing items (empty = ready).
-
-    The rebuild is now done in-process by the cross-platform modules shipped with the installer (gx80inst.aes5 +
-    gx80inst.rebuild), so there is no Linux/C-binary/external-repo requirement any more. The only things a build
-    needs are the official Panasonic file and the project key; those are reported separately, with their own
-    download/where-to-put-it messages (find_official, check_project_key)."""
+    """Kept for callers and tests: the rebuild runs in-process with the modules shipped in the installer, so no
+    extra tool is needed. Returns the missing items (always empty). The official Panasonic file and the project key
+    are checked separately, with their own messages (find_official, check_project_key)."""
     return []
 
 
@@ -314,12 +310,21 @@ def recipe_patches(t: Targets, prof: dict, name: str) -> dict:
         if step["kind"] == "pubkey":
             comp.append((h(step["offset"]), bytes.fromhex(t.public_key_le)))
         elif step["kind"] == "loader_json":
-            j = json.loads((paths.repo_root() / step["path"]).read_text())
-            base = h(step["link_base"])
-            comp.append((j["blob_addr"] - base, bytes.fromhex(j["blob"])))
-            for hk in j["hooks"]:
-                addr = h(hk["addr"]) if isinstance(hk["addr"], str) else hk["addr"]
-                comp.append((addr - base, bytes.fromhex(hk["new"])))
+            p = paths.repo_root() / step["path"]
+            try:
+                j = json.loads(p.read_text())
+            except (OSError, ValueError) as e:
+                raise InstallerError(f"the loader description {p} cannot be read ({e}). Fix: download the complete "
+                                     "installer again.", EXIT_START) from None
+            try:
+                base = h(step["link_base"])
+                comp.append((j["blob_addr"] - base, bytes.fromhex(j["blob"])))
+                for hk in j["hooks"]:
+                    addr = h(hk["addr"]) if isinstance(hk["addr"], str) else hk["addr"]
+                    comp.append((addr - base, bytes.fromhex(hk["new"])))
+            except (KeyError, TypeError, ValueError) as e:
+                raise InstallerError(f"the loader description {p} is invalid ({e!r}). Fix: download the complete "
+                                     "installer again.", EXIT_START) from None
         else:
             raise InstallerError(f"unknown recipe step {step['kind']!r}")
     return out
@@ -381,13 +386,32 @@ def build_package(t: Targets, prof: dict, name: str, out: Path, runner, ui, offi
         return None
     if not aes5.selftest():
         raise InstallerError("the built-in AES codec failed its self-test; refusing to build a package", EXIT_VERIFY)
-    firmware = off.read_bytes()
+    try:
+        firmware = off.read_bytes()
+    except OSError as e:
+        raise InstallerError(f"the official Panasonic firmware file {off} cannot be read ({e}). Fix: download it "
+                             "again from Panasonic's support site.", EXIT_START) from None
     patches = recipe_patches(t, prof, name)
-    rebuilt = bytearray(rebuildmod.rebuild(firmware, patches, progress=lambda c: ui.say(f"  patched {c}")))
+    try:
+        rebuilt = bytearray(rebuildmod.rebuild(firmware, patches, progress=lambda c: ui.say(f"  patched {c}")))
+    except (ValueError, KeyError, TypeError) as e:
+        raise InstallerError(f"the project package '{name}' could not be rebuilt from {off.name} ({e}). Fix: "
+                             "download the complete installer again (or check the official file).",
+                             EXIT_START) from None
     bump_header(prof, rebuilt)
-    signed = _sign_in_process(t, kp, bytes(rebuilt))
-    atomic_write_bytes(out, signed)
-    return sha_file(out)
+    try:
+        signed = _sign_in_process(t, kp, bytes(rebuilt))
+    except InstallerError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise InstallerError(f"the project key {kp} could not sign the package ({e}). Fix: download the complete "
+                             "installer again.", EXIT_START) from None
+    try:
+        atomic_write_bytes(out, signed)
+        return sha_file(out)
+    except OSError as e:
+        raise InstallerError(f"the built package {out} could not be written ({e}). Fix: check that the folder is "
+                             "writable and has free space, then try again.", EXIT_WRITE) from None
 
 
 def _sign_in_process(t: Targets, key_path: Path, data: bytes) -> bytes:

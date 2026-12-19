@@ -33,6 +33,7 @@ extern int menu_smooth;                                  /* kept for compatibili
 extern int menu_touch_on;                                /* touch pass: Interface > Touch control (1 by default); the touch hook itself stays installed (cfg.touch) */
 void menu_set_touch_mode(int on);                        /* touch pass: the simulator shows a screen as after a touch (no key hints) */
 int menu_test_screen(void); int menu_test_sel(void); int menu_test_select(const char *label); int menu_test_row_y(int i);
+int menu_test_curve_y(int i); u32 menu_test_patch(int i);
 /* S9: added for the S9-style menu (s9menu.c) */
 const page *const *menu_pages(int *n);                   /* the pages.c tabs given to menu_init */
 void menu_delegate(int what, const page *pg, void (*ret)(int closed));   /* open a NOVA screen for the S9 menu: 0 film shelf, 1 Real Time LUT, 2 page pg; ret(0) on back, ret(1) when closed */

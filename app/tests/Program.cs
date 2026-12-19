@@ -41,12 +41,13 @@ internal static class Program
         public override bool Running => IsRunning;
         public int StartCalls, CancelCalls, ReplyCalls, QuitCalls, DisposeCalls;
         public int QuitDelayMs;
+        public readonly List<(string id, object? value)> Replies = new();
         public override void Start(bool demo, string? nova = null, string? mode = null)
         {
             StartCalls++;
             IsRunning = true;
         }
-        public override void Reply(string id, object? value) => ReplyCalls++;
+        public override void Reply(string id, object? value) { ReplyCalls++; Replies.Add((id, value)); }
         public override void Cancel() => CancelCalls++;
         public override void Quit(int waitMs = 5000) { QuitCalls++; if (QuitDelayMs > 0) Thread.Sleep(QuitDelayMs); }
         public override void Dispose() => DisposeCalls++;
@@ -320,6 +321,126 @@ internal static class Program
             }
             finally { try { File.Delete(pidFile); } catch { } }
         }
+
+        // File prompt: the URL button follows the prompt URL and wakes up when the URL arrives.
+        var vmFile = new MainViewModel(new FakeEngine());
+        var urlEvents = 0;
+        vmFile.OpenUrlCommand.CanExecuteChanged += (_, _) => urlEvents++;
+        vmFile.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p1\",\"kind\":\"file\",\"text\":\"Choose the Panasonic firmware file\",\"hint\":\"GX80_V13.zip\",\"url\":\"https://panasonic.example/support\"}"));
+        Check(vmFile.IsFile && vmFile.HasUrl && vmFile.OpenUrlCommand.CanExecute(null) && urlEvents > 0,
+              "file prompt with a URL enables the Open Panasonic page command");
+        var vmBadUrl = new MainViewModel(new FakeEngine());
+        vmBadUrl.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p1\",\"kind\":\"file\",\"text\":\"Choose\",\"hint\":\"x\",\"url\":\"file:///etc/passwd\"}"));
+        Check(vmBadUrl.IsFile && !vmBadUrl.HasUrl && !vmBadUrl.OpenUrlCommand.CanExecute(null),
+              "file prompt with an unsafe URL hides and disables the Open Panasonic page command");
+
+        // Screen prompt: a confirmation checkbox gates the primary button; lock blocks closing.
+        var vmScreen = new MainViewModel(new FakeEngine());
+        vmScreen.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p2\",\"kind\":\"screen\",\"key\":\"confirm\",\"headline\":\"Ready\",\"body\":\"Check it\",\"actions\":[\"One\"],\"icon\":\"info\",\"button\":\"Begin\",\"secondary\":\"Back\",\"style\":\"normal\",\"checkbox\":\"I understand\",\"lock\":false}"));
+        Check(vmScreen.IsScreen && vmScreen.HasCheckbox && vmScreen.Actions.Count == 1 && !vmScreen.PrimaryCommand.CanExecute(null) && vmScreen.CanClose,
+              "screen checkbox keeps the primary button disabled until checked");
+        vmScreen.Checked = true;
+        Check(vmScreen.PrimaryCommand.CanExecute(null), "checking the screen checkbox enables the primary button");
+        var vmLock = new MainViewModel(new FakeEngine());
+        vmLock.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p3\",\"kind\":\"screen\",\"key\":\"write\",\"headline\":\"Writing\",\"body\":\"Do not touch\",\"actions\":[],\"icon\":\"chip\",\"button\":\"Continue\",\"secondary\":\"\",\"style\":\"danger\",\"checkbox\":\"\",\"lock\":true}"));
+        Check(vmLock.IsScreen && vmLock.IsDanger && !vmLock.CanClose, "locked screen blocks closing the window");
+        vmLock.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p4\",\"kind\":\"screen\",\"key\":\"ask\",\"headline\":\"Ask\",\"body\":\"\",\"actions\":[],\"icon\":\"info\",\"button\":\"Continue\",\"secondary\":\"\",\"style\":\"normal\",\"checkbox\":\"\",\"lock\":false}"));
+        Check(vmLock.CanClose, "an unlocked screen allows closing the window");
+
+        // Select prompt: nothing is preselected; the chosen index and the refresh action are sent back.
+        var fakeSelect = new FakeEngine();
+        var vmSelect = new MainViewModel(fakeSelect);
+        vmSelect.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p5\",\"kind\":\"select\",\"key\":\"card\",\"headline\":\"Choose your SD card\",\"body\":\"\",\"options\":[\"Card A\",\"Card B\"],\"icon\":\"card\",\"button\":\"Continue\",\"secondary\":\"Refresh\"}"));
+        Check(vmSelect.IsSelect && vmSelect.Choices.Count == 2 && vmSelect.SelectedChoice == -1 && !vmSelect.PrimaryCommand.CanExecute(null),
+              "select prompt starts with nothing selected");
+        vmSelect.SelectedChoice = 1;
+        Check(vmSelect.PrimaryCommand.CanExecute(null), "select prompt enables Continue after a choice");
+        vmSelect.PrimaryCommand.Execute(null);
+        Check(fakeSelect.Replies.Count == 1 && fakeSelect.Replies[0].id == "p5" && Convert.ToInt32(fakeSelect.Replies[0].value) == 1,
+              "select prompt answers with the chosen index");
+        vmSelect.Handle(Msg("prompt", "{\"t\":\"prompt\",\"id\":\"p6\",\"kind\":\"select\",\"key\":\"card\",\"headline\":\"Choose your SD card\",\"body\":\"\",\"options\":[\"Card A\"],\"icon\":\"card\",\"button\":\"Continue\",\"secondary\":\"Refresh\"}"));
+        vmSelect.SecondaryCommand.Execute(null);
+        Check(fakeSelect.Replies.Count == 2 && fakeSelect.Replies[1].id == "p6" && Equals(fakeSelect.Replies[1].value, "refresh"),
+              "select secondary button asks the engine to refresh");
+
+        // A later done message must not replace the protocol mismatch result, and the incompatible engine is stopped.
+        var fakeDone = new FakeEngine();
+        var vmDone = new MainViewModel(fakeDone);
+        vmDone.Handle(Msg("hello", "{\"t\":\"hello\",\"protocol\":2}"));
+        var mismatchResult = vmDone.Result;
+        vmDone.Handle(Msg("done", "{\"t\":\"done\",\"code\":0,\"result\":\"DONE.\",\"next\":[],\"help\":[],\"log\":\"\"}"));
+        Check(vmDone.IsDone && !vmDone.Success && vmDone.Result == mismatchResult && vmDone.Result.Contains("not compatible", StringComparison.Ordinal),
+              "done after a protocol mismatch does not replace the result");
+        var stoppedIncompatible = false;
+        for (var i = 0; i < 200 && !stoppedIncompatible; i++)
+        {
+            stoppedIncompatible = fakeDone.QuitCalls >= 1;
+            if (!stoppedIncompatible) Thread.Sleep(10);
+        }
+        Check(fakeDone.CancelCalls == 1 && stoppedIncompatible, "protocol mismatch cancels and stops the incompatible engine");
+
+        // Empty engine environment variables mean "unset".
+        Check(EngineClient.ShouldSetDataDir(null, true) && EngineClient.ShouldSetDataDir("", true) &&
+              !EngineClient.ShouldSetDataDir("/data", true) && !EngineClient.ShouldSetDataDir(null, false) &&
+              !EngineClient.ShouldSetDataDir("   ", true), "GX80_DATADIR is only defaulted when it is empty");
+        var oldCmd = Environment.GetEnvironmentVariable("GX80_ENGINE_CMD");
+        var oldDir = Environment.GetEnvironmentVariable("GX80_ENGINE_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("GX80_ENGINE_CMD", "python3");
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", "");
+            Check(EngineClient.Locate(false, null, null).workDir == Directory.GetCurrentDirectory(),
+                  "empty GX80_ENGINE_DIR falls back to the current directory");
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", "   ");
+            Check(EngineClient.Locate(false, null, null).workDir == Directory.GetCurrentDirectory(),
+                  "blank GX80_ENGINE_DIR falls back to the current directory");
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", "/tmp/custom-engine-dir");
+            Check(EngineClient.Locate(false, null, null).workDir == "/tmp/custom-engine-dir",
+                  "GX80_ENGINE_DIR is used for the engine command");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GX80_ENGINE_CMD", oldCmd);
+            Environment.SetEnvironmentVariable("GX80_ENGINE_DIR", oldDir);
+        }
+
+        // Engine discovery: bundled engine, macOS Resources engine, development tree and nothing.
+        var layoutRoot = Path.Combine(Path.GetTempPath(), "nova-inst-layout-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var extra = new List<string> { "engine" };
+            var pyRel = OperatingSystem.IsWindows() ? Path.Combine("python", "python.exe") : Path.Combine("python", "bin", "python3");
+            var baseDir = Path.Combine(layoutRoot, "app");
+            var bundledPy = Path.Combine(baseDir, "engine", pyRel);
+            Directory.CreateDirectory(Path.GetDirectoryName(bundledPy)!);
+            File.WriteAllText(bundledPy, "");
+            Directory.CreateDirectory(Path.Combine(baseDir, "engine", "gx80inst"));
+            var bundled = EngineClient.LocateFrom(baseDir, extra);
+            Check(bundled.HasValue && bundled.Value.file == bundledPy && bundled.Value.workDir == Path.Combine(baseDir, "engine") &&
+                  bundled.Value.args.SequenceEqual(new[] { "-W", "ignore", "-m", "gx80inst", "engine" }),
+                  "installer LocateFrom finds the bundled engine");
+            var macOsDir = Path.Combine(layoutRoot, "Contents", "MacOS");
+            Directory.CreateDirectory(macOsDir);
+            var resPy = Path.Combine(layoutRoot, "Contents", "Resources", "engine", pyRel);
+            Directory.CreateDirectory(Path.GetDirectoryName(resPy)!);
+            File.WriteAllText(resPy, "");
+            Directory.CreateDirectory(Path.Combine(layoutRoot, "Contents", "Resources", "engine", "gx80inst"));
+            var mac = EngineClient.LocateFrom(macOsDir, extra);
+            Check(mac.HasValue && mac.Value.file == resPy && mac.Value.workDir == Path.Combine(layoutRoot, "Contents", "Resources", "engine"),
+                  "installer LocateFrom finds the macOS Resources engine");
+            var repo = Path.Combine(layoutRoot, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, "installer", "gx80inst"));
+            File.WriteAllText(Path.Combine(repo, "installer", "gx80inst", "__main__.py"), "");
+            var devBase = Path.Combine(repo, "app", "bin", "Release", "net8.0");
+            Directory.CreateDirectory(devBase);
+            var dev = EngineClient.LocateFrom(devBase, extra);
+            Check(dev.HasValue && dev.Value.workDir == Path.Combine(repo, "installer") &&
+                  dev.Value.args.SequenceEqual(new[] { "-W", "ignore", "-m", "gx80inst", "engine" }),
+                  "installer LocateFrom finds the development tree");
+            Check(!EngineClient.LocateFrom(Path.Combine(layoutRoot, "empty"), extra).HasValue,
+                  "installer LocateFrom returns null without an engine");
+        }
+        finally { try { Directory.Delete(layoutRoot, true); } catch { } }
 
         Console.WriteLine(_failed == 0 ? "ALL PASS" : _failed + " FAILED");
         return _failed == 0 ? 0 : 1;

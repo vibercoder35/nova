@@ -59,7 +59,7 @@ static void rec_blend(const u8 *a, const u8 *b, int pct, u8 *out)      /* out = 
 }
 /* looks from the card: a:\LOOK01.GXL .. LOOK12.GXL made with tools/mklook.py ('GXL1', name[16], record[42], s16 saturation %) */
 int n_user_looks; static look user_looks[MAX_USER_LOOKS]; static char user_names[MAX_USER_LOOKS][17]; static short user_sat[MAX_USER_LOOKS];
-const look *look_get(int i) { return i <= n_looks ? &looks[i - 1] : &user_looks[i - 1 - n_looks]; }
+const look *look_get(int i) { if (i < 1 || i > n_looks + n_user_looks) return &looks[0]; return i <= n_looks ? &looks[i - 1] : &user_looks[i - 1 - n_looks]; }
 int look_count(void) { return n_looks + n_user_looks; }
 static void user_looks_scan(void)
 {
@@ -413,6 +413,8 @@ static void gate_apply(void)
 }
 /* 4K 24p (expo.c): 1 = 24.00p stock crop, 2 = 23.98p full width, 3 = 24.00p full width. Mutually exclusive with open gate
  * (the full-width modes re-point the same readout row id 0x0d) and with the hidden-quality override (both select qids). */
+/* c24_set error codes: -1..-5, -7 full width aspect, -8 Rec Quality. Index 6 is unused (the old queued UI quality
+ * change was removed), so ERR[6] stays empty and falls back to ERR[1]. */
 static void c24_apply(void)
 {
     static const char *const OK[] = {"4K 24p off: camera quality back to 4K 23.98p", "4K 24.00p set: re-enter movie mode", "4K 23.98p full width set: re-enter movie mode", "4K 24.00p full width set: re-enter movie mode"};
@@ -425,10 +427,10 @@ static void c24_apply(void)
     /* [video-fix] every refusal names its reason (c24_set codes in expo.c) */
     static const char *const ERR[] = {"", "4K 24p: not while recording", "4K 24p: engine key row 0x1037af4 (key 0x79) not stock: not applied",
         "4K 24p: mode-8 timing record not stock (0x6ba41e..): not applied", "4K 24p full width: readout tables not stock (0x280a00 / 0x6b5a28 / LVM 35 / 0x6ba8d0): not applied",
-        "4K 24p: timing table end (0x6ba8dc) not stock: not applied", "4K 24p: camera UI task not reachable, quality not set: nothing applied",
+        "4K 24p: timing table end (0x6ba8dc) not stock: not applied", "",
         "4K 24p full width: set the camera's Aspect Ratio to 16:9 first", "4K 24p: set Rec Quality to 4K 24p in the camera menu first"};
     int r = c24_set(cfg.c24);
-    if (r < 0) { cfg.c24 = c24_state_get(); set_status(ERR[-r <= 8 ? -r : 1]); return; }
+    if (r < 0) { cfg.c24 = c24_state_get(); set_status(ERR[-r <= 8 && ERR[-r][0] ? -r : 1]); return; }
     set_status(OK[cfg.c24 & 3]);
 }
 /* b20: the 4K bitrate override is OFF for users. On the camera (b18), 125 Mbps made recordings stop before they started
@@ -1396,8 +1398,7 @@ void feat_tick(u32 now, int open)
     static u32 slow; if (now - slow >= 150) { slow = now; c24_poll();
         if (!c24_state_get() && cfg.c24) {             /* [video-fix] say why it was undone */
             int why = c24_reason_get(); cfg.c24 = 0;
-            set_status(why == 1 ? "4K 24p off: Rec Quality was changed" : why == 2 ? "4K 24p off: the camera did not keep Rec Quality 4K 24p (qid 0x28)"
-                     : why == 3 ? "4K 24p off: the camera UI did not run the quality change (close the menu and retry)" : "4K 24p off");
+            set_status(why == 1 ? "4K 24p off: Rec Quality was changed" : "4K 24p off");
             menu_toast(feat_status(), 2500);
         }
         /* [video-fix 3] 24p open gate re-points readout + encoder entry 13: undo if Rec Quality leaves 4K 24p */

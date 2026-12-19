@@ -40,46 +40,205 @@ class Targets:
     def load(cls, path: Path) -> "Targets":
         try:
             return cls(json.loads(Path(path).read_text(encoding="utf-8")), str(path))
-        except (OSError, ValueError) as e:
+        except InstallerError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             raise InstallerError(f"cannot read target data {path}: {e}") from None
 
     # ---------------------------------------------------------------- validation
     def validate(self) -> None:
         d = self.data
-        err = []
+        if not isinstance(d, dict):
+            raise InstallerError("target data is invalid:\n  top level must be a JSON object")
+        err: list = []
+
+        def as_int(v):
+            """The value of a number field as an int, or None when it is not a number or does not parse."""
+            if isinstance(v, bool) or not isinstance(v, (int, str)):
+                return None
+            try:
+                return h(v)
+            except ValueError:
+                return None
+
+        def is_int(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool)
+
         if d.get("format") != 1:
             err.append("format must be 1")
         pk = d.get("project_key")
         if not isinstance(pk, dict) or not _is_hex(pk.get("public_key_le"), 128):
             err.append("project_key.public_key_le must be 128 hex chars")
+        if not isinstance(pk, dict) or not isinstance(pk.get("path"), str) or not pk.get("path"):
+            err.append("project_key.path must be a non-empty string")
+        usb = d.get("usb")
+        if not isinstance(usb, dict) or as_int(usb.get("vid")) is None or as_int(usb.get("pid")) is None:
+            err.append("usb.vid and usb.pid must be numbers")
+        if as_int(d.get("version_word_addr")) is None:
+            err.append("version_word_addr must be a number")
+        fws = d.get("firmware")
+        if not isinstance(fws, list) or not fws:
+            err.append("firmware must be a non-empty list")
+            fws = []
         seen = set()
-        for fw in d.get("firmware", []):
-            vid = fw.get("id", "?")
-            vw = h(fw["version_word"])
-            if vw in seen:
-                err.append(f"{vid}: duplicate version word")
-            seen.add(vw)
-            for name, p in fw.get("packages", {}).items():
+        for fw in fws:
+            if not isinstance(fw, dict):
+                err.append("firmware entry must be an object")
+                continue
+            vid = fw.get("id") if isinstance(fw.get("id"), str) and fw.get("id") else "?"
+            if vid == "?":
+                err.append("firmware entry has no id")
+            if not isinstance(fw.get("label"), str) or not fw.get("label"):
+                err.append(f"{vid}: label must be a non-empty string")
+            vw = as_int(fw.get("version_word"))
+            if vw is None:
+                err.append(f"{vid}: version_word must be a number")
+            else:
+                if vw in seen:
+                    err.append(f"{vid}: duplicate version word")
+                seen.add(vw)
+            packages = fw.get("packages")
+            if not isinstance(packages, dict) or not packages:
+                err.append(f"{vid}: packages must be a non-empty object")
+                packages = {}
+            for name, p in packages.items():
+                if not isinstance(p, dict):
+                    err.append(f"{vid}/{name}: package must be an object")
+                    continue
+                if not isinstance(p.get("file"), str) or not p.get("file"):
+                    err.append(f"{vid}/{name}: missing file")
                 if not _is_sha(p.get("sha256")):
                     err.append(f"{vid}/{name}: bad sha256")
+                if not is_int(p.get("size")) or p.get("size") <= 0:
+                    err.append(f"{vid}/{name}: bad size")
                 if p.get("result_state") not in ("stock", "keyed", "installed"):
                     err.append(f"{vid}/{name}: bad result_state")
-            for rname, r in fw.get("routes", {}).items():
+                recipe = p.get("recipe")
+                if not isinstance(recipe, list):
+                    err.append(f"{vid}/{name}: recipe must be a list")
+                    continue
+                for step in recipe:
+                    if not isinstance(step, dict) or not isinstance(step.get("kind"), str) \
+                            or not isinstance(step.get("component"), str) or not step.get("component"):
+                        err.append(f"{vid}/{name}: bad recipe step")
+                    elif step["kind"] == "pubkey":
+                        if as_int(step.get("offset")) is None:
+                            err.append(f"{vid}/{name}: bad recipe offset")
+                    elif step["kind"] == "loader_json":
+                        if not isinstance(step.get("path"), str) or not step.get("path") \
+                                or as_int(step.get("link_base")) is None:
+                            err.append(f"{vid}/{name}: bad loader_json recipe step")
+                    else:
+                        err.append(f"{vid}/{name}: unknown recipe step {step['kind']!r}")
+            routes = fw.get("routes")
+            if not isinstance(routes, dict) or not routes:
+                err.append(f"{vid}: routes must be a non-empty object")
+                routes = {}
+            for rname, r in routes.items():
+                if not isinstance(r, dict) or not isinstance(r.get("packages"), list):
+                    err.append(f"{vid}: route {rname} must be an object with a packages list")
+                    continue
                 for p in r["packages"]:
-                    if p not in fw.get("packages", {}):
+                    if not isinstance(p, str):
+                        err.append(f"{vid}: route {rname} has a non-string package name")
+                    elif p not in packages:
                         err.append(f"{vid}: route {rname} names unknown package {p}")
-            if fw.get("default_route") not in fw.get("routes", {}):
+            if fw.get("default_route") not in routes:
                 err.append(f"{vid}: default_route missing")
-            for bname, b in fw.get("blocks", {}).items():
+            if fw.get("restore_package") not in packages:
+                err.append(f"{vid}: restore_package missing or unknown")
+            blocks = fw.get("blocks")
+            if not isinstance(blocks, dict):
+                err.append(f"{vid}: blocks must be an object")
+                blocks = {}
+            for bname, b in blocks.items():
                 if bname.startswith("_"):
+                    continue
+                if not isinstance(b, dict) or as_int(b.get("addr")) is None or as_int(b.get("len")) is None:
+                    err.append(f"{vid}: block {bname} needs numeric addr and len")
                     continue
                 for k, v in b.items():
                     if k not in ("addr", "len") and not _is_sha(v):
                         err.append(f"{vid}: block {bname}.{k} is not a sha256")
-            for a, v in fw.get("samples", {}).items():
-                if not a.startswith("_") and not _is_sha(v):
+            samples = fw.get("samples")
+            if not isinstance(samples, dict):
+                err.append(f"{vid}: samples must be an object")
+                samples = {}
+            for a, v in samples.items():
+                if a.startswith("_"):
+                    continue
+                if as_int(a) is None:
+                    err.append(f"{vid}: sample address {a!r} is not a number")
+                if not _is_sha(v):
                     err.append(f"{vid}: sample {a} is not a sha256")
-        for u in d.get("known_unsupported", []):
+            hb = fw.get("header_bump")
+            if not isinstance(hb, list) or not hb:
+                err.append(f"{vid}: header_bump must be a non-empty list")
+            else:
+                for b in hb:
+                    if not isinstance(b, dict) or not all(as_int(b.get(k)) is not None
+                                                         for k in ("offset", "old", "new")):
+                        err.append(f"{vid}: header_bump entries need numeric offset, old and new")
+            if not isinstance(fw.get("card_name"), str) or not fw.get("card_name"):
+                err.append(f"{vid}: card_name must be a non-empty string")
+            ident = fw.get("identity")
+            if not isinstance(ident, dict) or as_int(ident.get("area")) is None \
+                    or as_int(ident.get("word_index")) is None or not is_int(ident.get("words")) \
+                    or not isinstance(ident.get("manufacturer"), str) or not isinstance(ident.get("models"), list) \
+                    or not ident.get("models") or not all(isinstance(m, str) for m in ident["models"]):
+                err.append(f"{vid}: bad identity block")
+            st = fw.get("settings")
+            if not isinstance(st, dict) or not all(as_int(st.get(k)) is not None for k in (
+                    "init_state_addr", "area_code_addr", "region_gate_addr", "pal_latch_addr", "hw_latch_addr")):
+                err.append(f"{vid}: bad settings block")
+            bat = fw.get("battery")
+            if not isinstance(bat, dict) or as_int(bat.get("bar_code_addr")) is None \
+                    or not isinstance(bat.get("ok_codes"), list) or not isinstance(bat.get("meaning"), dict):
+                err.append(f"{vid}: bad battery block")
+            ar = fw.get("areas")
+            if not isinstance(ar, dict) or not isinstance(ar.get("tested"), list) \
+                    or not isinstance(ar.get("known"), dict):
+                err.append(f"{vid}: bad areas block")
+            else:
+                for k, v in ar["known"].items():
+                    if k.startswith("_"):
+                        continue
+                    if as_int(k) is None or not isinstance(v, dict) or not isinstance(v.get("name"), str) \
+                            or not isinstance(v.get("model"), str):
+                        err.append(f"{vid}: bad area {k}")
+            ls = fw.get("loader_status")
+            if not isinstance(ls, dict) or as_int(ls.get("addr")) is None \
+                    or as_int(ls.get("payload_addr")) is None:
+                err.append(f"{vid}: bad loader_status block")
+            tp = fw.get("test_payload")
+            if not isinstance(tp, dict) or not isinstance(tp.get("path"), str) or not tp.get("path") \
+                    or not _is_sha(tp.get("sha256")) or not isinstance(tp.get("expect"), dict) or not all(
+                        k in tp["expect"] for k in ("open_rc", "bytes_read", "ret", "min_tries", "cell")):
+                err.append(f"{vid}: bad test_payload block")
+            rk = fw.get("ram_key")
+            if not isinstance(rk, dict) or as_int(rk.get("key_addr")) is None \
+                    or not isinstance(rk.get("block"), str) or not isinstance(rk.get("tool"), str):
+                err.append(f"{vid}: bad ram_key block")
+            un = fw.get("unrestricted")
+            if not isinstance(un, dict) or not is_int(un.get("init_state")) or not is_int(un.get("pal_latch")):
+                err.append(f"{vid}: bad unrestricted block")
+            op = fw.get("official_package")
+            if not isinstance(op, dict) or not _is_sha(op.get("sha256")) or not is_int(op.get("size")) \
+                    or not isinstance(op.get("search"), list) or not isinstance(op.get("download"), str) \
+                    or not isinstance(op.get("download_site"), str) or not isinstance(op.get("name"), str):
+                err.append(f"{vid}: bad official_package block")
+            cr = fw.get("calibration_ram")
+            if cr is not None and (not isinstance(cr, dict) or as_int(cr.get("addr")) is None
+                                   or not is_int(cr.get("len"))):
+                err.append(f"{vid}: bad calibration_ram block")
+        unsupported = d.get("known_unsupported", [])
+        if not isinstance(unsupported, list):
+            err.append("known_unsupported must be a list")
+            unsupported = []
+        for u in unsupported:
+            if not isinstance(u, dict) or as_int(u.get("version_word")) is None:
+                err.append("known_unsupported entries need a numeric version_word")
+                continue
             if h(u["version_word"]) in seen:
                 err.append(f"version {u['version_word']} is both supported and unsupported")
         if err:

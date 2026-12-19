@@ -60,7 +60,11 @@ NOVA_CREATED_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|N
 # Root names that collide with folders the installer or NOVA uses on the card.
 RESERVED_ROOT_NAMES = frozenset({LUTS_DIR.upper(), "GX80HOLD", BACKUP_DIR.upper(), REMOVED_DIR.upper()})
 NAME_83_RE = re.compile(r"^[A-Z0-9_~!#$%&'()@^{}-]{1,8}(\.[A-Z0-9_~!#$%&'()@^{}-]{1,3})?\Z")
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+)
 SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
 DOS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
                               "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"})
@@ -267,9 +271,10 @@ class Release:
 def find_ci(directory: Path, name: str) -> Path | None:
     """Existing entry in directory whose name equals name ignoring case (FAT is case-insensitive)."""
     try:
-        for e in os.scandir(directory):
-            if e.name.upper() == name.upper():
-                return directory / e.name
+        with os.scandir(directory) as it:
+            for e in it:
+                if e.name.upper() == name.upper():
+                    return directory / e.name
     except (FileNotFoundError, NotADirectoryError):
         return None
     return None
@@ -508,11 +513,14 @@ def cmd_status(a) -> int:
     say(f"Settings file NOVA.CFG: {'present' if cfg else 'not yet created'}")
     luts = card_path_of(card, LUTS_DIR)
     if luts and luts.is_dir():
-        n = sum(1 for e in os.scandir(luts) if e.is_file() and e.name.upper().endswith(".CUB"))
+        with os.scandir(luts) as it:
+            n = sum(1 for e in it if e.is_file() and e.name.upper().endswith(".CUB"))
         say(f"Your LUTS folder: {n} .CUB file(s)")
     b = card_path_of(card, BACKUP_DIR)
     if b and b.is_dir():
-        say(f"Backups in {BACKUP_DIR}/: {sum(1 for e in os.scandir(b) if e.is_dir())}")
+        with os.scandir(b) as it:
+            n = sum(1 for e in it if e.is_dir())
+        say(f"Backups in {BACKUP_DIR}/: {n}")
     return rc
 
 
@@ -534,7 +542,9 @@ def cmd_remove(a) -> int:
         p = card_path_of(card, n)
         if p is not None and p.is_file():
             found.append(p)
-    for e in sorted(os.scandir(card), key=lambda e: e.name):
+    with os.scandir(card) as it:
+        card_entries = sorted(it, key=lambda e: e.name)
+    for e in card_entries:
         if e.is_file() and NOVA_CREATED_RE.fullmatch(e.name) and e.name.upper() != SETTINGS:
             found.append(card / e.name)
     if not found:

@@ -272,15 +272,19 @@ void key_after(u32 *ks)
     if (inject_mask) { ks[0] |= inject_mask; ks[1] |= inject_mask; }      /* intervalometer and friends */
     prev_raw = raw;
 }
+static void key_hook_bl(u8 *b)                  /* the bl at KEY_SITE that enters key_tramp */
+{
+    u32 dst = (u32)&key_tramp & ~1u, off = dst - (KEY_SITE + 4);
+    u32 s = (off >> 24) & 1, i1 = (off >> 23) & 1, i2 = (off >> 22) & 1;
+    u16 h1 = (u16)(0xf000 | (s << 10) | ((off >> 12) & 0x3ff));
+    u16 h2 = (u16)(0xd000 | (((~(i1 ^ s)) & 1) << 13) | (((~(i2 ^ s)) & 1) << 11) | ((off >> 1) & 0x7ff));
+    b[0] = (u8)h1; b[1] = (u8)(h1 >> 8); b[2] = (u8)h2; b[3] = (u8)(h2 >> 8);
+}
 static int install_key_hook(void)
 {
     u16 *p = (u16 *)KEY_SITE;
     if ((p[0] & 0xf800) != 0xf000 || (p[1] & 0xd000) != 0xd000) return 0;      /* must be a bl */
-    u32 dst = (u32)&key_tramp & ~1u, off = dst - (KEY_SITE + 4);
-    u32 s = (off >> 24) & 1, i1 = (off >> 23) & 1, i2 = (off >> 22) & 1; u8 b[4];
-    u16 h1 = (u16)(0xf000 | (s << 10) | ((off >> 12) & 0x3ff));
-    u16 h2 = (u16)(0xd000 | (((~(i1 ^ s)) & 1) << 13) | (((~(i2 ^ s)) & 1) << 11) | ((off >> 1) & 0x7ff));
-    b[0] = (u8)h1; b[1] = (u8)(h1 >> 8); b[2] = (u8)h2; b[3] = (u8)(h2 >> 8); p_code_patch(KEY_SITE, b, 4);
+    u8 b[4]; key_hook_bl(b); p_code_patch(KEY_SITE, b, 4);
     return 1;
 }
 
@@ -302,6 +306,7 @@ extern void ip_tramp(void); static int ip_hooked; volatile u32 nova_ip_calls, no
 void feat_ip_edit(u8 *image, u32 type);
 void ip_edit(u8 *image, u32 type) { nova_ip_calls++; nova_ip_types |= 1u << (type & 31); if (image) feat_ip_edit(image, type); }
 static int site_is4(u32 a, const u8 *b) { for (int i = 0; i < 4; i++) if (p_peek8(a + (u32)i) != b[i]) return 0; return 1; }
+static int key_hook_is_ours(void) { u8 b[4]; key_hook_bl(b); return site_is4(KEY_SITE, b); }
 static u8 ip_patch[4], touch_patch[4];
 int p_ip_hook(int on)
 {
@@ -481,6 +486,12 @@ static int fw_ready(void)
                                                                                  offset bits, a backward b.w (S=1, J1=J2=1) reads 0xb8xx */
 }
 static int key_hook_site_ok(void) { return p_peek16(KEY_SITE) == 0xf7ffu && p_peek16(KEY_SITE + 2) == 0xfed2u; }   /* bl 0x164f82, original (halfword reads: site is 2-aligned) */
+static int key_hook_start(int first)             /* 1 = the key hook is in place (installed now or kept from a warm restart) */
+{
+    if (key_hook_site_ok()) return install_key_hook();        /* original bytes checked (also after a warm restart) */
+    if (!first && key_hook_is_ours()) return 1;               /* our own bl to key_tramp survived a warm restart */
+    return 0;
+}
 int nova_running(void) { return nova_boot.stage >= NB_RUNNING && nova_boot.stage < NB_SKIPPED; }
 int feat_boot_chip_pending(void);
 static void boot_pump(void) { if (feat_boot_chip_pending()) {   /* b19: also before the HUD composes (installs it) */ for (int i = 0; i < 3; i++) { ovl_tick(sys_ticks()); boot_led_tick(sys_ticks()); dly_tsk(30); } } }   /* let the GUI task present a frame of the chip */
@@ -493,8 +504,7 @@ static void nova_bringup(int first)
     nova_block_flip = 0; inject_mask = 0; wait_release = 0; hold_scans = 0; replay_scans = 0; combo_fired = 0;   /* nothing stale after a warm restart */
     hud_suspend(0); hud_recheck(); disp_reset();                        /* night 4: a warm restart never leaves the screen frozen */
     if (!first) { extern void can_lease_forget(void); lease_forget(); can_lease_forget(); }
-    if (key_hook_site_ok()) S.hook_ok = (u32)install_key_hook();        /* original bytes checked (also after a warm restart) */
-    else if (!first && (p_peek16(KEY_SITE) & 0xf800) == 0xf000) S.hook_ok = 1;   /* our own bl survived a warm restart */
+    S.hook_ok = (u32)key_hook_start(first);
     boot_progress(2); boot_pump();
     nova_boot.stage = NB_RUNNING; nova_boot.t_running = sys_ticks();
     if (first) feat_boot_apply();                                        /* settings from NOVA.CFG (feat.c: what is and is not re-applied) */

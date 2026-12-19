@@ -79,8 +79,8 @@ def _sysfs_video_name(root: str, dev: str) -> str:
 
 def find_loopback(root: str = "/", query=querycap, access=os.access) -> LoopbackStatus:
     """Detect v4l2loopback and pick its device. A device counts when QUERYCAP's driver or card mentions
-    'loopback' or our card label; an unreadable device is still recognised from its sysfs name. A device
-    labelled 'GX80' is preferred, then the lowest number."""
+    'loopback' or our card label; an unreadable device is still recognised from its sysfs name. Devices
+    labelled 'GX80' are preferred, then the lowest number; the first writable device in that order is put first."""
     loaded = os.path.isdir(os.path.join(root, "sys/module/v4l2loopback"))
     found = []
     for dev in sorted(glob.glob(os.path.join(root, "dev/video*")), key=_devnum):
@@ -95,9 +95,13 @@ def find_loopback(root: str = "/", query=querycap, access=os.access) -> Loopback
         if "loopback" in low or "gx80" in low or (loaded and "dummy video device" in low):
             found.append((dev, card or "loopback"))
     found.sort(key=lambda dc: (0 if "gx80" in dc[1].lower() else 1, _devnum(dc[0])))
-    st = LoopbackStatus(loaded or bool(found), found)
-    st.writable = bool(found) and access(found[0][0], os.R_OK | os.W_OK)
-    return st
+    writable = False
+    for i, dc in enumerate(found):
+        if access(dc[0], os.R_OK | os.W_OK):
+            found = [dc] + found[:i] + found[i + 1:]
+            writable = True
+            break
+    return LoopbackStatus(loaded or bool(found), found, writable)
 
 
 def _read(path: str) -> str:

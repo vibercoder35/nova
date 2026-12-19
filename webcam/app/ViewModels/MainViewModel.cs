@@ -39,7 +39,7 @@ public sealed class MainViewModel : Observable
         _engine = engine;
         StartStopCommand = new RelayCommand(StartStop, () => !_stopping && !_closing && !_incompatible && _engine.Running);
         HelpCommand = new RelayCommand(() => _engine.RequestHelp(), () => !_closing && !_incompatible && _engine.Running);
-        DismissProblemCommand = new RelayCommand(DismissProblem);
+        DismissProblemCommand = new RelayCommand(DismissProblem, () => CanDismiss);
         _engine.Message += m =>
         {
             if (_closing) return;
@@ -65,8 +65,12 @@ public sealed class MainViewModel : Observable
         UseTest = Environment.GetEnvironmentVariable("GX80_TESTPICTURE") == "1";
     }
 
+    /// <summary>An error can only be dismissed when the engine is still usable; otherwise the window would have no way out.</summary>
+    public bool CanDismiss => _engine.Running && !_incompatible;
+
     private void DismissProblem()
     {
+        if (!CanDismiss) return;
         ProblemTitle = ""; ProblemText = "";
         Status = DismissedStatus(_running, _starting);
         if (!_running && !_starting && _engine.Running) _engine.RequestEnv();
@@ -86,7 +90,8 @@ public sealed class MainViewModel : Observable
     public bool ShowReady => !_running && !_starting && _ready.Length > 0;
     public string Outputs { get => _outputs; set { if (Set(ref _outputs, value)) Raise(nameof(HasOutputs)); } }
     public bool HasOutputs => _outputs.Length > 0;
-    public string Readout { get => _readout; set => Set(ref _readout, value); }
+    public string Readout { get => _readout; set { if (Set(ref _readout, value)) Raise(nameof(HasReadout)); } }
+    public bool HasReadout => _readout.Length > 0;
     public string Warn { get => _warn; set { if (Set(ref _warn, value)) Raise(nameof(HasWarn)); } }
     public bool HasWarn => _warn.Length > 0;
     public string ProblemTitle { get => _problemTitle; set { if (Set(ref _problemTitle, value)) Raise(nameof(HasProblem)); } }
@@ -188,8 +193,10 @@ public sealed class MainViewModel : Observable
     private void Refresh()
     {
         Raise(nameof(ButtonText)); Raise(nameof(IsBusy)); Raise(nameof(Idle)); Raise(nameof(StatusDot)); Raise(nameof(ShowReady));
+        Raise(nameof(CanDismiss));
         StartStopCommand.Refresh();
         HelpCommand.Refresh();
+        DismissProblemCommand.Refresh();
     }
 
     private void SetIdle()
@@ -257,6 +264,7 @@ public sealed class MainViewModel : Observable
                 break;
             case "started":
                 _starting = false; _running = true; _stopping = false;
+                ProblemTitle = ""; ProblemText = "";   // a slow start clears the watchdog's not-responding error
                 Status = "Live. Choose the webcam in your video app.";
                 var outs = ListStrings(m, "outputs");
                 Outputs = outs.Count > 0 ? "Output: " + string.Join(", ", outs) : "";

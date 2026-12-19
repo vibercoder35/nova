@@ -21,11 +21,11 @@ Examples:
   ./gx80cam.py --source usb --start mjpeg --sink v4l2 --device /dev/video10
   ./gx80cam.py --source wifi:192.168.54.1 --sink ffmpeg --device /dev/video10
   ./gx80cam.py --source test --sink file:/tmp/t.mjpeg --frames 60
-  ./gx80cam.py --selftest
+  ./gx80cam.py --selftest                        (optional gx80cam_selftest module; not in release copies)
 Python: needs Pillow + numpy for the native v4l2 sink / raw frames / test source (the project venv has both);
 the ffmpeg sink works with neither for MJPEG sources.
 """
-import argparse, ctypes, ctypes.util, glob, hmac, io, math, os, select, socket, struct, subprocess, sys, tempfile, threading, time
+import argparse, ctypes, ctypes.util, glob, hmac, io, math, os, socket, struct, subprocess, sys, tempfile, threading, time
 import urllib.parse, urllib.request, uuid
 try:
     import fcntl                                   # Linux/macOS only: needed by the v4l2 sink alone
@@ -133,7 +133,7 @@ def _limited_luts():
     if _LIM_Y is None:
         x = np.arange(256, dtype=np.int32)
         _LIM_Y = (16 + (x * 219 + 127) // 255).astype(np.uint8)
-        _LIM_C = (128 + ((x - 128) * 224 + (127 if True else 0)) // 255).clip(16, 240).astype(np.uint8)
+        _LIM_C = (128 + ((x - 128) * 224 + 127) // 255).clip(16, 240).astype(np.uint8)
     return _LIM_Y, _LIM_C
 
 
@@ -151,18 +151,6 @@ def ycc444_to_yuyv(y, cb, cr, limited=True):
     out = np.empty((h, w * 2), np.uint8)
     out[:, 0::4], out[:, 1::4], out[:, 2::4], out[:, 3::4] = y[:, 0::2], u, y[:, 1::2], v
     return out.tobytes()
-
-
-class _HudFrame:
-    """future of a process-pool HUD frame, with the .result() interface UsbSource.__next__ expects"""
-    def __init__(self, fut, f0):
-        self.fut, self.f0 = fut, f0
-
-    def result(self):
-        f0 = self.f0
-        x = Frame('jpeg', f0.w, f0.h, self.fut.result(), f0.seq, t=f0.t)
-        x.age = f0.age
-        return x
 
 
 def _hud_thread_job(hud, f0, stats=None):
@@ -248,12 +236,12 @@ class HudCompositor:
             t = blk.astype(np.uint16)
             t *= inv
             t += pre
-            t += 128
-            t >>= 8
+            t += 127
+            t //= 255
             blk[...] = t
 
     def _match_quality(self, f, target):
-        """the encoder quality whose output is closest to the camera's JPEG size (no bigger output than the camera's)"""
+        """the highest tried encoder quality whose output stays within 5% of the camera's JPEG size (75 if none does)"""
         best = 85
         for q in (95, 92, 90, 88, 85, 80, 75):
             best = q
@@ -288,20 +276,6 @@ class HudCompositor:
             b = io.BytesIO()
             out.save(b, 'JPEG', quality=self.quality)
         return b.getvalue()
-
-
-_HUD_PROC = {}
-
-
-def _hud_job(jpeg, size, ver, osd_bytes, shape):
-    """process-pool worker (4K: Pillow's decoder does not run in parallel threads well): cached compositor per process"""
-    c = _HUD_PROC.get('c')
-    if c is None:
-        c = _HUD_PROC['c'] = HudCompositor()
-    if _HUD_PROC.get('ver') != ver:
-        c.set_osd(np.frombuffer(osd_bytes, np.uint8).reshape(shape))
-        _HUD_PROC['ver'] = ver
-    return c.blend(jpeg, size)
 
 
 def blend_osd(jpeg, osd_rgba, quality=90):
@@ -439,6 +413,7 @@ class MjpegFileSource(Source):
         else:
             self.path, self.f = path, open(path, 'rb')
         self.buf, self.q = bytearray(), []
+        self._pass_yielded = False
 
     def _next_jpeg(self):
         if self.files is not None:
@@ -452,13 +427,19 @@ class MjpegFileSource(Source):
         while not self.q:
             chunk = self.f.read1(1 << 16) if hasattr(self.f, 'read1') else self.f.read(1 << 16)
             if not chunk:
-                if self.loop and self.f is not sys.stdin.buffer:
-                    self.f.seek(0)
+                # loop only when this pass produced a frame: an empty or JPEG-less file must end, not spin
+                if self.loop and self.f is not sys.stdin.buffer and self._pass_yielded:
+                    try:
+                        self.f.seek(0)
+                    except (OSError, ValueError):
+                        raise StopIteration
                     self.buf.clear()
+                    self._pass_yielded = False
                     continue
                 raise StopIteration
             self.buf += chunk
             self.q.extend(split_jpegs(self.buf))
+        self._pass_yielded = True
         return self.q.pop(0)
 
     def __next__(self):
@@ -485,6 +466,11 @@ class MjpegFileSource(Source):
 # ---------------------------------------------------------------- USB transport (ctypes libusb-1.0, no pyusb needed)
 class UsbError(RuntimeError):
     pass
+
+
+class UsbStatusError(UsbError):
+    """The camera answered a command with a failure status (CSW status != 0, or a CSW instead of data).
+    This is a device-reported refusal, not a wedged bulk pipe: _one() retries once without resetting the USB link."""
 
 
 class UsbRefused(SystemExit):
@@ -624,8 +610,11 @@ class E2Transport:
     def _one(self, addr, n):
         try:
             return self._one_raw(addr, n)
+        except UsbStatusError:
+            # A device-reported status failure is not a wedged pipe: one immediate retry, no halt clear or port reset.
+            return self._one_raw(addr, n)
         except UsbError as e:
-            if 'CSW instead of data' in str(e) or self.resets >= 50:
+            if self.resets >= 50:
                 raise
             self.recover(e)
             return self._one_raw(addr, n)
@@ -645,7 +634,7 @@ class E2Transport:
         extra = 512 if self.prefix in ('auto', '1') else 0
         data = self.u.bulk_in(0x82, n + extra, self.to)
         if len(data) == 13 and data[:4] == b'USBS':
-            raise UsbError('E2 %#x+%#x: CSW instead of data (status %d)' % (addr, n, data[12]))
+            raise UsbStatusError('E2 %#x+%#x: CSW instead of data (status %d)' % (addr, n, data[12]))
         csw = None
         if len(data) == n + 13 and data[n:n + 4] == b'USBS':                # data and CSW arrived in one transfer (seen on the camera)
             data, csw = data[:n], data[n:]
@@ -663,6 +652,8 @@ class E2Transport:
             csw = csw[-13:]
         if len(csw) != 13 or csw[:4] != b'USBS' or struct.unpack_from('<I', csw, 4)[0] != self.tag:
             raise UsbError('E2: bad CSW %r' % csw[:16])
+        if csw[12] != 0:
+            raise UsbStatusError('E2 %#x+%#x: CSW status %d' % (addr, n, csw[12]))
         self.bytes += n
         self.calls += 1
         return data
@@ -677,20 +668,6 @@ class E2Transport:
             out += self._one(a, k)
             a += k
         return bytes(out[addr - a0:addr - a0 + n])
-
-    def simple(self, op, args=b'', reply=16):
-        """one 16-byte simple-protocol frame (class 8); returns (response type, response bytes)"""
-        p = bytearray(16)
-        p[0], p[2], p[3] = 8, 0xff, op
-        p[4:4 + len(args)] = args
-        p[14] = sum(p[1:14]) & 0xff
-        self.u.prepare(0)
-        self.u.bulk_out(0x01, p)
-        time.sleep(0.03)
-        self.u.prepare(1)
-        t = self.u.bulk_in(0x82, 1, 3000)
-        self.u.prepare(1)
-        return t, self.u.bulk_in(0x82, reply, 3000)
 
     def poke16(self, addr, v):
         """simple-protocol opcode 0x76: halfword write at 0x10000000 + 2*idx (uncached alias; postboot5 0x13fd9fc,
@@ -718,9 +695,8 @@ UCAM_MAGIC = 0x4d435847
 UCAM_MAX_SLOT_SIZE = 4 << 20             # hard cap for one slot read (the firmware's largest ring slot is 1 MiB)
 # MJPEG output sizes the camera accepts in cmd_arg bits 0..3 (usbcam.h UCAM_SZ_*). Order = menu order for front ends.
 USB_SIZES = {'1920x1080': 3}              # the webcam is 1080p only (owner, b25): in-camera JPEG of the genuine HDMI
-USB_SIZE_DEFAULT = '1920x1080'             # picture (virtual attach + condition 2, ~30 fps). 720p / 2160p and the classic
-USB_SIZES_EXPERIMENTAL = {}                # MONW modes (640x480 / 320x240 / 960x720) were removed (map/webcam.md 9.9)
-USB_HD_CODES = (2, 3, 4, 5)                   # need hdr.caps & CAP_HD (NOVA with usbcam v2); 4 needs CAP_V3
+USB_SIZE_DEFAULT = '1920x1080'             # picture (virtual attach + condition 2, ~30 fps). The classic MONW sizes
+USB_HD_CODES = (2, 3, 4, 5)                   # need hdr.caps & CAP_HD; the firmware accepts 1920x1080 only (code 3)
 CAP_HD, CAP_V3, CAP_V4, CAP_V6, CAP_SLOT0 = 1, 4, 8, 16, 32
 F2_ATTACH = 0x4000                         # cmd_arg bit 31 (usbcam.h UCAM_F2_ATTACH): HDMI manager's own attach
 F2_TVCOND = 0x1000                         # cmd_arg bit 29 (usbcam.h UCAM_F2_TVCOND, experiment)
@@ -737,8 +713,8 @@ UCAM_ERRORS = {-1: 'busy state (already running or stopping)', -2: 'Wi-Fi live v
 
 
 def usb_flags(code, monitor='auto', fw_aspect=False, force_tv=False):
-    """start flags: 'keep' = start the firmware as for 640x480 and resize the encoder afterwards (default for
-    960x720, the camera's native TV-layer size); 'hd' = make the firmware's virtual monitor the requested size"""
+    """start flags: 'keep' = keep the firmware's 640x480 start and resize the encoder afterwards (experiment);
+    'hd' = make the firmware's virtual monitor the requested size"""
     f = (F_FW_ASPECT if fw_aspect else 0) | (F_FORCE_TV if force_tv else 0)
     if code in USB_HD_CODES and (monitor == 'keep' or (monitor == 'auto' and code == 4)):
         f |= F_KEEP_MON
@@ -749,8 +725,6 @@ def usb_size_code(res='', small=False):
     """'WxH' (or '' = default / --small) -> size code for UCAM_CMD_START_MJPEG."""
     if res:
         res = res.lower().replace(' ', '')
-        if res in USB_SIZES_EXPERIMENTAL:
-            return USB_SIZES_EXPERIMENTAL[res]
         if res not in USB_SIZES:
             raise SystemExit('unknown --res %s (choose from %s)' % (res, ', '.join(USB_SIZES)))
         return USB_SIZES[res]
@@ -807,9 +781,15 @@ class Hdr:
                 (src, self.src_obj, (self.src_info >> 8) & 0xff, ' 16:9' if self.src_info & 0x10000 else '',
                  wh(self.layer_wh), wh(self.layer_rect), wh(self.out_wh), wh(self.jpeg_wh)))
 
+    def ident(self):
+        """True for any NOVA usbcam header, also the idle one ucam_init() publishes at boot (format, nslots and
+        slot_size are still 0 there). Use it to find the header in memory."""
+        return self.magic == UCAM_MAGIC and self.version == 1 and self.hdr_size == 512
+
     def ok(self):
-        return (self.magic == UCAM_MAGIC and self.version == 1 and self.hdr_size == 512 and self.nslots <= 4
-                and self.slot_size <= UCAM_MAX_SLOT_SIZE)
+        """True when the header also describes a usable running ring (Ring.frames)."""
+        return (self.ident() and 0 < self.nslots <= 4 and 0 < self.slot_size <= UCAM_MAX_SLOT_SIZE
+                and self.format in (FMT_MJPEG, FMT_NV16))
 
 
 class Ring:
@@ -825,7 +805,7 @@ class Ring:
         for a in range(lo, hi, step):
             blk = tr.read(a, step)
             for off in range(0, step, 512):
-                if blk[off:off + 4] == b'GXCM' and Hdr(blk[off:off + 512]).ok():
+                if blk[off:off + 4] == b'GXCM' and Hdr(blk[off:off + 512]).ident():
                     return a + off
         return None
 
@@ -895,9 +875,7 @@ class Ring:
                 time.sleep(0.1 if idle > 0.25 else 0.001)   # low latency: poll tightly while frames flow
                 continue
             seq, ln, addr, _ = h.slots[h.latest]
-            slot_limit = max(h.slot_size, 0x400000)
-            if slot_limit > UCAM_MAX_SLOT_SIZE:
-                slot_limit = UCAM_MAX_SLOT_SIZE
+            slot_limit = min(h.slot_size, UCAM_MAX_SLOT_SIZE)   # the firmware never publishes more than slot_size
             if (seq == 0 or seq != h.seq or ln == 0 or ln > slot_limit or addr == 0 or addr % 512
                     or addr >= 0x10000000):
                 idle = time.time() - t_new
@@ -947,10 +925,6 @@ class UsbSource(Source):
                 log('stop after failed start failed:', e)
             self.u.close()                                  # never leak the claimed interface (retry in-process works)
             raise
-
-    def request_stop(self):
-        """thread-safe: make the frame iterator end soon (then call close() from the reading thread)"""
-        self.ring.stop.set()
 
     def _check_stop(self):
         ev = getattr(self, 'stop_evt', None)
@@ -1144,6 +1118,8 @@ class UsbSource(Source):
             sample means an unchanged HUD (no full read at all);
           * a full refresh (1080 rows) only when the sample changed (or every 15 s), in 24-line bands (~184 KB);
         returns ('raw', buf, geo, base, reported) when a full surface is ready, else None"""
+        if np is None:
+            return None
         w, hh, st = (h.tvosd_wh & 0xffff, h.tvosd_wh >> 16, h.tvosd_stride) if h.tvosd_wh else (1280, 720, 5120)
         if not (0 < w <= 1920 and 0 < hh <= 1080 and w * 4 <= st <= 8192):
             return None
@@ -1276,6 +1252,9 @@ class UsbSource(Source):
             # b38fmt: HUD bands only right after a frame was read (the camera's next frame is ~30 ms away), so the
             # frame reads never wait behind a HUD read (skipped frames); while no frames flow, any time
             self._t_osd = now
+            if np is None or Image is None:                   # no HUD without numpy/Pillow: video keeps running
+                self._hud_log('Pillow and numpy are needed for the camera HUD: HUD off')
+                return
             try:
                 h = self.ring.hdr()
                 if self.layer and h.cap_wh < 10000:
@@ -1295,7 +1274,6 @@ class UsbSource(Source):
                     import concurrent.futures
                     self.hud = HudCompositor()
                     self.pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix='gx80-hud')
-                    self.ppool = None
                 if self.layer and getattr(self.args, 'hud_source', 'auto') != 'lcd' and (h.osd_flags & 4):
                     r = self._read_osd_tv_chunk(h)           # the +0x10 buffer only: sample check, banded full read
                     if r == 'off':
@@ -1315,7 +1293,9 @@ class UsbSource(Source):
                         else:
                             self._hud_apply_osd(o, None, sig)
             except UsbError as e:
-                log('HUD read failed:', e)
+                self._hud_log('HUD read failed: %s' % e)
+            except Exception as e:                            # a HUD problem must never stop the video stream
+                self._hud_log('HUD update failed: %s' % e)
 
     def _reader(self):
         """reads frames as fast as the camera makes them; the newest 3 frames are kept, older ones are dropped
@@ -1366,15 +1346,14 @@ class UsbSource(Source):
             log(self.note)
 
     def _plan(self, args, h):
-        """list of (size code, flags, label) to try in order. rc1 default for HD sizes: the camera JPEG-encodes the
-        genuine HD TV layer from memory (usbcam v6, --layer-jpeg); chain 2160 -> 1080 -> 720 -> classic 640x480."""
+        """list of (size code, flags, label) to try in order. Default: the camera JPEG-encodes the genuine HD TV
+        layer from memory (usbcam v6, --layer-jpeg) at 1920x1080; there is no automatic fallback to other sizes."""
         code = usb_size_code(getattr(args, 'res', ''), args.small)
-        nofb = getattr(args, 'no_fallback', False)
         explicit = any(getattr(args, k, False) for k in ('tv_hd', 'layer_jpeg', 'force_tv', 'fw_aspect', 'capwin_scan')) \
             or getattr(args, 'monitor', 'auto') != 'auto'
-        name = {v: k for k, v in list(USB_SIZES.items()) + list(USB_SIZES_EXPERIMENTAL.items())}
+        name = {v: k for k, v in USB_SIZES.items()}
         plan = []
-        if code in (2, 3, 5) and not explicit:
+        if code in USB_HD_CODES and not explicit:
             if not (h.caps & CAP_V6):
                 raise SystemExit('the webcam needs NOVA b24 or newer (usbcam v6)')
             fl = F2_VFMT | F2_LAYERJPEG | F2_TVCOND | (0 if getattr(args, 'no_attach', False) else F2_ATTACH)
@@ -1421,7 +1400,7 @@ class UsbSource(Source):
             elif part.isdigit():
                 x |= (min(int(part), 0xffff) << 16)
             else:
-                raise SystemExit('--rec-exp: allow, small and/or a number of ms')
+                raise SystemExit('--rec-exp: allow, small, nojobs, cap, noref, nogate and/or a number of ms')
         if h.caps & CAP_V6:
             self.tr.poke16(self.ring.addr + 0x10c, x & 0xffff)
             self.tr.poke16(self.ring.addr + 0x10e, x >> 16)
@@ -1434,11 +1413,14 @@ class UsbSource(Source):
             cfg = struct.unpack('<12I', self.tr.read(0x01d766c4, 48))
             if cfg[3] != 3:
                 raise SystemExit('--use-real-tv: no real HDMI output is active (video cfg ext %d); attach the monitor' % cfg[3])
-            res = {2: '1280x720', 4: '1920x1080', 5: '3840x2160'}.get(cfg[1])
-            if not res:
-                raise SystemExit('--use-real-tv: HDMI output format %d not supported' % cfg[1])
+            if cfg[1] != 4:                              # the firmware's webcam accepts 1920x1080 only (code 3)
+                fmt = {2: '1280x720', 5: '3840x2160'}.get(cfg[1], 'format %d' % cfg[1])
+                tip = '; set the camera HDMI output to 1080p' if cfg[1] in (2, 5) else ''
+                raise SystemExit('--use-real-tv: the monitor is %s, but the webcam needs a 1920x1080 HDMI output%s'
+                                 % (fmt, tip))
+            res = '1920x1080'
             log('real HDMI output active: %s (cfg %s) - ChangeVFmt is skipped by the camera, nothing is restored' % (res, cfg[:6]))
-            args.res, args.layer_jpeg, args.no_fallback = res, True, True
+            args.res, args.layer_jpeg = res, True
         plan = self._plan(args, h)
         want = plan[0][2]
         for i, (code, fl, label) in enumerate(plan):
@@ -1536,9 +1518,9 @@ class UsbSource(Source):
             if th.is_alive():
                 log('reader thread did not stop in 6 s: leaving the USB handle open')
                 return
-        for pl in (getattr(self, 'pool', None), getattr(self, 'ppool', None)):
-            if pl is not None:
-                pl.shutdown(wait=False, cancel_futures=True)
+        pool = getattr(self, 'pool', None)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         try:
             if getattr(self, 'ring', None) is not None:
                 h = self.ring.hdr()
@@ -1572,6 +1554,7 @@ def parse_lumix_udp(d):
 class WifiSource(Source):
     MAX_FRAGMENTS = 256                 # a VGA JPEG is a handful of UDP fragments; cap hostile chains
     MAX_FRAME_BYTES = 4 << 20
+    IDLE_TIMEOUT = 15.0                 # no datagram at all for this long: give up instead of waiting forever
 
     def __init__(self, ip='192.168.54.1', port=49199, name='gx80cam', keepalive=2.0, restream=0.0, http_port=80, size='vga',
                  stop_evt=None):
@@ -1580,9 +1563,13 @@ class WifiSource(Source):
         self.stop_evt = stop_evt
         self.alive, self.n, self.parts, self.info, self.expect = True, 0, [], 0, 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
-        self.sock.bind(('', port))
-        self.sock.settimeout(0.25)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
+            self.sock.bind(('', port))
+            self.sock.settimeout(0.25)
+        except BaseException:                      # port in use etc.: never leak the socket (the engine retries starts)
+            self.sock.close()
+            raise
         ident = str(uuid.uuid5(uuid.NAMESPACE_DNS, socket.gethostname()))
         r = self.cgi(mode='accctrl', type='req_acc', value=ident, value2=name)   # may need confirming on the camera
         log('accctrl:', r)
@@ -1618,12 +1605,16 @@ class WifiSource(Source):
                 t_rs = time.time()
 
     def __next__(self):
+        deadline = time.time() + self.IDLE_TIMEOUT
         while True:
             if self._should_stop():
                 raise StopIteration
             try:
                 d, addr = self.sock.recvfrom(0x10000)
             except socket.timeout:
+                if time.time() > deadline:
+                    raise OSError('no Wi-Fi live view data from the camera for %.0f s (is live view streaming?)'
+                                  % self.IDLE_TIMEOUT)
                 continue
             except OSError:
                 if self._should_stop():
@@ -1928,6 +1919,7 @@ class HttpMjpegSink:
 
         class Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
             daemon_threads = True
+            address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
         self.srv = Srv((host, port), Hd)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         log('MJPEG over HTTP on http://%s:%d/' % (host, self.srv.server_address[1]))
@@ -2054,11 +2046,45 @@ def make_sink(args, first):
     if s == 'null':
         return NullSink()
     if s.startswith('http'):
-        hp = s.split(':')[1:] or ['8080']
-        return HttpMjpegSink(int(hp[-1]), hp[0] if len(hp) == 2 else '127.0.0.1',
-                             token=getattr(args, 'http_token', '') or None,
+        host, port = parse_http_sink(s)
+        return HttpMjpegSink(port, host, token=getattr(args, 'http_token', '') or None,
                              allow_external=getattr(args, 'http_allow_external', False))
     raise SystemExit('unknown sink ' + s)
+
+
+def parse_http_sink(spec):
+    """'http[:[HOST:]PORT]' -> (host, port); an IPv6 host is written in brackets, e.g. http:[::1]:8080."""
+    rest = spec[4:]
+    host, port = '127.0.0.1', 8080
+    if not rest:
+        return host, port
+    if not rest.startswith(':'):
+        raise SystemExit('bad http sink %r (use http[:[HOST:]PORT])' % spec)
+    rest = rest[1:]
+    if rest.startswith('['):
+        end = rest.find(']')
+        if end < 0:
+            raise SystemExit('bad http sink %r (missing ])' % spec)
+        host, tail = rest[1:end], rest[end + 1:]
+        if tail and not tail.startswith(':'):
+            raise SystemExit('bad http sink %r (use http:[HOST]:PORT)' % spec)
+        port_s = tail[1:] if tail else ''
+    elif ':' in rest:
+        host, port_s = rest.rsplit(':', 1)
+        if ':' in host:
+            raise SystemExit('bad http sink %r (write an IPv6 host in brackets, e.g. http:[::1]:8080)' % spec)
+    else:
+        port_s = rest
+    if not host:
+        raise SystemExit('bad http sink %r (empty host)' % spec)
+    if port_s:
+        try:
+            port = int(port_s)
+        except ValueError:
+            raise SystemExit('bad http sink port in %r' % spec)
+        if not 0 <= port <= 65535:
+            raise SystemExit('bad http sink port %r (0..65535)' % port_s)
+    return host, port
 
 
 def parse_regions(spec):
@@ -2369,17 +2395,17 @@ def build_parser():
     ap.add_argument('--hdr', type=lambda s: int(s, 0), default=None, help='usbcam header address (default: scan)')
     ap.add_argument('--start', choices=('mjpeg', 'raw'), help='usb: start the camera-side stream via the mailbox')
     ap.add_argument('--small', action='store_true', help=argparse.SUPPRESS)   # removed (b25): refused
-    ap.add_argument('--res', default='', help='usb mjpeg: output size, one of %s (default %s; 1080p needs NOVA b24, '
-                    'see map/webcam.md)' % (', '.join(USB_SIZES), USB_SIZE_DEFAULT))
+    ap.add_argument('--res', default='', help='usb mjpeg: output size, one of %s (default %s)'
+                    % (', '.join(USB_SIZES), USB_SIZE_DEFAULT))
     ap.add_argument('--budget', type=lambda s: int(s, 0), default=0, help='usb mjpeg: JPEG size budget (bytes, 0 = default '
                     'for the size; max 0x1f000)')
-    ap.add_argument('--no-fallback', action='store_true', help='usb HD: fail instead of falling back to 640x480')
+    ap.add_argument('--no-fallback', action='store_true', help='usb: accepted for compatibility; 1920x1080 has no smaller fallback')
     ap.add_argument('--fw-aspect', action='store_true', help='usb HD experiment: keep the firmware 4:3 monitor aspect')
     ap.add_argument('--monitor', choices=('auto', 'keep', 'hd'), default='auto',
-                    help='usb HD: keep = firmware started as for 640x480, encoder resized after (default for 960x720); '
-                         'hd = virtual monitor of the requested size (default for 1280x720 / 1920x1080)')
-    ap.add_argument('--tv-hd', action='store_true', help='usb HD (v4): switch the TV output to a real 720p/1080p/2160p '
-                    'output like an HDMI hot-plug (no cable needed), capture its genuine layer; restored on stop')
+                    help='usb HD experiment: keep = keep the firmware\'s 640x480 start and resize the encoder afterwards; '
+                         'hd = virtual monitor of the requested size')
+    ap.add_argument('--tv-hd', action='store_true', help='usb HD (v4): switch the TV output to a 1080p output like an '
+                    'HDMI hot-plug (no cable needed), capture its genuine layer; restored on stop')
     ap.add_argument('--capwin-scan', action='store_true', help='usb diagnostic (v5): after start, try capture windows on '
                     'the layer and report accepted/dropped captures per window, then stop')
     ap.add_argument('--tv-cond', action='store_true', help='(default now) raise the camera-mode condition of a real HDMI '
@@ -2397,14 +2423,15 @@ def build_parser():
                     '(may stop the camera\'s stream after ~20 s; off = the stable mode): camera = '
                     'follow the NOVA option "Webcam: camera HUD (experimental)", Off by default (default), on / off = override')
     ap.add_argument('--rec-exp', default='', help='recording experiments: "allow" encode during recording, a number = '
-                    'min ms between frames while recording, "small" = buffers outside the R1 work area (lower quality)')
+                    'min ms between frames while recording, "small" = buffers outside the R1 work area (lower quality), '
+                    'plus nojobs, cap, noref and nogate')
     ap.add_argument('--no-keepalive', action='store_true', help='experiment: never write the keep-alive (the camera then keeps '
                     'streaming after the PC exits; end it with --stop-stream)')
     ap.add_argument('--r1scan', default='', metavar='LABEL', help='one-shot read-only: map which 64 KiB blocks of the R1 work '
                     'area (0x08000000..0x10000000) are zero / static / changing (two reads 1 s apart) -> dumps/r1scan_LABEL.txt')
     ap.add_argument('--stop-stream', action='store_true', help='one-shot: stop the stream running on the camera, then exit')
     ap.add_argument('--use-real-tv', action='store_true', help='usb (v6, HDMI monitor attached): encode the genuine HDMI TV '
-                    'layer; the size follows the monitor; the camera does not touch the TV configuration')
+                    'layer (the monitor must be 1920x1080); the camera does not touch the TV configuration')
     ap.add_argument('--layer-jpeg', action='store_true', help='usb (v6): the camera JPEG-encodes the genuine HD TV layer '
                     'from memory (no MONW capture); implies --tv-hd')
     ap.add_argument('--force-tv', action='store_true', help='usb HDMI test: capture the TV object even while HDMI is active '
@@ -2432,7 +2459,8 @@ def build_parser():
     ap.add_argument('--http-token', default='', help='http sink: require ?token=... (or X-Gx80-Token) on the stream')
     ap.add_argument('--http-allow-external', action='store_true',
                     help='http sink: allow a non-loopback host (needs --http-token)')
-    ap.add_argument('--selftest', action='store_true', help='run the offline tests (no camera, no v4l2loopback)')
+    ap.add_argument('--selftest', action='store_true', help='run the optional offline self-test module (gx80cam_selftest; '
+                    'not included in this copy)')
     return ap
 
 

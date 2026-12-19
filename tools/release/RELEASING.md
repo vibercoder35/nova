@@ -5,9 +5,13 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
 (the integer `loader_api_level` in `NOVA-MANIFEST.json`), and mention it in the changelog.
 
 ## 1. Build
-- [ ] Clean build of the payload and data files (`cd developer && VERSION=X.Y.Z CARD=1 ./build.sh`):
-      `developer/out/GX80LDR_nova.BIN` plus `NOVALUTS.BIN`, `THEME2UI.BIN`, `THEMEDCW.BIN`, optional
-      `NOVALANG.BIN`; and `developer/out/card/GX80LDR.BIN` (dispatcher) + `NOVA12.BIN` + `NOVA13.BIN`.
+- [ ] Clean build of the firmware (`cd developer && VERSION=X.Y.Z CARD=1 ./build.sh`): `developer/out/GX80LDR_nova.BIN`
+      (and `NOVA.BIN`), and `developer/out/card/GX80LDR.BIN` (dispatcher) + `NOVA12.BIN` + `NOVA13.BIN`.
+      `build.sh` does **not** make the card data files.
+- [ ] Put the card data files in `developer/out/`: `NOVALUTS.BIN`, `THEME2UI.BIN` and `THEMEDCW.BIN` are
+      ready-made files shipped in the release archive (there is no build step for them in this repository; see
+      [DEVELOPERS.md §7](../../developer/DEVELOPERS.md#7-card-data-files)). Build `NOVALANG.BIN` from the
+      translations with `python3 gen/mklang.py` (optional; it is shipped only when present).
 - [ ] Test the build on a real camera: cold start, hold-MENU NOVA menu, S9 menu, a LUT from `LUTS\`,
       4K 24.00p and open-gate recording on a V60 card, webcam mode, DISP-at-power-on skip,
       start with the card removed (stock).
@@ -40,12 +44,12 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
 - [ ] Record the tag, the build command and the SHA-256 in the release notes.
 
 ## 5. Publish
-- [ ] Upload `NOVA-X.Y.Z.zip`, `NOVA-X.Y.Z.zip.sha256`, `nova_card.py` and `README.md`.
-- [ ] Put the SHA-256 in the release notes and the changelog, so users can compare it.
+- [ ] Bump `__version__` in `installer/gx80inst/__init__.py` and `webcam/engine/gx80webcam/__init__.py` to `X.Y.Z`.
+      Do this before building: both build scripts reject a `--version` that does not match the engine version.
 - [ ] Build and publish the installers that carry this release: [developer/INSTALLER.md §15](../../developer/INSTALLER.md#15-releasing-the-installers) (four archives + `SHA256SUMS`).
-- [ ] Bump `__version__` in `installer/gx80inst/__init__.py` and `webcam/engine/gx80webcam/__init__.py` to `X.Y.Z`
-      before building; the build scripts reject a `--version` that does not match the engine version.
 - [ ] Build the NOVA Webcam packages with the same version: `python3 tools/release/build_webcam.py --version X.Y.Z`;
       check `sha256sum -c SHA256SUMS-webcam` in `tools/release/out/installers/`; upload the four
       `NOVA-Webcam-X.Y.Z-*` archives and `SHA256SUMS-webcam` to the release.
+- [ ] Upload `NOVA-X.Y.Z.zip`, `NOVA-X.Y.Z.zip.sha256`, `nova_card.py` and `README.md`.
+- [ ] Put the SHA-256 in the release notes and the changelog, so users can compare it.
 - [ ] Announce; link `docs/installation-first-time.md` for new users.

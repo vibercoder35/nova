@@ -222,6 +222,11 @@ class TestEngineChecks(unittest.TestCase):
             p = eng / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("x")
+        for p in (bi.INSTALLER / "gx80inst").glob("*.py"):
+            dst = eng / "gx80inst" / p.name
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text("x")
         (eng / "libusb" / "libusb-1.0.so").write_bytes(b"lib")
         return eng
 
@@ -231,7 +236,99 @@ class TestEngineChecks(unittest.TestCase):
             p = eng / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("x")
+        for site in (eng / "python" / "Lib" / "site-packages",
+                     eng / "python" / "lib" / "python3.12" / "site-packages"):
+            for mod in ("numpy", "PIL", "simplejpeg", "pyvirtualcam"):
+                p = site / mod / "__init__.py"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x")
         return eng
+
+    def test_webcam_engine_requires_bundled_packages(self):
+        eng = self.make_webcam_engine()
+        py = bi.engine_python("linux-x64", eng)
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"python")
+        for site in (eng / "python" / "lib" / "python3.12" / "site-packages",
+                     eng / "python" / "Lib" / "site-packages"):
+            (site / "PIL" / "__init__.py").unlink()
+        with self.assertRaises(SystemExit) as cm:
+            bw.check_engine("linux-x64", eng)
+        self.assertIn("PIL", str(cm.exception))
+        (eng / "python" / "python.exe").write_bytes(b"python")
+        (eng / "python" / "Lib" / "site-packages" / "pyvirtualcam" / "__init__.py").unlink()
+        with self.assertRaises(SystemExit) as cm:
+            bw.check_engine("win-x64", eng)
+        self.assertIn("pyvirtualcam", str(cm.exception))
+
+    def test_installer_engine_requires_every_engine_module(self):
+        eng = self.make_installer_engine()
+        py = bi.engine_python("win-x64", eng)
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"python")
+        bi.check_engine("win-x64", eng)
+        (eng / "gx80inst" / "aes5.py").unlink()
+        with self.assertRaises(SystemExit) as cm:
+            bi.check_engine("win-x64", eng)
+        self.assertIn("gx80inst/aes5.py", str(cm.exception))
+
+    def test_copy_docs_rejects_a_missing_guide(self):
+        for mod in (bi, bw):
+            with mock.patch.object(mod, "DOC_SOURCES", {"GUIDE.md": self.tmp / "does-not-exist.md"}):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.copy_docs(self.tmp / "docs-out")
+            self.assertIn("does-not-exist.md", str(cm.exception))
+
+    def test_fetch_removes_partial_download_on_failure(self):
+        class Broken:
+            def __init__(self):
+                self.calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                self.calls += 1
+                if self.calls == 1:
+                    return b"part"
+                raise OSError("connection lost")
+
+        cache = self.tmp / "cache"
+        with mock.patch.object(bi.urllib.request, "urlopen", return_value=Broken()):
+            with self.assertRaises(OSError):
+                bi.fetch("https://example.invalid/file.bin", cache / "file.bin")
+        self.assertFalse((cache / "file.bin").exists())
+        self.assertEqual(list(cache.glob("*.part")), [])
+
+    def test_write_zip_and_targz_use_a_temp_file_and_clean_up(self):
+        root = self.tmp / "root"
+        root.mkdir()
+        (root / "a.txt").write_text("x")
+        z, t = self.tmp / "out.zip", self.tmp / "out.tar.gz"
+        bi.write_zip(root, z)
+        bi.write_targz(root, t, "top")
+        with zipfile.ZipFile(z) as zf:
+            self.assertEqual(zf.namelist(), ["a.txt"])
+        self.assertEqual([p.name for p in self.tmp.glob("*.tmp")], [])
+        with mock.patch.object(bi.zipfile, "ZipFile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                bi.write_zip(root, self.tmp / "bad.zip")
+        self.assertFalse((self.tmp / "bad.zip").exists())
+        self.assertEqual([p.name for p in self.tmp.glob("*.tmp")], [])
+
+    def test_merge_checksums_rejects_path_like_names(self):
+        (self.tmp / "A.zip").write_bytes(b"a")
+        (self.tmp / "outside.zip").write_bytes(b"o")
+        (self.tmp / "sub").mkdir()
+        (self.tmp / "sub" / "B.zip").write_bytes(b"b")
+        sums = self.tmp / "SHA256SUMS"
+        sums.write_text(f"{'0' * 64}  A.zip\n{'1' * 64}  ../outside.zip\n{'2' * 64}  sub/B.zip\n")
+        entries = bi.merge_checksums(sums, [])
+        self.assertEqual(list(entries), ["A.zip"])
+        self.assertEqual(sums.read_text(), f"{'0' * 64}  A.zip\n")
 
     def test_installer_engine_requires_python_for_every_target(self):
         for key in bi.TARGETS:

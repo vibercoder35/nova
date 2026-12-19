@@ -56,13 +56,13 @@ def records(data: bytes, expected_model: bytes = MODEL) -> list:
     return result
 
 
-# Decrypted-plaintext cache (sha256 of the component ciphertext -> plaintext). The official program is the same
-# input for every package built in a session, so it is decrypted only once even when several packages are built.
+# Decrypted-plaintext cache ((sha256 of the component ciphertext, IV) -> plaintext). The official program is the
+# same input for every package built in a session, so it is decrypted only once even when several packages are built.
 _PLAIN_CACHE: dict = {}
 
 
 def _decrypt_cached(raw: bytes, iv_hex: str) -> bytes:
-    key = hashlib.sha256(raw).digest()
+    key = (hashlib.sha256(raw).digest(), iv_hex)
     plain = _PLAIN_CACHE.get(key)
     if plain is None:
         plain = aes5.cbc(raw, KEY, bytes.fromhex(iv_hex), encrypt=False)

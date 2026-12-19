@@ -50,7 +50,3 @@ def install_usbshim() -> str | None:
 def udev_rule() -> Path | None:
     p = ENGINE_DIR / "udev" / "60-gx80-service.rules"
     return p if p.exists() else None
-
-
-def install_guide() -> Path | None:
-    return None

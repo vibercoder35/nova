@@ -4,8 +4,8 @@
  * no unaligned access.
  *
  *   c24_set(C24_*)    4K at 24.000 / 23.976 fps, optionally full sensor width (mode-9 readout).  Call ONLY while not
- *                     recording; afterwards select the quality (qid) and leave/re-enter movie live view so the camera
- *                     rebuilds the readout from the patched tables.
+ *                     recording; the camera's Rec Quality must already be 4K 24p (qid 0x28); leave/re-enter movie live
+ *                     view so the camera rebuilds the readout from the patched tables.
  *   sscan_set(hz_x100) / sscan_off()   Synchro Scan in Creative Video mode: the sensor integration time is replaced by
  *                     1/(hz_x100/100) s while the camera's own Tv equals the anchor value captured at sscan_set().
  *   ecm_set(on, autoiso_only) + ecm_poll()   exposure compensation in M (stills M and Creative Video M).
@@ -89,11 +89,8 @@ static patch_t PFW[] = {
 static u32 newrec[0x3c / 4];             /* timing record (mode 9, 24p) */
 static u32 newsub[0x154 / 4];            /* its sub-table */
 static int c24_state;
-/* [video-fix] the quality setter runs LATER in the UI task (p_ui_call only queues it). The old c24_poll looked at the
- * qid 150 ms later, found the old value and undid everything -> "the option deselects itself". Now: wait for the queued
- * job to finish, then give the setter 1.5 s to show up in S+0x1db before deciding. */
-int ui_wait(int ticket, u32 timeout_ms, u32 *ret, void (*sleep_ms)(u32));     /* native.c */
-static int c24_ticket, c24_armed; static u8 c24_want; static u32 c24_t0;
+/* [video-fix 2] NOVA never queues a Rec Quality change itself: the user picks 4K 24p (qid 0x28) in the camera menu and
+ * c24_poll undoes the mode if the quality leaves 0x28 while a C24 mode is active. */
 static int c24_reason;                   /* why the last automatic undo happened (C24R_*), read by feat.c */
 
 static void cp_words(u32 *dst, u32 src, u32 bytes) { u32 i; for (i = 0; i < bytes / 4; i++) dst[i] = p_peek32(src + 4 * i); }
@@ -124,7 +121,6 @@ static int not_recording_ok(void) { return !p_recording(); }
 #define C24E_PT8     -3   /* mode-8 timing record 0x6ba41e/0x6ba420/0x6ba306/0x6ba3c8 not stock */
 #define C24E_PFW     -4   /* full-width tables (id code 0x280a00, row 14, LVM 35, sensor id, timing row 21) not stock */
 #define C24E_TERM    -5   /* timing row 22 (0x6ba8dc) is not a terminator */
-#define C24E_UI      -6   /* the UI-task call queue is unavailable (quality could not be selected) */
 #define C24E_ASPECT  -7   /* full width needs the still Aspect Ratio 16:9 */
 #define C24E_QID     -8   /* [video-fix 2] Rec Quality must already be 4K 24p (qid 0x28): a NOVA-queued quality change
                            * did not stick on the camera (build 5), so the user picks 4K 24p in the camera menu */
@@ -147,7 +143,6 @@ int c24_set(int mode)
         if (c24_state == C24_2398_FW || c24_state == C24_2400_FW) for (i = N(PFW); i-- > 0;) restore_if_ours(&PFW[i]);
         c24_state = C24_OFF;
     }
-    c24_ticket = 0; c24_armed = 0;
     if (mode == C24_OFF) return 0;
     if (p_peek8(S_BASE + 0x1db) != 0x28) return C24E_QID;
     if ((c24_bad_index = first_bad(PE24, N(PE24))) >= 0) return C24E_PA;      /* encoder entry 24 not stock */
@@ -169,14 +164,7 @@ int c24_set(int mode)
         if (mode == C24_2400_FW) for (i = 0; i < N(PE24); i++) put(&PE24[i], PE24[i].val);
     }
     c24_state = mode;
-    /* select the quality in the UI task: 0x28 = 4K 24p (key 0x79, entry 24; relabelled 24.00 for the 24.00p modes) */
-    c24_want = 0x28;                     /* [video-fix 2] every mode keeps the camera's own 4K 24p quality */
-    c24_t0 = p_ticks(); c24_reason = 0;
-    c24_armed = p_peek8(S_BASE + 0x1db) == c24_want;
-    if (!c24_armed) {
-        c24_ticket = p_ui_call(FN_QID_SET | 1, c24_want, 0, 0, 0);
-        if (c24_ticket <= 0) { c24_ticket = 0; c24_set(C24_OFF); return C24E_UI; }
-    }
+    c24_reason = 0;
     return 0;
 }
 int c24_state_get(void) { return c24_state; }
@@ -485,25 +473,10 @@ int c24_reason_get(void) { int r = c24_reason; c24_reason = 0; return r; }
 /* call from NOVA's slow loop: if the user picks another quality while a C24 mode is active, undo (prevents e.g.
  * 4K 30p being recorded from a 24 fps readout under C24_*_FW, which re-points the shared id-0x0d row) */
 #define C24R_USER     1   /* the user picked another quality: undone */
-#define C24R_REJECTED 2   /* the camera did not take the quality (setter ran, S+0x1db still differs after 1.5 s) */
-#define C24R_STUCK    3   /* the queued setter never ran within 10 s */
 void c24_poll(void)
 {
-    u8 q;
     if (c24_state == C24_OFF || p_recording()) return;
-    q = p_peek8(S_BASE + 0x1db);
-    if (!c24_armed) {                                   /* still waiting for our own quality change */
-        if (q == c24_want) { c24_armed = 1; c24_ticket = 0; return; }
-        if (c24_ticket > 0) {
-            int w = ui_wait(c24_ticket, 0, 0, 0);       /* 0 done, -1 pending, -3 slot reused (= done long ago) */
-            if (w == -1) { if (p_ticks() - c24_t0 > 10000u) { c24_set(C24_OFF); c24_reason = C24R_STUCK; } return; }
-            c24_ticket = 0; c24_t0 = p_ticks();          /* setter finished: start the 1.5 s grace now */
-            return;
-        }
-        if (p_ticks() - c24_t0 > 1500u) { c24_set(C24_OFF); c24_reason = C24R_REJECTED; }
-        return;
-    }
-    if (q != c24_want) { c24_set(C24_OFF); c24_reason = C24R_USER; }
+    if (p_peek8(S_BASE + 0x1db) != 0x28) { c24_set(C24_OFF); c24_reason = C24R_USER; }
 }
 
 /* ------------------------------------------------------------------ 2. synchro scan */
@@ -544,14 +517,16 @@ u32 sscan_entry(i32 tv, u32 timing)
     }
     return fw_lines(tv, timing);
 }
-static void enc_bw(u32 from, u32 to, u8 *o)                   /* Thumb-2 B.W (T4) */
+static int enc_bw(u32 from, u32 to, u8 *o)                    /* Thumb-2 B.W (T4); 0 = ok, -1 = out of the +/-16 MiB range */
 {
-    i32 off = (i32)(to & ~1u) - (i32)(from + 4);
+    i32 off = (i32)((to & ~1u) - (from + 4));
+    if (off < -0x1000000 || off > 0xfffffe) return -1;
     u32 s = (off >> 24) & 1, i1 = (off >> 23) & 1, i2 = (off >> 22) & 1;
     u32 j1 = (~(i1 ^ s)) & 1, j2 = (~(i2 ^ s)) & 1;
     u32 h1 = 0xf000 | (s << 10) | ((off >> 12) & 0x3ff);
     u32 h2 = 0x9000 | (j1 << 13) | (j2 << 11) | ((off >> 1) & 0x7ff);
     o[0] = (u8)h1; o[1] = (u8)(h1 >> 8); o[2] = (u8)h2; o[3] = (u8)(h2 >> 8);
+    return 0;
 }
 int sscan_set(u32 hz_x100)                /* e.g. 5030 = 1/50.30 s; valid 2400..100000 within one frame */
 {
@@ -564,7 +539,7 @@ int sscan_set(u32 hz_x100)                /* e.g. 5030 = 1/50.30 s; valid 2400..
     }
     ss_patched = 0;
     if (!same(HOOK_AT, HOOK_ORIG, 4)) { ss_hz = 0; return -4; }   /* foreign hook: do not claim Synchro Scan is on */
-    enc_bw(HOOK_AT, (u32)sscan_entry, b);
+    if (enc_bw(HOOK_AT, (u32)sscan_entry, b)) { ss_hz = 0; return -4; }
     p_code_patch(HOOK_AT, b, 4);
     for (int i = 0; i < 4; i++) ss_patch[i] = b[i];
     ss_patched = 1;
