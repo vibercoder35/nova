@@ -47,11 +47,11 @@ int main(void)
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     void *ippage = mmap((void *)0xe6000u, 0x2000u, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    void *touchpage = mmap((void *)0x182000u, 0x2000u, PROT_READ | PROT_WRITE,
+    void *touchpage = mmap((void *)(0x182408u & ~0xfffu), 0x2000u, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    void *dcache_page = mmap((void *)0x434000u, 0x1000u, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *dcache_page = mmap((void *)(0x43413cu & ~0xfffu), 0x1000u, PROT_READ | PROT_WRITE | PROT_EXEC,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    void *keypage = mmap((void *)0x165000u, 0x1000u, PROT_READ | PROT_WRITE,
+    void *keypage = mmap((void *)(0x1651dau & ~0xfffu), 0x1000u, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     CHECK(irq_page != MAP_FAILED && jpage != MAP_FAILED && target != MAP_FAILED &&
           ippage != MAP_FAILED && touchpage != MAP_FAILED && dcache_page != MAP_FAILED && keypage != MAP_FAILED,
@@ -60,7 +60,7 @@ int main(void)
         ippage == MAP_FAILED || touchpage == MAP_FAILED || dcache_page == MAP_FAILED || keypage == MAP_FAILED) return 1;
     put_i386_inc((void *)0x31cccu, &irq_locks, 1);
     put_i386_inc((void *)0x31d60u, &irq_restores, 1);
-    { unsigned char *dc = (unsigned char *)dcache_page + 0x13c;   /* dcache_clean() at 0x43413c */
+    { unsigned char *dc = (unsigned char *)dcache_page + (0x43413cu & 0xfffu);   /* dcache_clean() inside the mapped page */
       dc[0] = 0xf3; dc[1] = 0x0f; dc[2] = 0x1e; dc[3] = 0xfa;    /* endbr64 */
       dc[4] = 0xc3; }                                            /* ret */
 
@@ -97,7 +97,7 @@ int main(void)
     zero_bytes(j, 0x7000); j->n = NJ_CAP - 1; j->overflow = 0;
     nj_note(0x200000u, b, 4, 1);
     CHECK(j->n == NJ_CAP && j->overflow == 0, "journal code patch accepts the last entry");
-    nj_note(0x200100u, b, 4, 1);
+    nj_note(0x200000u + 0x100u, b, 4, 1);
     CHECK(j->n == NJ_CAP && j->overflow == 1, "journal rejects a code patch when completely full");
     nj_on = 0;
 
@@ -125,12 +125,12 @@ int main(void)
     nj_on = 1;
     for (u32 i = 0; i < 200; i++) {
         p_poke32(0x200000u, 0x11110000u + i);
-        p_poke32(0x200004u, 0x22220000u + i);
-        p_poke32(0x200008u, 0x33330000u + i);
+        p_poke32(0x200000u + 4u, 0x22220000u + i);
+        p_poke32(0x200000u + 8u, 0x33330000u + i);
     }
     nj_on = 0;
     CHECK(j->n == 2 && j->overflow == 0, "adjacent journal words coalesce and stay bounded");
-    CHECK(j->e[0].addr == 0x200000u && j->e[0].len == 8 && j->e[1].addr == 0x200008u && j->e[1].len == 4 &&
+    CHECK(j->e[0].addr == 0x200000u && j->e[0].len == 8 && j->e[1].addr == 0x200000u + 8u && j->e[1].len == 4 &&
           j->e[0].orig[0] == 0x90u && j->e[0].orig[4] == 0x94u && j->e[0].orig[7] == 0x97u &&
           j->e[1].orig[0] == 0x98u, "coalesced entries keep original bytes");
     CHECK(uh_replay((volatile nj_hdr *)NJ_AT, NJ_CAP) == 2 && ((const u8 *)target)[0] == 0x90u &&
@@ -141,8 +141,8 @@ int main(void)
     for (u32 i = 0; i < 336; i++) ((volatile u8 *)target)[i] = (u8)(0x40u + i);
     zero_bytes(j, 0x7000); j->magic = NJ_MAGIC; j->inv = ~NJ_MAGIC; j->n = 0; j->overflow = 0;
     nj_on = 1;
-    for (u32 i = 0; i < 320; i++) p_poke8(0x200010u + i, (u8)(0x80u + i));
-    for (u32 i = 0; i < 320; i += 16) p_poke8(0x200010u + i, (u8)(0x30u + i));
+    for (u32 i = 0; i < 320; i++) p_poke8(0x200000u + 0x10u + i, (u8)(0x80u + i));
+    for (u32 i = 0; i < 320; i += 16) p_poke8(0x200000u + 0x10u + i, (u8)(0x30u + i));
     nj_on = 0;
     CHECK(j->n == 40 && j->overflow == 0, "sequential byte table writes use 8-byte journal entries");
     CHECK(uh_replay((volatile nj_hdr *)NJ_AT, NJ_CAP) == 40 && (((const u8 *)target)[0x10] == (u8)(0x40u + 0x10u)) &&

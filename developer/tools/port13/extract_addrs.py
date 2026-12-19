@@ -216,8 +216,9 @@ def collect(mod):
     for fn in extra:
         p = os.path.join(mod, fn)
         if os.path.exists(p): files.append((p, fn))
-    # version-independent by design (they hold the addresses of BOTH firmware versions): never extracted / rewritten
-    SKIP = ('src/fwid.h', 'src/fwdisp.c', 'fwdisp.ld', 'src/unhook.h', 'src/unhook_tab.inc')
+    # version-independent by design (both firmware versions in one file, or tests of version-independent constants):
+    # never extracted / rewritten
+    SKIP = ('src/fwid.h', 'src/fwdisp.c', 'fwdisp.ld', 'src/unhook.h', 'src/unhook_tab.inc', 'test/host/host_unhook.c')
     files = [(p, rel) for p, rel in files if rel not in SKIP and not rel.startswith('test/fw/')]
     rows = []; texts = {}
     for p, rel in files:
