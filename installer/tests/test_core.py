@@ -1,10 +1,12 @@
 """Target data, packages (both firmware versions), the v1.3 derivation, and the decision for every region/model."""
 import hashlib
 import json
+import os
 import struct
 import unittest
 import zipfile
 import zlib
+from unittest import mock
 
 from helpers import (P12, P13, REPO, T, MemCamera, ScriptRunner, fresh, have, isolate_state, pkgmod, quiet_ui,
                      thumb_bl, paths)
@@ -142,6 +144,12 @@ class TestPackages(unittest.TestCase):
 
 
 class TestOfficialFile(unittest.TestCase):
+    def setUp(self):
+        # Tests with synthetic search paths must not be overridden by a host GX80_OFFICIAL_* variable.
+        p = mock.patch.dict(os.environ, {"GX80_OFFICIAL_V12": "", "GX80_OFFICIAL_V13": ""})
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_missing_official_file_explains_what_to_download(self):
         p = json.loads(json.dumps(P13))
         p["official_package"]["search"] = ["tmp/dist_work/tests/nowhere/GX80_V13.bin"]
@@ -211,10 +219,10 @@ class TestOfficialFile(unittest.TestCase):
             self.assertEqual(got.name, card)
             self.assertEqual(pkgmod.sha_file(got), P13["official_package"]["sha256"])
 
-    @unittest.skipUnless(have("ext/opencode_tmp/gx80-firmware/GX80_V13.zip"), "official v1.3 zip missing")
+    @unittest.skipUnless(have("firmware/GX80_V13.zip"), "official v1.3 zip missing")
     def test_official_zip_accepted(self):
         p = json.loads(json.dumps(P13))
-        p["official_package"]["search"] = ["ext/opencode_tmp/gx80-firmware/GX80_V13.zip"]
+        p["official_package"]["search"] = ["firmware/GX80_V13.zip"]
         self.assertEqual(pkgmod.sha_file(pkgmod.find_official(p)), P13["official_package"]["sha256"])
 
     def test_wrong_file_rejected(self):

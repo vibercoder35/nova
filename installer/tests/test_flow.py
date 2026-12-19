@@ -896,7 +896,9 @@ class TestMissingPackage(FlowBase):
         from gx80inst import flow as flowmod, package as pkg
         cam = FakeCamera(T, "stock,fw=v1.3")
         flow, ui, _ = self.real_flow(cam, [])
-        with mock.patch.object(pkg, "rebuild_prerequisites", lambda: ["a Linux computer"]):
+        missing = fresh("missingpackage") / "key.bin"
+        with mock.patch.object(flowmod, "package_path", lambda *a: missing), \
+                mock.patch.object(pkg, "rebuild_prerequisites", lambda: ["a Linux computer"]):
             with self.assertRaises(InstallerError) as cm:
                 flow.build_missing(P13, "key")
         self.assertIn("download the complete installer", str(cm.exception))

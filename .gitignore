@@ -37,6 +37,7 @@ installer/backups/
 installer/state/
 installer/project/tmp/
 installer/project/candidates/
+installer/project/dist/fw13/*.bin
 installer/data/nova/*.zip
 installer/data/nova/*.sha256
 *.zip

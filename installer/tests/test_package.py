@@ -150,6 +150,12 @@ class TestPackageBuildCli(unittest.TestCase):
 class TestOfficialZipSafety(unittest.TestCase):
     """Official firmware zip unpacking: bounded, duplicate-safe, hash-checked and atomic."""
 
+    def setUp(self):
+        # Synthetic zip tests must not be overridden by a host GX80_OFFICIAL_* variable.
+        p = mock.patch.dict(os.environ, {"GX80_OFFICIAL_V12": "", "GX80_OFFICIAL_V13": ""})
+        p.start()
+        self.addCleanup(p.stop)
+
     def profile(self, work, data, search, zip_sha=None):
         prof = copy.deepcopy(P13)
         prof["card_name"] = "GX80_V13.bin"
