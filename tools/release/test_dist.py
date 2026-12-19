@@ -214,13 +214,45 @@ class TestExtraAndLuts(Base):
         self.assertIn("EXTRA.TXT", [f["path"] for f in m["files"]])
 
     def test_lut_names_differing_only_in_case(self):
-        (self.c / "LUTS" / "v709.cub").write_bytes((self.c / "LUTS" / "V709.CUB").read_bytes())
-        z, _, m = self.release(include_luts=True, out="o-lut-same")
+        # Simulate two names that differ only in case: a case-insensitive filesystem (macOS, Windows) cannot hold
+        # both real files in one folder.
+        lut_dir = self.c / "LUTS"
+        same = b"LUT_3D_SIZE 2\n"
+
+        class Entry:
+            def __init__(self, name, data):
+                self.name = name
+                self.data = data
+
+            def is_file(self):
+                return True
+
+            def read_bytes(self):
+                return self.data
+
+            def __lt__(self, other):
+                return self.name < other.name
+
+        real_iterdir = Path.iterdir
+
+        def fake_iterdir(path):
+            if path == lut_dir:
+                return iter([Entry("V709.CUB", same), Entry("v709.cub", same)])
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", fake_iterdir):
+            z, _, m = self.release(include_luts=True, out="o-lut-same")
         luts = [f["path"] for f in m["files"] if f["path"].startswith("LUTS/")]
         self.assertEqual(luts, ["LUTS/V709.CUB"])             # identical files: one entry, no error
-        (self.c / "LUTS" / "v709.cub").write_bytes(b"LUT_3D_SIZE 2\n# different\n")
-        with self.assertRaises(mr.ReleaseError) as cm:
-            self.release(include_luts=True, out="o-lut-diff")
+
+        def fake_iterdir_diff(path):
+            if path == lut_dir:
+                return iter([Entry("V709.CUB", same), Entry("v709.cub", same + b"# different\n")])
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", fake_iterdir_diff):
+            with self.assertRaises(mr.ReleaseError) as cm:
+                self.release(include_luts=True, out="o-lut-diff")
         self.assertIn("LUTS/V709.CUB", str(cm.exception))
 
 

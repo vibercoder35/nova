@@ -148,8 +148,14 @@ class TestMakeReleaseValidation(unittest.TestCase):
 
     def test_extra_dos_reserved_name_is_rejected(self):
         b, c = make_fixture(self.tmp / "dos")
-        extra = self.tmp / "CON.TXT"
-        extra.write_bytes(b"x")
+
+        class ReservedExtra:
+            name = "CON.TXT"
+
+            def is_file(self):
+                return True
+
+        extra = ReservedExtra()                             # Windows cannot create a real file with this name
         with self.assertRaises(mr.ReleaseError) as cm:
             mr.make_release([b, c], "1.0.0", self.tmp / "out", extras=[extra],
                             build_date="2026-11-20T20:55:00Z")
