@@ -1404,11 +1404,10 @@ void feat_tick(u32 now, int open)
         /* [video-fix 3] 24p open gate re-points readout + encoder entry 13: undo if Rec Quality leaves 4K 24p */
         if (og_is24() && !p_recording() && p_peek8(S_BASE + 0x1db) != 0x28) { og_set(0); cfg.open_gate = 0; set_status("Open gate off: Rec Quality was changed"); menu_toast(feat_status(), 2500); }
         { extern volatile u32 nova_card_events; extern int nova_fs_ok(void); static u32 ce_seen;   /* b20 (D.24): card back in: rescan its LUTs */
-          extern void pages_luts_changed(void); static int was_open;
+          extern void pages_luts_changed(void);
           if (nova_card_events != ce_seen && !open && nova_fs_ok() && p_peek8(0x01d78682u)) { u32 t0 = p_ticks(); ce_seen = nova_card_events; luts_rescan_card(); pages_luts_changed(); step_max(4, t0); }
           /* b26: no rescan when the menu opens any more (16 opens + a directory listing on the menu's task); the card part is
-           * rescanned when the card comes back (menu closed) */
-          was_open = open; }
+           * rescanned when the card comes back (menu closed) */ }
         { static int br_rec_was; static u32 br_rec_t0;          /* b20: a bitrate override whose recording dies within 3 s is undone */
           int rec = p_recording();
           if (rec && !br_rec_was) br_rec_t0 = now;
