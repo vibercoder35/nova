@@ -59,22 +59,50 @@ static void nj_note(u32 a, const u8 *b, u32 n, int code)
         if (code != 3) { if (!uh_nova_ptr_site(a, v)) return; code = 2; }
     }
     volatile nj_hdr *j = (volatile nj_hdr *)NJ_AT; u32 st = irq_lock();
+    int overlap = 0;
     for (u32 i = j->n; i-- > 0; ) { volatile nj_ent *e = &j->e[i];
         if (e->addr == a && e->len == n) { for (u32 k = 0; k < n; k++) e->mine[k] = b[k]; irq_restore(st); return; }
-        if (a < e->addr + e->len && e->addr < a + n) break;               /* overlaps an older entry: new entry (replayed first) */
+        if (code != 1 && e->code != 1 && e->addr <= a && a + n <= e->addr + e->len) {   /* rewrite inside an 8-byte entry */
+            u32 off = a - e->addr; for (u32 k = 0; k < n; k++) e->mine[off + k] = b[k]; irq_restore(st); return;
+        }
+        if (a < e->addr + e->len && e->addr < a + n) { overlap = 1; break; }   /* overlaps an older entry: new entry (replayed first) */
     }
-    if (j->n) { volatile nj_ent *e = &j->e[j->n - 1];                     /* coalesce sequential small writes (byte-wise tables) */
-        if (!code && !e->code && e->addr + e->len == a && e->len + n <= 8) { for (u32 k = 0; k < n; k++) { e->orig[e->len + k] = ((volatile u8 *)a)[k]; e->mine[e->len + k] = b[k]; } e->len = (u8)(e->len + n); irq_restore(st); return; } }
+    if (!overlap && code != 1 && j->n) {                              /* coalesce sequential data words into one 8-byte entry */
+        volatile nj_ent *e = &j->e[j->n - 1];
+        if (e->code != 1 && e->addr + e->len == a && e->len + n <= 8) {
+            for (u32 k = 0; k < n; k++) { e->orig[e->len + k] = ((volatile u8 *)a)[k]; e->mine[e->len + k] = b[k]; }
+            e->len = (u8)(e->len + n); irq_restore(st); return;
+        }
+    }
     if (j->n >= NJ_CAP - (code == 1 ? 0 : 48)) { j->overflow++; irq_restore(st); return; }   /* reserve the last 48 entries for code patches only */
     volatile nj_ent *e = &j->e[j->n];
     e->addr = a; e->len = (u8)n; e->code = (u8)code; for (u32 k = 0; k < 8; k++) { e->orig[k] = k < n ? ((volatile u8 *)a)[k] : 0; e->mine[k] = k < n ? b[k] : 0; }
     j->n++; irq_restore(st);
 }
+/* Data writes are journalled per aligned 32-bit word: a byte/halfword/word rewrite of the same word reuses its one entry
+ * (original bytes kept, latest NOVA bytes updated), so repeated look / family / camera-setting restores cannot fill the
+ * journal by alternating write widths. Sequential data words coalesce into 8-byte entries; a rewrite inside an
+ * existing entry updates only its bytes, so the original bytes stay intact. Unchanged words add no entry. */
+static void nj_note_poke(u32 a, const u8 *b, u32 n, int code)
+{
+    if (!nj_on || n == 0 || n > 8) return;
+    if (!uh_persistent(a)) { nj_note(a, b, n, code); return; }
+    u32 end = a + n;
+    if (end < a) return;
+    for (u32 w = a & ~3u; w < end; w += 4) {
+        if (!uh_persistent(w)) continue;
+        u8 q[4]; int changed = 0;
+        for (u32 k = 0; k < 4; k++) q[k] = ((volatile u8 *)w)[k];
+        for (u32 i = 0; i < n; i++) { u32 x = a + i; if (x >= w && x < w + 4) q[x - w] = b[i]; }
+        for (u32 k = 0; k < 4; k++) if (q[k] != ((volatile u8 *)w)[k]) changed = 1;
+        if (changed) nj_note(w, q, 4, code);
+    }
+}
 /* b20: a poke that is journalled wherever it goes in firmware RAM (fixed tables NOVA owns while active: the theme) */
-void p_poke32_j(u32 a, u32 v) { if (nj_on) { u8 b[4] = {(u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24)}; nj_note(a, b, 4, 3); } *(volatile u32 *)a = v; }
-void p_poke32(u32 a, u32 v) { if (nj_on) { u8 b[4] = {(u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24)}; nj_note(a, b, 4, 0); } *(volatile u32 *)a = v; }
-void p_poke16(u32 a, u16 v) { if (nj_on) { u8 b[2] = {(u8)v, (u8)(v >> 8)}; nj_note(a, b, 2, 0); } *(volatile u16 *)a = v; }
-void p_poke8(u32 a, u8 v) { if (nj_on) nj_note(a, &v, 1, 0); *(volatile u8 *)a = v; }
+void p_poke32_j(u32 a, u32 v) { if (nj_on) { u8 b[4] = {(u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24)}; nj_note_poke(a, b, 4, 3); } *(volatile u32 *)a = v; }
+void p_poke32(u32 a, u32 v) { if (nj_on) { u8 b[4] = {(u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24)}; nj_note_poke(a, b, 4, 0); } *(volatile u32 *)a = v; }
+void p_poke16(u32 a, u16 v) { if (nj_on) { u8 b[2] = {(u8)v, (u8)(v >> 8)}; nj_note_poke(a, b, 2, 0); } *(volatile u16 *)a = v; }
+void p_poke8(u32 a, u8 v) { if (nj_on) nj_note_poke(a, &v, 1, 0); *(volatile u8 *)a = v; }
 /* Code patches. The firmware runs on four cores and its own I-cache flush (0x434250) only covers the calling core, so:
  * a 4-byte patch is written as one store when aligned (two halfword stores otherwise), the caller keeps every patch inside one 64-byte
  * cache line, and the instruction caches of all cores are invalidated with the inner-shareable operation. */
@@ -342,6 +370,12 @@ int p_theme(int level)
 int p_plain_shooting(void) { return st_ui_app() == 1 && st_ui_screen() == 0x1001; }      /* the menu-level byte keeps its last value: not usable (seen on camera) */
 int p_recording(void) { return st_recording(); }
 int p_battery_bars(void) { return st_battery_bars(); }
+static void fmt_clock(char *d, int hh, int mm)
+{
+    if (hh < 0 || hh >= 24 || mm < 0 || mm >= 60) { d[0] = 0; return; }
+    d[0] = (char)('0' + hh / 10); d[1] = (char)('0' + hh % 10); d[2] = ':';
+    d[3] = (char)('0' + mm / 10); d[4] = (char)('0' + mm % 10); d[5] = 0;
+}
 void p_state_text(int what, char *d)
 {
     d[0] = 0;
@@ -351,7 +385,7 @@ void p_state_text(int what, char *d)
     case 2: st_fmt_aperture(d, st_av_apex256()); break;
     case 3: st_fmt_ev_thirds(d, st_ec_thirds()); break;
     case 4: if (st_recording()) st_fmt_hms(d, st_rec_seconds()); else { char *p = st_putu(d, (st_u32)st_shots_left()); *p = 0; } break;
-    case 5: { st_rtc_t t; st_rtc_get(&t); char *p = d; int hh = ((u8 *)&t)[4], mm = ((u8 *)&t)[5]; (void)hh; (void)mm; *p = 0; break; }
+    case 5: { st_rtc_t t; st_rtc_get(&t); fmt_clock(d, (int)t.hour, (int)t.min); break; }
     }
 }
 /* ---- screen ---- */
@@ -446,7 +480,7 @@ static int fw_ready(void)
     return sw == 0xb5704a40u || (sw & 0xd000f800u) == 0x9000f000u;   /* b18: B.W (T4) identity bits only: J1/J2 (hw2 bits 13/11) are
                                                                                  offset bits, a backward b.w (S=1, J1=J2=1) reads 0xb8xx */
 }
-static int key_hook_site_ok(void) { return p_peek32(KEY_SITE) == 0xfed2f7ffu; }   /* bl 0x164f82, original */
+static int key_hook_site_ok(void) { return p_peek16(KEY_SITE) == 0xf7ffu && p_peek16(KEY_SITE + 2) == 0xfed2u; }   /* bl 0x164f82, original (halfword reads: site is 2-aligned) */
 int nova_running(void) { return nova_boot.stage >= NB_RUNNING && nova_boot.stage < NB_SKIPPED; }
 int feat_boot_chip_pending(void);
 static void boot_pump(void) { if (feat_boot_chip_pending()) {   /* b19: also before the HUD composes (installs it) */ for (int i = 0; i < 3; i++) { ovl_tick(sys_ticks()); boot_led_tick(sys_ticks()); dly_tsk(30); } } }   /* let the GUI task present a frame of the chip */

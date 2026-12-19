@@ -43,9 +43,9 @@
   <div class="note"><strong>Before connecting (service mode or region unlock):</strong> on a stock camera, Panasonic hides the USB service interface (<code>04da:2370</code>) on normal starts. To let your computer see the camera, you must either start it in <strong>temporary service mode</strong> (camera off, mode dial on <strong>P</strong>, hold <strong>PLAYBACK + AF/AE LOCK + RIGHT arrow</strong> while switching on) or do the one-time <a href="https://github.com/frxncyyy/nova/blob/main/docs/region-unlock.md"><strong>region unlock</strong></a>. <strong>I strongly recommend doing the region unlock first</strong>: it keeps <code>04da:2370</code> active on every normal power-on (making installation, troubleshooting and <a href="webcam.html">NOVA Webcam</a> plug-and-play without repeating the button combo) and unlocks 30p/60p on PAL bodies for 30 fps webcam streaming.</div>
   <div class="tabs">
     <div role="tablist" aria-label="Your computer">
-      <button role="tab" id="t-win" aria-controls="p-win" data-os="win">Windows</button>
-      <button role="tab" id="t-mac" aria-controls="p-mac" data-os="mac">macOS</button>
-      <button role="tab" id="t-linux" aria-controls="p-linux" data-os="linux">Linux</button>
+      <button type="button" role="tab" id="t-win" aria-controls="p-win" data-os="win" aria-selected="true" tabindex="0">Windows</button>
+      <button type="button" role="tab" id="t-mac" aria-controls="p-mac" data-os="mac" aria-selected="false" tabindex="-1">macOS</button>
+      <button type="button" role="tab" id="t-linux" aria-controls="p-linux" data-os="linux" aria-selected="false" tabindex="-1">Linux</button>
     </div>
     <div role="tabpanel" id="p-win" aria-labelledby="t-win" class="card">
       <h3>Windows 10 / 11</h3>
@@ -54,14 +54,14 @@
         <li>Once only: install <a href="https://zadig.akeo.ie/">Zadig</a>. Switch the camera on (region-unlocked, or in temporary service mode with mode dial <strong>P</strong> and <strong>PLAYBACK + AF/AE LOCK + RIGHT</strong> held at power-on) with the USB cable plugged in, choose <em>Options &gt; List All Devices</em>, select the device <strong>04DA 2370</strong>, choose <strong>WinUSB</strong> and click <em>Install Driver</em> (only for that device).</li>
       </ol>
     </div>
-    <div role="tabpanel" id="p-mac" aria-labelledby="t-mac" class="card">
+    <div role="tabpanel" id="p-mac" aria-labelledby="t-mac" class="card" hidden>
       <h3>macOS</h3>
       <ol class="big">
         <li>Unzip <code>NOVA-Installer-…-macos-arm64.zip</code> (Apple Silicon) or <code>…-macos-x64.zip</code> (Intel). Double-click <strong><code>Fix-macOS.command</code></strong> once (right-click &gt; <em>Open</em> if macOS refuses).</li>
         <li>Open <strong>NOVA Installer</strong>. <em>I haven't been able to test the Mac build on a Mac yet.</em></li>
       </ol>
     </div>
-    <div role="tabpanel" id="p-linux" aria-labelledby="t-linux" class="card">
+    <div role="tabpanel" id="p-linux" aria-labelledby="t-linux" class="card" hidden>
       <h3>Linux</h3>
       <ol class="big">
         <li>Unpack <code>NOVA-Installer-…-linux-x64.tar.gz</code> and run <strong><code>NOVA-Installer</code></strong>.</li>

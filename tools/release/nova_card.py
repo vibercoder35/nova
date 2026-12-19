@@ -56,12 +56,18 @@ KNOWN_NOVA_FILES = [PAYLOAD, "NOVA12.BIN", "NOVA13.BIN", "NOVALUTS.BIN", "THEME2
                     MANIFEST_NAME]
 # Files that NOVA or its camera modes create on the card. A release must never contain them.
 NOVA_CREATED_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|NOVA\d{4}\.BMP|"
-                             r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)$", re.IGNORECASE)
+                             r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)\Z", re.IGNORECASE)
 # Root names that collide with folders the installer or NOVA uses on the card.
 RESERVED_ROOT_NAMES = frozenset({LUTS_DIR.upper(), "GX80HOLD", BACKUP_DIR.upper(), REMOVED_DIR.upper()})
-NAME_83_RE = re.compile(r"^[A-Z0-9_~!#$%&'()@^{}-]{1,8}(\.[A-Z0-9_~!#$%&'()@^{}-]{1,3})?$")
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
-SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+NAME_83_RE = re.compile(r"^[A-Z0-9_~!#$%&'()@^{}-]{1,8}(\.[A-Z0-9_~!#$%&'()@^{}-]{1,3})?\Z")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
+SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
+DOS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                              "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"})
+
+
+def is_dos_reserved(name: str) -> bool:
+    return name.split(".", 1)[0].upper() in DOS_DEVICE_NAMES
 
 EXIT_OK, EXIT_MISMATCH, EXIT_USAGE, EXIT_WRITE = 0, 1, 2, 3
 
@@ -106,19 +112,23 @@ def unique_dir(parent: Path, name: str) -> Path:
 def check_member_path(path) -> str:
     if not isinstance(path, str) or not path:
         raise NovaError("manifest: file entry without a path")
-    if "\\" in path or path.startswith("/") or ":" in path:
+    if "\x00" in path or "\\" in path or path.startswith("/") or ":" in path:
         raise NovaError(f"manifest: unsafe path {path!r}")
     parts = PurePosixPath(path).parts
-    if any(p in ("", ".", "..") for p in parts) or len(parts) > 2:
+    if not parts or any(p in ("", ".", "..") for p in parts) or len(parts) > 2:
         raise NovaError(f"manifest: unsafe path {path!r}")
+    if path != "/".join(parts):
+        raise NovaError(f"manifest: path {path!r} is not in canonical form")
     if len(parts) == 2 and parts[0] != LUTS_DIR:
         raise NovaError(f"manifest: only the LUTS folder may contain files, not {path!r}")
     base = parts[-1]
     if len(parts) == 1 and base.upper() in RESERVED_ROOT_NAMES:
         raise NovaError(f"manifest: {path!r} collides with a folder NOVA uses on the card")
-    if path != README_NAME and not NAME_83_RE.match(base):
+    if is_dos_reserved(base):
+        raise NovaError(f"manifest: {path!r} is a reserved device name on Windows/FAT")
+    if path != README_NAME and not NAME_83_RE.fullmatch(base):
         raise NovaError(f"manifest: {path!r} is not an 8.3 name the camera can read")
-    if NOVA_CREATED_RE.match(base):
+    if NOVA_CREATED_RE.fullmatch(base):
         raise NovaError(f"manifest: {path!r} is created by NOVA on the card and must not be in a release")
     return path
 
@@ -134,8 +144,16 @@ def validate_manifest(m) -> dict:
     if fmt > SUPPORTED_FORMAT:
         raise NovaError(f"manifest format {fmt} is newer than this tool understands ({SUPPORTED_FORMAT}); "
                         f"please get the latest nova_card.py", EXIT_USAGE)
-    if not isinstance(m.get("version"), str) or not SEMVER_RE.match(m["version"]):
+    if not isinstance(m.get("version"), str) or not SEMVER_RE.fullmatch(m["version"]):
         raise NovaError("manifest: missing or invalid version")
+    if "firmware" in m:
+        fw = m["firmware"]
+        if isinstance(fw, list):
+            valid_fw = bool(fw) and all(isinstance(x, str) and x for x in fw)
+        else:
+            valid_fw = isinstance(fw, str) and bool(fw)
+        if not valid_fw:
+            raise NovaError("manifest: invalid firmware field")
     lvl = m.get("loader_api_level")
     if not isinstance(lvl, int) or isinstance(lvl, bool) or lvl < 1:
         raise NovaError("manifest: missing or invalid loader_api_level")
@@ -152,7 +170,7 @@ def validate_manifest(m) -> dict:
         seen.add(p.upper())
         if isinstance(f.get("size"), bool) or not isinstance(f.get("size"), int) or f["size"] < 0:
             raise NovaError(f"manifest: bad size for {p}")
-        if not isinstance(f.get("sha256"), str) or not SHA_RE.match(f["sha256"]):
+        if not isinstance(f.get("sha256"), str) or not SHA_RE.fullmatch(f["sha256"]):
             raise NovaError(f"manifest: bad sha256 for {p}")
     if PAYLOAD not in seen:
         raise NovaError(f"manifest: release does not contain {PAYLOAD}")
@@ -173,13 +191,17 @@ class Release:
                     raise NovaError(f"archive has {len(infos)} entries - too many for a NOVA release "
                                     f"(limit {MAX_ARCHIVE_MEMBERS})")
                 all_names = [i.filename for i in infos]
+                dirs = [i.filename for i in infos if i.is_dir() or i.filename.endswith("/")]
+                if dirs:
+                    raise NovaError("archive contains directory entries (not allowed in a NOVA release): "
+                                    + ", ".join(repr(n) for n in dirs[:5]))
                 if len({n.upper() for n in all_names}) != len(all_names):
                     raise NovaError("archive has duplicate entry names")
                 total = sum(i.file_size for i in infos)
                 if total > MAX_ARCHIVE_BYTES:
                     raise NovaError(f"archive expands to {total} bytes - too big for a NOVA release "
                                     f"(limit {MAX_ARCHIVE_BYTES})")
-                names = [n for n in all_names if not n.endswith("/")]
+                names = all_names
                 if MANIFEST_NAME not in names:
                     raise NovaError(f"{MANIFEST_NAME} is missing - not a NOVA release archive")
                 minfo = zf.getinfo(MANIFEST_NAME)
@@ -320,11 +342,18 @@ def write_file(dst: Path, data: bytes) -> None:
     '*.novatmp' and the camera could not find it.)"""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".novatmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
     fsync_dir(dst.parent)
 
 
@@ -506,7 +535,7 @@ def cmd_remove(a) -> int:
         if p is not None and p.is_file():
             found.append(p)
     for e in sorted(os.scandir(card), key=lambda e: e.name):
-        if e.is_file() and NOVA_CREATED_RE.match(e.name) and e.name.upper() != SETTINGS:
+        if e.is_file() and NOVA_CREATED_RE.fullmatch(e.name) and e.name.upper() != SETTINGS:
             found.append(card / e.name)
     if not found:
         say("No NOVA files found on this card; nothing to do.")

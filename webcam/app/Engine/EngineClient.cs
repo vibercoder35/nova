@@ -15,9 +15,9 @@ public sealed record EngineMessage(string Type, JsonElement Json)
     public string Str(string name, string def = "") =>
         Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? def : def;
     public int Int(string name, int def = 0) =>
-        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : def;
+        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : def;
     public double Num(string name, double def = 0) =>
-        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : def;
+        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var n) ? n : def;
     public List<JsonElement> Array(string name)
     {
         var r = new List<JsonElement>();
@@ -28,15 +28,32 @@ public sealed record EngineMessage(string Type, JsonElement Json)
 }
 
 /// <summary>Starts the webcam engine (a hidden helper program) and talks to it in JSON lines.</summary>
-public sealed class EngineClient : IDisposable
+public class EngineClient : IDisposable
 {
     private Process? _proc;
     private readonly object _writeLock = new();
     public event Action<EngineMessage>? Message;
     public event Action<int, string>? Exited;
-    public bool Running
+    public virtual bool Running
     {
         get { try { return _proc is { HasExited: false }; } catch (Exception) { return false; } }
+    }
+
+    internal void RaiseMessage(EngineMessage m) => Message?.Invoke(m);
+    internal void RaiseExited(int code, string stderr) => Exited?.Invoke(code, stderr);
+
+    /// <summary>Remove inherited Python variables that can redirect imports or stop the bundled interpreter, then set
+    /// the small controlled environment the engine needs.</summary>
+    internal static void ConfigurePythonEnvironment(ProcessStartInfo psi)
+    {
+        var keys = new List<string>();
+        foreach (var key in psi.Environment.Keys)
+            if (key.StartsWith("PYTHON", StringComparison.OrdinalIgnoreCase)) keys.Add(key);
+        foreach (var key in keys) psi.Environment.Remove(key);
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+        psi.Environment["PYTHONUTF8"] = "1";
+        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        psi.Environment["PYTHONNOUSERSITE"] = "1";
     }
 
     /// <summary>GX80_ENGINE_CMD (development), the engine shipped next to the app, then the development tree.</summary>
@@ -64,10 +81,20 @@ public sealed class EngineClient : IDisposable
         {
             var eng = Path.Combine(d.FullName, "engine");
             if (File.Exists(Path.Combine(eng, "gx80webcam", "__main__.py")))
-                return (OperatingSystem.IsWindows() ? "python" : "python3",
-                        new List<string> { "-W", "ignore", "-m", "gx80webcam", "engine" }, eng);
+            {
+                var repo = d.Parent?.FullName ?? d.FullName;
+                return (FindPython(repo), new List<string> { "-W", "ignore", "-m", "gx80webcam", "engine" }, eng);
+            }
         }
         throw new FileNotFoundException("The webcam engine was not found next to the application.");
+    }
+
+    internal static string FindPython(string repoRoot)
+    {
+        var venv = Path.GetFullPath(Path.Combine(repoRoot, ".venv", OperatingSystem.IsWindows() ? "Scripts" : "bin",
+                                                 OperatingSystem.IsWindows() ? "python.exe" : "python"));
+        if (File.Exists(venv)) return venv;
+        return OperatingSystem.IsWindows() ? "python" : "python3";
     }
 
     /// <summary>Splits a command line into arguments. Single and double quotes keep spaces inside one argument
@@ -105,7 +132,7 @@ public sealed class EngineClient : IDisposable
         return parts;
     }
 
-    public void Start()
+    public virtual void Start()
     {
         var (file, args, wd) = Locate();
         var psi = new ProcessStartInfo(file)
@@ -121,10 +148,7 @@ public sealed class EngineClient : IDisposable
             StandardErrorEncoding = new UTF8Encoding(false),
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-        psi.Environment["PYTHONUNBUFFERED"] = "1";
-        psi.Environment["PYTHONUTF8"] = "1";
-        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
-        psi.Environment["PYTHONNOUSERSITE"] = "1";
+        ConfigurePythonEnvironment(psi);
         _proc = Process.Start(psi) ?? throw new InvalidOperationException("The engine could not be started.");
         var stderr = new StringBuilder();
         _proc.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (stderr) { stderr.AppendLine(e.Data); if (stderr.Length > 4000) stderr.Remove(0, stderr.Length - 4000); } };
@@ -152,13 +176,16 @@ public sealed class EngineClient : IDisposable
                 }
             }
             catch (Exception) { /* pipe closed */ }
-            await Task.Run(() => proc.WaitForExit());
+            var exitCode = -1;
+            try { await Task.Run(() => proc.WaitForExit()); exitCode = proc.ExitCode; } catch (Exception) { }
             string err; lock (stderr) err = stderr.ToString();
-            Exited?.Invoke(proc.ExitCode, err);
+            try { Exited?.Invoke(exitCode, err); }
+            catch (Exception) { /* a faulty handler must not leave the process handle open */ }
+            finally { try { proc.Dispose(); } catch (Exception) { } }
         });
     }
 
-    public void Send(object o)
+    public virtual bool Send(object o)
     {
         var line = JsonSerializer.Serialize(o);
         lock (_writeLock)
@@ -166,30 +193,46 @@ public sealed class EngineClient : IDisposable
             var p = _proc;
             try
             {
-                if (p is not { HasExited: false }) return;
+                if (p is not { HasExited: false }) return false;
                 p.StandardInput.WriteLine(line);
                 p.StandardInput.Flush();
+                return true;
             }
-            catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { }
+            catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { return false; }
         }
     }
 
-    public void StartStream(string res, bool test, bool hud) =>
+    public virtual bool StartStream(string res, bool test, bool hud) =>
         Send(new Dictionary<string, object> { ["t"] = "start", ["res"] = res, ["test"] = test, ["hud"] = hud });
-    public void StopStream() => Send(new Dictionary<string, object> { ["t"] = "stop" });
-    public void RequestHelp() => Send(new Dictionary<string, object> { ["t"] = "help" });
-    public void RequestEnv() => Send(new Dictionary<string, object> { ["t"] = "env" });
+    public virtual bool StopStream() => Send(new Dictionary<string, object> { ["t"] = "stop" });
+    public virtual bool RequestHelp() => Send(new Dictionary<string, object> { ["t"] = "help" });
+    public virtual bool RequestEnv() => Send(new Dictionary<string, object> { ["t"] = "env" });
 
     /// <summary>Ask the engine to stop the camera-side stream and exit; wait briefly so that the camera is left tidy.</summary>
-    public void Quit(int waitMs = 12000)   // longer than the engine's own 10 s stop wait (engine.py)
+    public virtual void Quit(int waitMs = 12000)   // longer than the engine's own 10 s stop wait (engine.py)
     {
         Send(new Dictionary<string, object> { ["t"] = "quit" });
-        try { _proc?.WaitForExit(waitMs); } catch { }
-        try { if (_proc is { HasExited: false }) _proc.Kill(); } catch { }
+        CloseInput();
+        try { if (_proc is { HasExited: false }) _proc.WaitForExit(waitMs); } catch { }
+        try
+        {
+            if (_proc is { HasExited: false })
+            {
+                _proc.Kill(entireProcessTree: true);
+                _proc.WaitForExit(2000);
+            }
+        }
+        catch { }
     }
 
-    public void Dispose()
+    private void CloseInput()
     {
         try { if (_proc is { HasExited: false }) _proc.StandardInput.Close(); } catch { }
+    }
+
+    public virtual void Dispose()
+    {
+        CloseInput();
+        try { _proc?.Dispose(); } catch { }
     }
 }

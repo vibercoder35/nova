@@ -5,9 +5,10 @@
 #include "lutgroups.h"
 #include "g9menu.h"   /* G9P */
 #include "i18n.h"
+#include "bounded.h"
 #define N(a) (int)(sizeof(a) / sizeof(a[0]))
 #ifndef NOVA_VERSION
-#define NOVA_VERSION "slim 1"
+#define NOVA_VERSION "1.0.0"
 #endif
 static void look_changed(item *it) { (void)it; feat_apply_look(); }
 static void limit_changed(item *it) { (void)it; feat_apply_rec_limit(); menu_toast(feat_status(), 1800); }
@@ -147,7 +148,7 @@ static const char *inf_variant(item *it)
     (void)it; static char b[40];
     if (!feat_film_is_lut(cfg.look)) return "No film variants";
     if (!feat_film_nvar(cfg.look)) return "Only one scan";
-    b[0] = 0; s_cat(b, cfg.film_var ? feat_film_var_name(cfg.look, cfg.film_var) : "Canonical"); return b;
+    b[0] = 0; s_cat_n(b, sizeof b, cfg.film_var ? feat_film_var_name(cfg.look, cfg.film_var) : "Canonical"); return b;
 }
 static void grain_changed(item *it) { (void)it; feat_grain_changed(); menu_toast(feat_status(), 1400); }
 static const char *const GRAINS[] = {"Film default", "Off", "Low", "Standard", "High"};
@@ -263,7 +264,15 @@ static item it_tools[] = {
  G9P_TOOLS_ITEMS,   /* G9P */
 };
 static const char *inf_shots(item *it) { (void)it; static char b[16]; fmt_int(b, (int)p_peek32(0x41e04)); return b; }
-static const char *inf_fw(item *it) { (void)it; return "1.2 + loader v6"; }
+static const char *inf_fw(item *it)
+{
+    (void)it;
+#if defined(NOVA_FW) && NOVA_FW == 13
+    return "1.3 + loader v6";
+#else
+    return "1.2 + loader v6";
+#endif
+}
 static const char *inf_ver(item *it) { (void)it; return NOVA_VERSION; }
 static item it_about[] = {
  {"NOVA", IT_INFO, 0, IC_AUTO_AWESOME, 0, 0,0, 0,0,0,0, 0, 0, "Runs from the SD card, in RAM only. Battery out = gone.", inf_ver},

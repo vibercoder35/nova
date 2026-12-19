@@ -14,9 +14,9 @@ public sealed record EngineMessage(string Type, JsonElement Json)
     public string Str(string name, string def = "") =>
         Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? def : def;
     public int Int(string name, int def = 0) =>
-        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : def;
+        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : def;
     public long Long(string name, long def = 0) =>
-        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : def;
+        Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : def;
     public bool Bool(string name, bool def = false) =>
         Json.TryGetProperty(name, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)
             ? v.GetBoolean() : def;
@@ -24,21 +24,39 @@ public sealed record EngineMessage(string Type, JsonElement Json)
     {
         var r = new List<string>();
         if (Json.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
-            foreach (var x in v.EnumerateArray()) r.Add(x.GetString() ?? "");
+            foreach (var x in v.EnumerateArray())
+                if (x.ValueKind == JsonValueKind.String) r.Add(x.GetString() ?? "");
         return r;
     }
 }
 
 /// <summary>Starts the installer engine (a hidden helper program) and talks to it in JSON lines.</summary>
-public sealed class EngineClient : IDisposable
+public class EngineClient : IDisposable
 {
     private Process? _proc;
     private readonly object _writeLock = new();
     public event Action<EngineMessage>? Message;
     public event Action<int, string>? Exited;      // exit code, last stderr text
-    public bool Running
+    public virtual bool Running
     {
         get { try { return _proc is { HasExited: false }; } catch (Exception) { return false; } }
+    }
+
+    internal void RaiseMessage(EngineMessage m) => Message?.Invoke(m);
+    internal void RaiseExited(int code, string stderr) => Exited?.Invoke(code, stderr);
+
+    /// <summary>Remove inherited Python variables that can redirect imports or stop the bundled interpreter, then set
+    /// the small controlled environment the engine needs.</summary>
+    internal static void ConfigurePythonEnvironment(ProcessStartInfo psi)
+    {
+        var keys = new List<string>();
+        foreach (var key in psi.Environment.Keys)
+            if (key.StartsWith("PYTHON", StringComparison.OrdinalIgnoreCase)) keys.Add(key);
+        foreach (var key in keys) psi.Environment.Remove(key);
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+        psi.Environment["PYTHONUTF8"] = "1";
+        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        psi.Environment["PYTHONNOUSERSITE"] = "1";
     }
 
     /// <summary>How the engine is started. Order: GX80_ENGINE_CMD (development), the bundled engine next to the
@@ -154,8 +172,9 @@ public sealed class EngineClient : IDisposable
         return Path.Combine(string.IsNullOrEmpty(xdg) ? Path.Combine(home, ".local", "share") : xdg, "nova-installer");
     }
 
-    public void Start(bool demo, string? nova = null, string? mode = null)
+    public virtual void Start(bool demo, string? nova = null, string? mode = null)
     {
+        if (Running) throw new InvalidOperationException("The installer engine is already running.");
         var (file, args, wd) = Locate(demo, nova, mode);
         var psi = new ProcessStartInfo(file)
         {
@@ -170,10 +189,7 @@ public sealed class EngineClient : IDisposable
             StandardErrorEncoding = new UTF8Encoding(false),
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-        psi.Environment["PYTHONUNBUFFERED"] = "1";
-        psi.Environment["PYTHONUTF8"] = "1";
-        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
-        psi.Environment["PYTHONNOUSERSITE"] = "1";
+        ConfigurePythonEnvironment(psi);
         if (Environment.GetEnvironmentVariable("GX80_DATADIR") == null && IsBundled(wd))
         {
             // an installed app writes only to the user's own folder (logs, calibration copy, built packages);
@@ -207,13 +223,16 @@ public sealed class EngineClient : IDisposable
                 }
             }
             catch (Exception) { /* pipe closed */ }
-            await Task.Run(() => proc.WaitForExit());
+            var exitCode = -1;
+            try { await Task.Run(() => proc.WaitForExit()); exitCode = proc.ExitCode; } catch (Exception) { }
             string err; lock (stderr) err = stderr.ToString();
-            Exited?.Invoke(proc.ExitCode, err);
+            try { Exited?.Invoke(exitCode, err); }
+            catch (Exception) { /* a faulty handler must not leave the process handle open */ }
+            finally { try { proc.Dispose(); } catch (Exception) { } }
         });
     }
 
-    private void Send(object o)
+    private bool Send(object o)
     {
         var line = JsonSerializer.Serialize(o);
         lock (_writeLock)
@@ -221,28 +240,43 @@ public sealed class EngineClient : IDisposable
             var p = _proc;
             try
             {
-                if (p is not { HasExited: false }) return;
+                if (p is not { HasExited: false }) return false;
                 p.StandardInput.WriteLine(line);
                 p.StandardInput.Flush();
+                return true;
             }
-            catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { }
+            catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { return false; }
         }
     }
 
-    public void Reply(string id, object? value) => Send(new Dictionary<string, object?> { ["t"] = "reply", ["id"] = id, ["value"] = value });
-    public void Cancel() => Send(new Dictionary<string, object?> { ["t"] = "cancel" });
+    public virtual void Reply(string id, object? value) => Send(new Dictionary<string, object?> { ["t"] = "reply", ["id"] = id, ["value"] = value });
+    public virtual void Cancel() => Send(new Dictionary<string, object?> { ["t"] = "cancel" });
 
-    /// <summary>Stop the engine politely, wait briefly, then kill it if it is still running.</summary>
-    public void Quit(int waitMs = 5000)
+    /// <summary>Stop the engine politely, wait briefly, then kill the whole process tree if it is still running.</summary>
+    public virtual void Quit(int waitMs = 5000)
     {
         Cancel();
-        try { if (_proc is { HasExited: false }) _proc.StandardInput.Close(); } catch { }
-        try { _proc?.WaitForExit(waitMs); } catch { }
-        try { if (_proc is { HasExited: false }) _proc.Kill(); } catch { }
+        CloseInput();
+        try { if (_proc is { HasExited: false }) _proc.WaitForExit(waitMs); } catch { }
+        try
+        {
+            if (_proc is { HasExited: false })
+            {
+                _proc.Kill(entireProcessTree: true);
+                _proc.WaitForExit(2000);
+            }
+        }
+        catch { }
     }
 
-    public void Dispose()
+    private void CloseInput()
     {
         try { if (_proc is { HasExited: false }) _proc.StandardInput.Close(); } catch { }
+    }
+
+    public virtual void Dispose()
+    {
+        CloseInput();
+        try { _proc?.Dispose(); } catch { }
     }
 }

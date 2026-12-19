@@ -148,11 +148,19 @@ def run(argv_in=None, out=None) -> int:
         elif not isinstance(cmd, dict):
             continue
         t = cmd.get("t")
-        if t == "start" and not (eng and eng.running):
-            res = cmd.get("res") or core.default_resolution()
-            eng = core.Engine(res, test=bool(cmd.get("test")), events=events, hud=bool(cmd.get("hud")))
-            eng.start()
-            threading.Thread(target=preview_thread, args=(eng,), name="gx80-preview", daemon=True).start()
+        if t == "start":
+            if eng and eng.running:
+                wire.send(t="warn", text="The previous camera stream or webcam output is still stopping. "
+                                         "Wait a moment, then press Start again.")
+            else:
+                res = cmd.get("res") or core.default_resolution()
+                eng = core.Engine(res, test=bool(cmd.get("test")), events=events, hud=bool(cmd.get("hud")))
+                try:
+                    eng.start()
+                except Exception as e:
+                    wire.send(t="warn", text=str(e))
+                else:
+                    threading.Thread(target=preview_thread, args=(eng,), name="gx80-preview", daemon=True).start()
         elif t == "stop" and eng and eng.running:
             eng.stop_evt.set()                 # the worker reports 'stopped'
             eng.frame_evt.set()

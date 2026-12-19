@@ -385,23 +385,36 @@ class Engine:
         self.out_written = 0
         self.thread = None
         self.src = None
+        self.pump = None                      # active OutputPump (kept while a stuck output thread is still alive)
+        self.OUTPUT_CLOSE_TIMEOUT = 3.0
+
+    def _pump_alive(self) -> bool:
+        p = self.pump
+        t = getattr(p, "t", None) if p is not None else None
+        return bool(t is not None and t.is_alive())
 
     # -- control (any thread)
     def start(self):
+        if self.running:
+            raise RuntimeError("the previous capture session or output is still stopping")
+        self.stop_evt.clear()
+        self.frame_evt.clear()
         self.thread = threading.Thread(target=self._run, name="gx80-engine", daemon=True)
         self.thread.start()
 
     def stop(self, timeout: float = 5.0) -> bool:
-        """Ask the worker to stop and wait; returns True when it has finished (camera stream stopped)."""
+        """Ask the worker to stop and wait; returns True when it has finished and no output is still open."""
         self.stop_evt.set()
+        self.frame_evt.set()
         if self.thread is not None:
             self.thread.join(timeout)
-            return not self.thread.is_alive()
-        return True
+            if self.thread.is_alive():
+                return False
+        return not self._pump_alive()
 
     @property
     def running(self) -> bool:
-        return self.thread is not None and self.thread.is_alive()
+        return (self.thread is not None and self.thread.is_alive()) or self._pump_alive()
 
     def snapshot(self):
         with self.lock:
@@ -451,6 +464,7 @@ class Engine:
                         self._emit("warn", s)
                     self.url = next((o.url for o in outs if isinstance(o, HttpOutput)), None)
                     pump = OutputPump(outs, on_warn=lambda s: self._emit("warn", s))
+                    self.pump = pump
                     self._emit("started", {"outputs": [o.label or o.name for o in outs], "url": self.url})
                 pump.put(fr)
                 n_win += 1
@@ -481,7 +495,18 @@ class Engine:
                 self._emit("warn", "Stopping the camera stream failed: %s" % e)
             if pump is not None:
                 self.out_written = pump.written
-                pump.close()
+                try:
+                    closed = pump.close(self.OUTPUT_CLOSE_TIMEOUT)
+                except Exception as e:
+                    closed = False
+                    self._emit("warn", "Stopping the webcam outputs failed: %s" % e)
+                else:
+                    if not closed:
+                        self._emit("warn", "The webcam outputs did not stop within %.1f s; "
+                                          "they are still open and a new start is blocked until they close."
+                                   % self.OUTPUT_CLOSE_TIMEOUT)
+                if closed and self.pump is pump:
+                    self.pump = None
             self._emit("stopped")
 
     def _explain(self, e, during):

@@ -142,13 +142,18 @@ static void guides_update(void)
 /* NOVA task, menu closed, every loop (~30 ms): decide what is visible, redraw what changed, let the HUD write it */
 void ovl_tick(u32 now)
 {
-    char t[80]; int k = feat_chip_text(t);
+    char t[80]; int k = feat_chip_text(t, (int)sizeof t);
     int feat_boot_chip_pending(void);
     int want_any = k || feat_boot_chip_pending() || cfg.guides || cfg.rec_frame2 || cfg.safe;
     if (!ready || !hud_installed()) { if (!want_any || !ovl_init()) return; }
     /* chip */
-    int same = k == chip_kind; for (int i = 0; same && (t[i] || chip_txt[i]); i++) if (t[i] != chip_txt[i]) same = 0;
-    if (!same) { for (int i = 0; i < 80; i++) { chip_txt[i] = t[i]; if (!t[i]) break; } chip_kind = k; hud_invalidate(e_chip); }
+    int same = k == chip_kind;
+    for (int i = 0; same && i < (int)sizeof chip_txt; i++) { if (t[i] != chip_txt[i]) same = 0; else if (!t[i]) break; }
+    if (!same) {
+        for (int i = 0; i + 1 < (int)sizeof chip_txt; i++) { chip_txt[i] = t[i]; if (!t[i]) break; }
+        chip_txt[sizeof chip_txt - 1] = 0;
+        chip_kind = k; hud_invalidate(e_chip);
+    }
     { int boot = (k & 0xff) == 5 || (k & 0xff) == 6;
       if (boot != chip_fixed) { u32 irq; hud_lock(&irq);
           if (boot) { e_chip->slot = HUD_SLOT_FIXED; hud_place(e_chip, CHIP_BOOT_X, CHIP_BOOT_Y); }

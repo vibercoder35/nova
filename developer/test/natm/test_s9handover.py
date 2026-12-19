@@ -117,5 +117,22 @@ ui_task(); scan(0, 10); tdone = value_text(); g1 = s32(call(SYM['nm_get'], FM))
 scan(0, 60); tlast = value_text()
 check('B: Focus Mode AFS -> MF with the UI job 200 ms late: shown "%s" -> at choice "%s", before the job "%s" (nm_get %d), 100 ms after the job "%s" (nm_get %d), later "%s"' % (t0, tsel, tlate, g_before, tdone, g1, tlast),
       g_before == v0 and g1 == 3 and tsel == tdone == tlast and tdone != t0)
-# B2: a refused value in the job is corrected: force a mismatch by committing then restoring the mirror before the poll
+# B2: a refused value in the job is corrected: force a mismatch by blocking the l2 handler, then check the optimistic
+# value is shown at once and the real value comes back after nm_poll reports NM_R_NOTAKE.
+call(SYM['s9_test_find_nat'], FM); scan(0, 3); t_rest = value_text(); v_cur = s32(call(SYM['nm_get'], FM))
+press('MENU'); scan(0, 3); alt = -1
+for _ in range(10):
+    c = misc(8)
+    if c >= 0 and c != v_cur: alt = c; break
+    press('UP')
+NOOP = 0x231660; _prev_hook = E.HOOKS.get(NOOP)
+def _noop_l2(): E.ret(0)
+E.HOOKS[NOOP] = _noop_l2; E.mu.hook_add(E.UC_HOOK_CODE, E.code, begin=NOOP, end=NOOP)
+scan(K['MENU'], 6, ui=False); scan(0, 4, ui=False); t_opt = value_text(); g_before2 = s32(call(SYM['nm_get'], FM))
+ui_task()
+if _prev_hook is None: E.HOOKS.pop(NOOP, None)
+else: E.HOOKS[NOOP] = _prev_hook
+scan(0, 10); t_fixed = value_text(); g_after2 = s32(call(SYM['nm_get'], FM)); reason2 = s32(call(SYM['nm_last_reason']))
+check('B2: refused job: optimistic "%s" (real "%s"), then corrected to "%s" with reason %d' % (t_opt, t_rest, t_fixed, reason2),
+      alt >= 0 and g_before2 == v_cur and g_after2 == v_cur and t_opt != t_rest and t_fixed == t_rest and reason2 == 20)
 print('%d passed, %d failed' % tuple(npass)); print('ALL PASS' if ok else 'SOME FAILED'); sys.exit(0 if ok else 1)

@@ -330,6 +330,7 @@ class TestVersionAndChecksums(unittest.TestCase):
                 return fake_made
 
             with mock.patch.object(bi, "package", side_effect=fake_package), \
+                 mock.patch.object(bi, "read_engine_version", return_value="1.1.0"), \
                  mock.patch.object(bi, "OUT", tmp), \
                  mock.patch.object(bi, "WORK", tmp / "work"), \
                  mock.patch.object(bi, "merge_checksums") as merge, \

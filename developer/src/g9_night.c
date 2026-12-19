@@ -13,6 +13,7 @@
  *               blue tint 0x7c056434[31:16] channel 3's).
  */
 #include "g9ports.h"
+void p_poke32_j(u32 a, u32 v);             /* fw.c: write plus warm-restart journal (table survives a warm restart) */
 
 #define MTX_STATE   0x01d75f3cu
 #define MTX_TABLE   0x01d75f44u
@@ -52,16 +53,23 @@ static const struct chk checks[] = {
     { 0x002b6e64, ACT_OUT },
 };
 
+static int table_identity(void)              /* stock identity table: enable 0/1, widths 4, increments 16 */
+{
+    for (u32 out = 0; out < 2; out++) for (u32 ch = 0; ch < 3; ch++) {
+        u32 b = ch * 11u;
+        if (p_peek32(tab_addr(b, out)) > 1u) return 0;
+        if (p_peek32(tab_addr(b + 1u, out)) != 0x44444444u || p_peek32(tab_addr(b + 2u, out)) != 0x44444444u) return 0;
+        for (u32 i = 3; i < 11; i++) if (p_peek32(tab_addr(b + i, out)) != 0x00100010u) return 0;
+    }
+    return 1;
+}
 int g9_night_init(void)
 {
     u32 i;
     verified = 0;
     for (i = 0; i < sizeof(checks) / sizeof(checks[0]); i++)
         if (p_peek32(checks[i].addr) != checks[i].val) { p_log("night: fw mismatch"); return G9P_ERR_VERSION; }
-    /* the table must be in the stock layout: channel enables at word 0, 11, 22 are 0 or 1 */
-    for (i = 0; i < 2; i++)
-        if (p_peek32(tab_addr(0, i)) > 1 || p_peek32(tab_addr(11, i)) > 1 || p_peek32(tab_addr(22, i)) > 1)
-            { p_log("night: table?"); return G9P_ERR_VERSION; }
+    if (!table_identity()) { p_log("night: table?"); return G9P_ERR_VERSION; }
     verified = 1;
     return 0;
 }
@@ -102,7 +110,7 @@ static void write_table(int restore)
     cpsr = p_call(IRQ_LOCK, 0, 0, 0, 0);
     for (out = 0; out < 2; out++)
         for (i = 0; i < MTX_WORDS; i++)
-            p_poke32(tab_addr(i, out), restore ? orig_tab[i * 2 + out] : want[out][i]);
+            p_poke32_j(tab_addr(i, out), restore ? orig_tab[i * 2 + out] : want[out][i]);
     if (a <= 1) p_poke32(MTX_STATE, a);
     p_call(IRQ_RESTORE, cpsr, 0, 0, 0);
 }
@@ -148,6 +156,7 @@ int g9_night_apply(const g9_night_cfg *c)
     master = (c->lcd_on || c->evf_on);
     if (!master) { g9_night_remove(); return 0; }
     if (!have_orig) {
+        if (!table_identity()) return G9P_ERR_STATE;   /* a stale/foreign table is not a valid restore target */
         for (i = 0; i < MTX_WORDS; i++) {
             orig_tab[i * 2]     = p_peek32(tab_addr(i, 0));
             orig_tab[i * 2 + 1] = p_peek32(tab_addr(i, 1));

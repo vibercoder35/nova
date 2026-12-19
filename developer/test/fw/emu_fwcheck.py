@@ -11,7 +11,8 @@ B. Card dispatcher (out/card/GX80LDR.BIN): on v1.2 it loads a:\\NOVA12.BIN, on v
    own fs_open/fs_read/fs_close, checks the GXLD magic, calls the payload entry; the started NOVA identifies its firmware
    and waits (stage WAIT). Missing file -> returns -201, nothing called. Unknown firmware -> -199, no file opened.
    File that is not a payload -> -203, entry not called. Card re-inserted while NOVA runs: dispatcher copied over the
-   first bytes of the running payload, reload, entry returns 1 (task alive), the payload image is intact again.
+   first bytes of the running payload; b20 sees the live journal, loads nothing, returns 1 (task alive), and the
+   payload beyond the dispatcher stays intact.
 usage (from mod/): ../.venv/bin/python test/fw/emu_fwcheck.py"""
 import os, sys, struct
 from unicorn import *
@@ -151,11 +152,12 @@ else:
         m.run_task(10); b = boot_rec(m, s)
         check(f'dispatcher on v1.{fw[1]}: NOVA task waits for the camera (stage {b[1]}), no firmware code run but kernel + fs ({len(m.viol)} violations, {len(m.code_writes)} code writes)',
               b[1] == 2 and not m.viol and not m.code_writes)
-        # card re-inserted while NOVA runs: loader copies the dispatcher over the running image, dispatcher reloads
+        # card re-inserted while NOVA runs: loader copies the dispatcher over the running image; b20 sees the live
+        # journal (uh_run) and loads nothing (emu_warm.py W5 checks the hooks/journal keep running NOVA intact)
         m.mu.mem_write(0x800000, D); m.mu.ctl_remove_cache(0x800000, 0x800000 + len(D)); m.opened = []; n_tasks = len(m.tasks); r2 = m.call(0x800008)
-        img = bytes(m.mu.mem_read(0x800000, len(F[want])))
-        check(f'dispatcher on v1.{fw[1]}, card re-inserted while NOVA runs: reload {m.opened}, entry returns 1 (task alive: {r2}), no second task, image intact',
-              r2 == 1 and len(m.tasks) == n_tasks and m.opened == [want] and same_img(img) and not m.viol)
+        img = bytes(m.mu.mem_read(0x800000, len(F[want]))); nD = len(D)
+        check(f'dispatcher on v1.{fw[1]}, card re-inserted while NOVA runs: loads nothing ({m.opened}), entry returns 1 (task alive: {r2}), no second task, payload beyond dispatcher intact',
+              r2 == 1 and len(m.tasks) == n_tasks and m.opened == [] and img[:nD] == D and img[nD:lm] == F[want][nD:lm] and img[lm + 4:] == F[want][lm + 4:] and not m.viol)
         # missing file
         m = Machine(fw, files={}); m.mu.mem_write(0x800000, D); r = m.call(0x800008)
         check(f'dispatcher on v1.{fw[1]} without {want}: returns {r - (1 << 32) if r >= 1 << 31 else r} (-201), no entry called, no task', r == (-201) & 0xffffffff and not m.tasks and not m.viol)

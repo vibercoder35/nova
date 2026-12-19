@@ -25,17 +25,24 @@ public partial class MainWindow : Window
         };
     }
 
-    // Closing waits for the engine (up to ~7 s while it stops the camera stream). Keep the window open and the UI
-    // thread free, run the wait on a background task, then close the window for real once.
+    // Closing waits for the engine (up to ~12 s while it stops the camera stream, then kills it). Keep the window
+    // open and the UI thread free, disable input while closing, run the wait on a background task, then close once.
     private async void OnClosing(object? sender, WindowClosingEventArgs e)
     {
         if (_allowClose) return;
         e.Cancel = true;
         if (_shutDownStarted) return;
         _shutDownStarted = true;
-        try { await Task.Run(() => _vm.ShutDown()); }
-        catch (Exception) { /* the window must still close */ }
+        _vm.BeginClose();
+        IsEnabled = false;
+        await ShutDownAsync(_vm);
         _allowClose = true;
         Close();
+    }
+
+    internal static async Task ShutDownAsync(MainViewModel vm)
+    {
+        try { await Task.Run(() => vm.ShutDown()); }
+        catch (Exception) { /* the window must still close */ }
     }
 }

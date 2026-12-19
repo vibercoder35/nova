@@ -16,6 +16,13 @@
 # unclassified literal. The card dispatcher (out/card/: GX80LDR.BIN + NOVA12.BIN + NOVA13.BIN) is made by CARD=1 (both).
 set -e
 cd "$(dirname "$0")"; BASE=${1:-0x80c000}; SDK=${SDK:-sdk}
+FLAVOUR=${FLAVOUR:-both}
+VERSION=${VERSION:-1.0.0}; export VERSION
+case "$VERSION" in *[!0-9A-Za-z.+-]*|'') echo "VERSION must be a version like 1.0.0 or 1.0.0-rc.1" >&2; exit 2 ;; esac
+if [ -n "$CARD" ]; then
+  rm -rf out/card
+  if [ "$FLAVOUR" = test ]; then echo "CARD=1 needs release payloads: FLAVOUR=test is not supported" >&2; exit 2; fi
+fi
 FW=${FW:-12}
 if [ "$FW" = 13 ] && [ -z "$NOVA_GEN13" ]; then
   PY=${PY:-python3}
@@ -45,7 +52,8 @@ if [ -z "$NOVA_GEN13" ]; then
 fi
 FWDEF="-DNOVA_FW=$FW"; mkdir -p out out/test
 CF="--target=armv7a-none-eabi -mthumb -mcpu=cortex-a7 -mfloat-abi=soft -O3 -ffreestanding -fno-builtin -nostdlib -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-pic -mno-unaligned-access -ffunction-sections -fdata-sections -I$SDK -Iout/gen -Isrc -Wall -Wno-misleading-indentation -Wno-parentheses -Wno-unused-function $FWDEF"
-# S9 (build 3): the S9-style menu (s9menu + natmenu, built -Os) is always in; theme2 keeps its full 120 KiB pool in FAR.
+# S9 (build 3): the S9-style menu (s9menu + natmenu) is always in; theme2 keeps its full 120 KiB pool in FAR.
+# menu.c is also -Os: its -O3 test image exceeds the 0x90a800 journal limit (clang 22.1.8).
 # S9=0 builds without it (+ -DNOVA_NO_S9 no-op stubs), for comparison only.
 S9=${S9:-1}; LIST="fw gfx menu pages feat looks assets lut3d native theme2 opengate cube ui can filmdb pstyle hud disp ovl lutc grain g9grain monograin expo usbcam g9menu g9_ae g9_night g9_camset g9_afscope g9_fnx g9_rating g9_folder i18n"
 if [ "$S9" = 1 ]; then LIST="$LIST s9menu natmenu"; fi
@@ -62,9 +70,9 @@ one() {   # $1 = flavour (release|test), $2 = output dir
   T=$(mktemp -d -p .); FX=""; LU=""
   if [ "$1" = test ]; then FX="-DNOVA_TEST"; for s in $TESTSYMS; do LU="$LU -u $s"; done; fi
   PIDS=""
-  for f in $LIST; do X=""; if [ "$S9" = 1 ]; then case $f in s9menu|natmenu) X="-Os";; esac; else case $f in fw|menu|pages|feat) X="-DNOVA_NO_S9";; esac; fi
+  for f in $LIST; do X=""; if [ "$S9" = 1 ]; then case $f in menu|s9menu|natmenu) X="-Os";; esac; else case $f in fw|menu|pages|feat) X="-DNOVA_NO_S9";; esac; fi
     if [ -f src/$f.c ]; then
-      clang $CF $FX $X -c src/$f.c -o $T/$f.o &
+      clang $CF -DNOVA_VERSION="\"$VERSION\"" $FX $X -c src/$f.c -o $T/$f.o &
       PIDS="$PIDS $!"
     fi
   done
@@ -86,7 +94,6 @@ one() {   # $1 = flavour (release|test), $2 = output dir
   payload_ok "$2/GX80LDR_nova.BIN" "$1" || exit 1
   echo "$1: $(stat -c %s $2/NOVA.BIN) B NOVA.BIN, $(stat -c %s $2/GX80LDR_nova.BIN) B payload; _end $(grep ' _end$' $2/nova.sym | cut -c1-8) / payload $(grep ' _end$' $2/nova_payload.sym | cut -c1-8) (limit 0090a800)"
 }
-FLAVOUR=${FLAVOUR:-both}
 [ "$FLAVOUR" = test ] || one release out
 [ "$FLAVOUR" = release ] || one test out/test
 # card dispatcher (port13): CARD=1 ./build.sh -> out/card/GX80LDR.BIN (dispatcher) + NOVA12.BIN + NOVA13.BIN (both builds)

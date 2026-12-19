@@ -203,3 +203,4 @@ check('recheck: original bytes back at the funnel -> not installed; install patc
 call(SYM['test_remove'])
 print('stats', stats())
 print('ALL PASS' if ok else 'SOME FAILED')
+sys.exit(0 if ok else 1)

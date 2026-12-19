@@ -137,7 +137,7 @@ Overlays are drawn only where the camera shows nothing, so they never cover the 
 - **Exposure offset adjust** per metering mode.
 - **AF point scope** – magnify the AF point (Fn function).
 - **Night mode** – red monitor / viewfinder for the dark (in *Interface*).
-- **NOVA Fn** – two Fn assignments that can run one of 32 NOVA functions: AF point scope, night mode, 11 one-press
+- **NOVA Fn** – two Fn assignments that can run one of 27 NOVA functions: AF point scope, night mode, 11 one-press
   white balances, 10 one-press Photo Styles, video record, record/playback, operation lock and more.
 - **Save camera settings** to the card (`NOVACSnn.BIN`) and **check** them (*Tools*).
 

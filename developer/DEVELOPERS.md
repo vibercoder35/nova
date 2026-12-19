@@ -88,14 +88,14 @@ Output (`developer/out/`, ignored by git):
 
 The build prints the image end (`_end`); it **must stay below `0x90a800`** (the warm-restart journal of `src/unhook.h`
 starts there `0x90a800..0x90ff00`). The linker script `nova.ld` asserts this limit for both flavours. The build was tested
-with **clang 22.1.8** (current outputs: release `_end` `0x908e00`, test `_end` `0x90a400`). Clang 18.1.3 makes a larger image and already fails the `0x90a800`
-assert on the unmodified baseline, so use clang 22.1.8 or a newer version. Options:
+with **clang 22.1.8**. Clang 18.1.3 makes a larger image and already fails the `0x90a800` assert on the unmodified baseline, so use clang 22.1.8 or a newer version. Options:
 
 | Variable | Effect |
 |---|---|
 | `FLAVOUR=release` / `FLAVOUR=test` | build only one flavour |
 | `FW=13` | build for firmware **v1.3** into `out/v13/` (see [section 10](#10-firmware-versions-and-the-v13-address-map)) |
-| `CARD=1` | also build the dual-firmware card: `out/card/GX80LDR.BIN` (dispatcher) + `NOVA12.BIN` + `NOVA13.BIN` |
+| `CARD=1` | also build the dual-firmware card: `out/card/GX80LDR.BIN` (dispatcher) + `NOVA12.BIN` + `NOVA13.BIN`. Cannot be combined with `FLAVOUR=test`; it needs both release payloads and stops with an error |
+| `VERSION=X.Y.Z` | version shown in About (default `1.0.0`); release builds pass the release version |
 | `KEEP=1` | keep the `.elf` files |
 | `S9=0` | build without the S9-style menu (comparison only) |
 | `SDK=…` | another SDK header directory (default `sdk`) |
@@ -170,7 +170,7 @@ camera power-on
                  · start-up indicator, then the main loop: menu, timers, HUD, autosave, webcam
 ```
 
-With `CARD=1` the card's `GX80LDR.BIN` is a 568-byte **dispatcher** (`src/fwdisp.c`): it reads four program words to
+With `CARD=1` the card's `GX80LDR.BIN` is a small **dispatcher** (`src/fwdisp.c`): it reads four program words to
 tell v1.2 from v1.3 and loads `NOVA12.BIN` or `NOVA13.BIN`.
 
 Everything NOVA changes is in RAM. Code patches stay inside one cache line, check their original bytes first
@@ -305,7 +305,7 @@ are git-ignored there. `emu.py` and the tests look in `GX80_ROOT` first, then wa
 | `cd ../tools/release && python3 -m unittest discover -s . -t .` | release archive, installer and webcam build tools, card helper, website and user-doc checks | – | seconds |
 | `dotnet run --project ../app/tests/Gx80Installer.Tests.csproj -c Release`, `dotnet run --project ../webcam/app/tests/NovaWebcam.Tests.csproj -c Release`, `sh ../app/tests/test_dev_scripts.sh` | installer app, webcam app and development-script checks (run from `developer/`) | .NET 8 SDK, `sh` | seconds |
 | `cd ../webcam/tests && python3 -m unittest discover -s . -t .` | NOVA Webcam engine and protocol tests (need numpy + Pillow; those tests skip cleanly without them) | numpy, Pillow | seconds |
-| `python3 test/host/test_firmware_fixes.py` | host tests of the on-camera C fixes: NOVA.CFG number parsing, `.cube` parser (domains, long lines, work size), `NOVALANG.BIN` validation (with ASan/UBSan when available), USB webcam stall/slot logic, `build.sh` compile-failure handling | `cc` | seconds |
+| `NOVA_REQUIRE_SAN=1 python3 test/host/test_firmware_fixes.py`; `python3 test/host/test_core_fixes.py`; `python3 test/host/test_hook_fixes.py` | host tests of the on-camera C code: config and `.cube` parsing, `NOVALANG.BIN` validation, USB webcam logic, `build.sh` failure handling, theme/menu/wrap/HUD fixes, and hook/restore ownership. `NOVA_REQUIRE_SAN=1` fails instead of skipping when the ASan/UBSan build is unavailable | `cc` (ASan/UBSan for the first script) | seconds |
 | `cd ../installer/tests && python3 -m unittest discover -s . -t .` | installer engine: flow, protocol, card handling, Remove NOVA, codec (simulated camera; 150+ tests) | Panasonic's firmware / workspace for the package tests (`GX80_REPO`), otherwise those skip | ~1½ min |
 | `sh test/hud/build.sh && python3 test/hud/emu_hud.py` | the HUD compositor alone | workspace | minutes |
 | `python3 test/boot/emu_boot.py [--bin]` | SD-boot start-up, crash-loop breaker, safe start, autosave, indicator, languages | workspace | minutes |
@@ -317,7 +317,7 @@ are git-ignored there. `emu.py` and the tests look in `GX80_ROOT` first, then wa
 | `python3 test/film/verify.py`, `test/grain/test_g9g.py` | film accuracy (ΔE) and grain equivalence against its reference | Film-Luts clone, test photos, G9 reference code | long |
 
 Results of the last full run (21 November 2026, slim build s4): `emu.py` 189/189, `emu.py --payload` 189/189,
-`emu_boot.py` 39/39, `emu_video.py` 47/47, `emu_hud.py` 42/42, `test_natcommit.py` 19/19, `test_s9handover.py` 7/7,
+`emu_boot.py` 39/39, `emu_video.py` 47/47, `emu_hud.py` 42/42, `test_natcommit.py` 19/19, `test_s9handover.py` 8/8,
 `emu_disp.py` 0/300 violations.
 
 Before any change goes to a camera, follow [TESTPLAN.md](TESTPLAN.md) (safest steps first).

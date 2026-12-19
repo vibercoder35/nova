@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
@@ -15,9 +16,12 @@ public sealed record HelpAction(string Label, string Kind, string Value);
 
 public sealed class MainViewModel : Observable
 {
-    private readonly EngineClient _engine = new();
+    private readonly EngineClient _engine;
     private string _resolution = "1920x1080";
-    private bool _starting, _running, _stopping;
+    private bool _starting, _running, _stopping, _incompatible;
+    private long _operationToken;
+    internal int StartStopTimeoutMs { get; set; } = 20_000;
+    internal long OperationToken => _operationToken;
     private string _status = "Starting…";
     private string _ready = "";
     private string _outputs = "", _readout = "", _warn = "";
@@ -28,32 +32,35 @@ public sealed class MainViewModel : Observable
 
     public event Action<string, string, IReadOnlyList<HelpAction>>? HelpReceived;
 
-    public MainViewModel()
+    public MainViewModel() : this(new EngineClient(), startEngine: true) { }
+
+    internal MainViewModel(EngineClient engine, bool startEngine = true)
     {
-        StartStopCommand = new RelayCommand(StartStop, () => !_stopping && _engine.Running);
-        HelpCommand = new RelayCommand(() => _engine.RequestHelp(), () => _engine.Running);
+        _engine = engine;
+        StartStopCommand = new RelayCommand(StartStop, () => !_stopping && !_closing && !_incompatible && _engine.Running);
+        HelpCommand = new RelayCommand(() => _engine.RequestHelp(), () => !_closing && !_incompatible && _engine.Running);
         DismissProblemCommand = new RelayCommand(DismissProblem);
         _engine.Message += m =>
         {
-            if (m.Type == "frame") { HandleFrame(m); return; }
-            Dispatcher.UIThread.Post(() => OnMessage(m));
-        };
-        _engine.Exited += (code, err) => Dispatcher.UIThread.Post(() =>
-        {
             if (_closing) return;
-            SetIdle();
-            ProblemTitle = "The webcam engine stopped";
-            ProblemText = "The helper program behind this window ended unexpectedly (code " + code + "). Close NOVA Webcam " +
-                          "and open it again.\n" + err.Trim();
-            Status = "Not running";
-        });
-        try { _engine.Start(); }
-        catch (Exception e)
+            if (m.Type == "frame") { HandleFrame(m); return; }
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_closing) return;
+                try { OnMessage(m); } catch (Exception) { /* ignore malformed protocol messages */ }
+            });
+        };
+        _engine.Exited += (code, err) => Dispatcher.UIThread.Post(() => OnEngineExited(code, err));
+        if (startEngine)
         {
-            Status = "Not running";
-            ProblemTitle = "The webcam engine was not found";
-            ProblemText = e.Message + " Download NOVA Webcam again; the engine comes inside the same folder.";
-            Refresh();
+            try { _engine.Start(); }
+            catch (Exception e)
+            {
+                Status = "Not running";
+                ProblemTitle = "The webcam engine was not found";
+                ProblemText = e.Message + " Download NOVA Webcam again; the engine comes inside the same folder.";
+                Refresh();
+            }
         }
         UseTest = Environment.GetEnvironmentVariable("GX80_TESTPICTURE") == "1";
     }
@@ -97,11 +104,33 @@ public sealed class MainViewModel : Observable
 
     private void StartStop()
     {
+        if (_closing || _incompatible) return;
         if (_running || _starting)
         {
-            if (_engine.Running) _engine.StopStream();
+            if (!_engine.Running)
+            {
+                SetIdle();
+                ProblemTitle = "The webcam engine is not running";
+                ProblemText = "The helper program behind this window is not running. Close NOVA Webcam and open it again; " +
+                              "if it still fails, download NOVA Webcam again: the engine comes inside the same folder.";
+                Status = "Not running";
+                Refresh();
+                return;
+            }
+            if (!_engine.StopStream())
+            {
+                SetIdle();
+                ProblemTitle = "The webcam engine is not responding";
+                ProblemText = "The helper program behind this window did not accept the Stop request. Close NOVA Webcam and open it again.";
+                Status = "Not running";
+                Refresh();
+                return;
+            }
             _stopping = true;
+            Status = "Stopping…";
+            var token = ++_operationToken;
             Refresh();
+            ScheduleTimeout(token);
             return;
         }
         if (!_engine.Running)
@@ -111,13 +140,49 @@ public sealed class MainViewModel : Observable
             ProblemText = "The helper program behind this window is not running. Close NOVA Webcam and open it again; " +
                           "if it still fails, download NOVA Webcam again: the engine comes inside the same folder.";
             Status = "Not running";
+            Refresh();
             return;
         }
         ProblemTitle = ""; ProblemText = ""; Warn = ""; Outputs = ""; Readout = "";
         _starting = true;
         Status = "Starting…";
+        var op = ++_operationToken;
         Refresh();
-        _engine.StartStream(_resolution, UseTest, UseHud);
+        if (!_engine.StartStream(_resolution, UseTest, UseHud))
+        {
+            _starting = false;
+            ProblemTitle = "The webcam engine is not responding";
+            ProblemText = "The helper program behind this window did not accept the Start request. Close NOVA Webcam and open it again.";
+            Status = "Not running";
+            Refresh();
+            return;
+        }
+        ScheduleTimeout(op);
+    }
+
+    private void ScheduleTimeout(long token)
+    {
+        var delay = StartStopTimeoutMs;
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(delay).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            if (_closing) return;
+            Dispatcher.UIThread.Post(() => CheckStartStopTimeout(token));
+        });
+    }
+
+    internal void CheckStartStopTimeout(long token)
+    {
+        if (_closing || token != _operationToken) return;
+        if (!_starting && !_stopping) return;
+        var action = _stopping ? "stop" : "start";
+        SetIdle();
+        ProblemTitle = "The webcam engine is not responding";
+        ProblemText = "The helper program behind this window did not answer the " + action + " request. Close NOVA Webcam and open it again.\n" +
+                      "If it still fails, the engine or the camera connection may be stuck.";
+        Status = "Not responding";
+        Refresh();
     }
 
     private void Refresh()
@@ -136,6 +201,7 @@ public sealed class MainViewModel : Observable
 
     private void HandleFrame(EngineMessage m)
     {
+        if (_closing || _incompatible) return;
         if (Interlocked.CompareExchange(ref _frameBusy, 1, 0) != 0) return;
         Bitmap? bmp;
         try
@@ -153,7 +219,7 @@ public sealed class MainViewModel : Observable
         {
             try
             {
-                if (_running || _starting) Preview = bmp;
+                if (!_closing && !_incompatible && (_running || _starting)) Preview = bmp;
                 else bmp.Dispose();
             }
             finally
@@ -163,11 +229,23 @@ public sealed class MainViewModel : Observable
         });
     }
 
-    private void OnMessage(EngineMessage m)
+    internal void OnMessage(EngineMessage m)
     {
+        if (_closing || _incompatible) return;
         switch (m.Type)
         {
             case "hello":
+                if (m.Int("protocol", -1) != 1)
+                {
+                    _incompatible = true;
+                    SetIdle();
+                    Ready = ""; Outputs = ""; Readout = ""; Warn = "";
+                    ProblemTitle = "The webcam engine is not compatible with this app";
+                    ProblemText = "Close NOVA Webcam and download it again so the app and engine come from the same release.";
+                    Status = "Not running";
+                    Refresh();
+                    return;
+                }
                 _resolution = m.Str("default", "1920x1080");
                 break;
             case "env":
@@ -178,9 +256,10 @@ public sealed class MainViewModel : Observable
                 Status = m.Str("text");
                 break;
             case "started":
-                _starting = false; _running = true;
+                _starting = false; _running = true; _stopping = false;
                 Status = "Live. Choose the webcam in your video app.";
-                Outputs = "Output: " + string.Join(", ", ListStrings(m, "outputs"));
+                var outs = ListStrings(m, "outputs");
+                Outputs = outs.Count > 0 ? "Output: " + string.Join(", ", outs) : "";
                 Refresh();
                 break;
             case "warn":
@@ -194,7 +273,7 @@ public sealed class MainViewModel : Observable
             case "stopped":
                 var keep = HasProblem;
                 SetIdle();
-                Readout = "";
+                Outputs = ""; Readout = "";
                 if (!keep) { Status = "Stopped"; _engine.RequestEnv(); }
                 break;
             case "stats":
@@ -203,21 +282,54 @@ public sealed class MainViewModel : Observable
             case "help":
                 var acts = new List<HelpAction>();
                 foreach (var a in m.Array("actions"))
-                    acts.Add(new HelpAction(a.GetProperty("label").GetString() ?? "", a.GetProperty("kind").GetString() ?? "",
-                                            a.GetProperty("value").GetString() ?? ""));
+                {
+                    if (a.ValueKind != JsonValueKind.Object) continue;
+                    var label = PropString(a, "label"); var kind = PropString(a, "kind"); var value = PropString(a, "value");
+                    if (label.Length == 0 || kind.Length == 0) continue;
+                    if (kind == "copy" || (kind == "url" && IsHttpUrl(value)))
+                        acts.Add(new HelpAction(label, kind, value));
+                }
                 HelpReceived?.Invoke(m.Str("title", "Set up"), m.Str("text"), acts);
                 break;
         }
     }
 
+    internal static string PropString(JsonElement obj, string name) =>
+        obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+    internal static bool IsHttpUrl(string? value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+
+    internal void OnEngineExited(int code, string err)
+    {
+        if (_closing) return;
+        SetIdle();
+        Ready = ""; Outputs = ""; Readout = ""; Warn = "";
+        if (!_incompatible)
+        {
+            ProblemTitle = "The webcam engine stopped";
+            ProblemText = "The helper program behind this window ended unexpectedly (code " + code + "). Close NOVA Webcam " +
+                          "and open it again.\n" + (err ?? "").Trim();
+        }
+        Status = "Not running";
+        Refresh();
+    }
+
     private static List<string> ListStrings(EngineMessage m, string name)
     {
         var r = new List<string>();
-        foreach (var x in m.Array(name)) r.Add(x.GetString() ?? "");
+        foreach (var x in m.Array(name))
+            if (x.ValueKind == JsonValueKind.String) r.Add(x.GetString() ?? "");
         return r;
     }
 
-    /// <summary>Stop the camera-side stream and the engine. Waits up to ~7 s (then kills it): call from a background thread.</summary>
+    internal void BeginClose()
+    {
+        _closing = true;
+        Refresh();
+    }
+
+    /// <summary>Stop the camera-side stream and the engine. Waits up to ~12 s (then kills the process tree): call from a background thread.</summary>
     public void ShutDown()
     {
         if (Interlocked.Exchange(ref _shutDown, 1) != 0) return;

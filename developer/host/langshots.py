@@ -5,10 +5,10 @@ by eye; the long-text screens are the Interface and Video pages and the S9 NOVA 
 usage: python3 host/langshots.py [codes...]   (default: en it de fr es fi pl ru)"""
 import os, sys, subprocess
 from PIL import Image, ImageDraw
+from sim_sources import SIM_SOURCES
 MOD = os.path.abspath(os.path.dirname(os.path.abspath(__file__)) + '/..'); os.chdir(MOD)
 OUT = 'out/s4/shots'; os.makedirs(OUT, exist_ok=True); TMP = 'out/sim/langshots'; os.makedirs(TMP, exist_ok=True)
-SRC = 'host/sim.c src/gfx.c src/menu.c src/pages.c src/feat.c src/looks.c src/assets.c src/lut3d.c src/cube.c src/opengate.c src/ui.c src/can.c src/filmdb.c src/lutc.c src/g9menu.c host/nm_mock.c src/s9menu.c src/i18n.c'.split()
-subprocess.run(['cc', '-O2', '-w', '-DCUBE_HOST', '-o', 'host/sim'] + SRC, check=True)
+subprocess.run([os.environ.get('CC', 'cc'), '-O2', '-w', '-DCUBE_HOST', '-o', 'host/sim'] + SIM_SOURCES, check=True)
 IDX = {'en': 1, 'it': 2, 'de': 3, 'fr': 4, 'es': 5, 'pt': 6, 'nl': 7, 'sv': 8, 'da': 9, 'nb': 10, 'fi': 11, 'pl': 12, 'cs': 13, 'hu': 14, 'ro': 15, 'tr': 16, 'ru': 17, 'uk': 18, 'el': 19}
 SHOTS = [('home', 'NOVA home'), ('video', 'NOVA Video'), ('iface', 'NOVA Interface'), ('tools', 'NOVA Tools'), ('expo', 'NOVA Exposure & Focus'), ('s9photo', 'S9 Photo tab'), ('s9nova', 'S9 NOVA tab'), ('s9iface', 'S9 NOVA > Interface')]
 codes = sys.argv[1:] or ['en', 'it', 'de', 'fr', 'es', 'fi', 'pl', 'ru']

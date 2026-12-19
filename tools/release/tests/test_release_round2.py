@@ -89,7 +89,10 @@ class TestWebcamBuild(unittest.TestCase):
         pkg.assert_not_called()
 
     def test_valid_version_reaches_package_and_checksums(self):
-        with mock.patch.object(bw, "package") as pkg, \
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(bw, "read_engine_version", return_value="2.3.4"), \
+                mock.patch.object(bw, "WORK", Path(td) / "work"), \
+                mock.patch.object(bw, "package") as pkg, \
                 mock.patch.object(bw, "write_checksums") as sums, \
                 mock.patch.object(sys, "argv", ["build_webcam.py", "--only", "linux-x64", "--version", "2.3.4"]):
             pkg.return_value = Path("out/NOVA-Webcam-2.3.4-linux-x64.tar.gz")

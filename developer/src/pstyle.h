@@ -41,7 +41,11 @@ int  pstyle_install_curve(int row, const u8 rec[42], int which);  /* which = PS_
 void pstyle_restore_row(int row);                                /* ROM pointers for this row */
 void pstyle_restore_all_rows(void);
 int  pstyle_row_is_rom(int row);
-/* families: exact restore from the ROM image compiled in (not from a RAM snapshot) */
+/* families: exact restore from the ROM image compiled in (not from a RAM snapshot). set8/set16 edit only the
+ * tone-gain/mixer range 0x10..0xbf and reject other offsets; copy_rom replaces the whole record. */
+void pstyle_family_set8(int f, u32 off, u8 v);
+void pstyle_family_set16(int f, u32 off, u16 v);
+void pstyle_family_copy_rom(int f, int src_f);
 void pstyle_restore_family(int f);
 void pstyle_restore_all_families(void);
 int  pstyle_family_is_rom(int f);

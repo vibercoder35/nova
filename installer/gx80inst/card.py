@@ -36,7 +36,11 @@ def _nova_card():
 
 def test_payload(prof: dict) -> bytes:
     tp = prof["test_payload"]
-    data = (paths.repo_root() / tp["path"]).read_bytes()
+    try:
+        data = (paths.repo_root() / tp["path"]).read_bytes()
+    except OSError as e:
+        raise InstallerError(f"test payload {tp['path']} cannot be read ({e}). Fix: download the complete "
+                             "installer again.", EXIT_START) from None
     if hashlib.sha256(data).hexdigest() != tp["sha256"]:
         raise InstallerError(f"test payload {tp['path']} does not match its expected SHA-256", EXIT_VERIFY)
     return data
@@ -90,7 +94,8 @@ def candidate_roots(system: Optional[str] = None, user: Optional[str] = None,
 
 def has_dcim(card) -> bool:
     try:
-        return any(e.name.upper() == "DCIM" and e.is_dir() for e in os.scandir(card))
+        with os.scandir(card) as it:
+            return any(e.name.upper() == "DCIM" and e.is_dir() for e in it)
     except OSError:
         return False
 
@@ -155,8 +160,16 @@ def mount_removables(run=None, which=None) -> list[str]:
 
 
 # File systems of ordinary disks. A camera card is FAT32 or exFAT, so a volume with one of these is never offered.
-DISK_FILESYSTEMS = {"ntfs", "ntfs3", "ntfs-3g", "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "apfs", "hfs", "hfsplus",
-                    "refs", "f2fs", "jfs", "reiserfs"}
+DISK_FILESYSTEMS = {"ntfs", "ntfs3", "ntfs-3g", "fuseblk", "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "apfs",
+                    "hfs", "hfsplus", "refs", "f2fs", "jfs", "reiserfs"}
+
+
+def _is_disk_filesystem(fs: Optional[str]) -> bool:
+    """True for an ordinary disk file system (including FUSE-based mounts such as NTFS-3G)."""
+    if not isinstance(fs, str) or not fs:
+        return False
+    name = fs.lower()
+    return name in DISK_FILESYSTEMS or name.startswith("fuse")
 
 
 def filesystem_of(path, system: Optional[str] = None, mounts_text: Optional[str] = None) -> Optional[str]:
@@ -227,13 +240,23 @@ def describe_card(path, system: Optional[str] = None, mounts_text: Optional[str]
     except OSError:
         pass
     n = 0
+    dcim = None
     try:
-        for dirpath, _dirs, files in os.walk(os.path.join(str(p), "DCIM")):
-            n += sum(1 for f in files if not f.startswith("."))
-            if n >= photo_limit:
-                break
+        with os.scandir(p) as it:
+            for e in it:
+                if e.name.upper() == "DCIM" and e.is_dir():
+                    dcim = Path(e.path)
+                    break
     except OSError:
         pass
+    if dcim is not None:
+        try:
+            for _dirpath, _dirs, files in os.walk(dcim):
+                n += sum(1 for f in files if not f.startswith("."))
+                if n >= photo_limit:
+                    break
+        except OSError:
+            pass
     info["photos"] = n
     return info
 
@@ -252,13 +275,56 @@ def card_label(info: dict) -> str:
             f"({info['path']})")
 
 
-def candidate_cards(finder=None, system: Optional[str] = None, mounts_text: Optional[str] = None) -> list[dict]:
+def linux_volume_removable(path, mounts_text: Optional[str] = None) -> Optional[bool]:
+    """Linux: True/False when lsblk identifies the volume's removable/USB/MMC state, None when unknown."""
+    import platform
+    import shutil
+    if platform.system() != "Linux":
+        return None
+    try:
+        text = mounts_text if mounts_text is not None else Path("/proc/mounts").read_text()
+    except OSError:
+        return None
+    src = None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1].replace("\\040", " ") == str(path):
+            src = parts[0]
+            break
+    if not src or not src.startswith("/dev/") or not shutil.which("lsblk"):
+        return None
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+
+    def run(args):
+        try:
+            return subprocess.run(["lsblk"] + args, capture_output=True, text=True, timeout=10, env=env)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    r = run(["-no", "PKNAME", src])
+    target = src
+    if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+        target = f"/dev/{r.stdout.splitlines()[0].strip()}"
+    r = run(["-dno", "RM,TRAN", target])
+    if r is None or r.returncode != 0 or not (r.stdout or "").strip():
+        return None
+    return _removable_lsblk(0, r.stdout)
+
+
+def candidate_cards(finder=None, system: Optional[str] = None, mounts_text: Optional[str] = None,
+                    removable_check=None) -> list[dict]:
     """The volumes to offer: every folder the finder returns (it has a DCIM folder), described, minus those on an
-    ordinary disk's file system. Never offers the system disk."""
+    ordinary disk's file system. Never offers the system disk. On Linux the picker can also refuse a volume that
+    lsblk positively identifies as fixed (removable_check)."""
+    import platform
+    system = system or platform.system()
     out = []
     for c in (finder or find_cards_mounting)():
         info = describe_card(c, system, mounts_text)
-        if info["fs"] in DISK_FILESYSTEMS:
+        if _is_disk_filesystem(info["fs"]):
+            continue
+        if (system == "Linux" and removable_check is not None
+                and removable_check(c, mounts_text) is False):
             continue
         out.append(info)
     return out
@@ -337,11 +403,19 @@ def verify_card_files(card, expected) -> list[str]:
         except OSError as e:
             probs.append(f"{name} cannot be read: {e}")
     try:
-        for e in os.scandir(card):
-            if e.name.upper().endswith(".NOVATMP"):
-                probs.append(f"{e.name} is a leftover of a write that did not finish")
+        with os.scandir(card):
+            pass
     except OSError as e:
         probs.append(f"the card cannot be read: {e}")
+        return probs
+    for dirpath, dirs, files in os.walk(card):
+        d = Path(dirpath)
+        if d == Path(card):
+            dirs[:] = [x for x in dirs if x.upper() != HOLD_DIR]
+        for name in files:
+            if name.upper().endswith(".NOVATMP"):
+                rel = (d / name).relative_to(Path(card)).as_posix()
+                probs.append(f"{rel} is a leftover of a write that did not finish")
     return probs
 
 
@@ -377,6 +451,21 @@ def _nova_release_card_problems(card: Path, rel, nc) -> list[str]:
     if want != have:
         problems.append("the NOVA files on the card are from another release")
     return problems
+
+
+def _removable_lsblk(returncode: int, text: str) -> bool:
+    """True when lsblk -dno RM,TRAN says the device is removable or uses USB/MMC."""
+    if returncode != 0:
+        return False
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        rm = parts[0].strip().lower() in ("1", "true", "yes")
+        tran = parts[1].strip().lower() if len(parts) > 1 else ""
+        if rm or tran in ("usb", "mmc", "sd"):
+            return True
+    return False
 
 
 def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, system=None) -> str:
@@ -423,7 +512,12 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
                    and os.path.realpath(fields.get("TARGET", "")) == os.path.realpath(str(card)))
         if is_card:
             rc, parent = out(["lsblk", "-no", "PKNAME", src])
-            parent = f"/dev/{parent.splitlines()[0]}" if rc == 0 and parent else None
+            parent = (f"/dev/{parent.splitlines()[0].strip()}"
+                      if rc == 0 and parent.strip() else None)
+            rc_rm, rm_text = out(["lsblk", "-dno", "RM,TRAN", parent or src])
+            if not _removable_lsblk(rc_rm, rm_text):
+                ui.warn("the card volume is not marked as removable; it was not unmounted or powered off.")
+                return "synced"
             if out(["udisksctl", "unmount", "-b", src, "--no-user-interaction"])[0] == 0:
                 rc, text = out(["udisksctl", "mount", "-b", src, "--no-user-interaction"])
                 again = None
@@ -509,16 +603,52 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
         return "synced"                       # not re-read after eject: never claim it was checked again
 
 
+def _source_size(src) -> int:
+    if isinstance(src, Path):
+        try:
+            return src.stat().st_size
+        except OSError as e:
+            raise InstallerError(f"The firmware package file {src} was not found or cannot be read ({e}). "
+                                 "Fix: run the installer again or download the complete installer.",
+                                 EXIT_START) from None
+    return len(src)
+
+
+def _nova_release_space_needed(card: Path, rel, nc) -> int:
+    """Bytes nova_card.py install needs for its files, manifest, and backups of overwritten files."""
+    plan = []
+    for f in rel.files:
+        p = f["path"]
+        dst = nc.target_path(card, p)
+        if p.startswith(nc.LUTS_DIR + "/") and dst.exists():
+            continue
+        plan.append((p, dst, rel.data[p]))
+    backups = []
+    seen = set()
+    for _, dst, _ in plan:
+        if dst.is_file():
+            key = str(dst).upper()
+            if key not in seen:
+                seen.add(key)
+                backups.append(dst)
+    for n in (nc.SETTINGS, nc.MANIFEST_NAME):
+        x = nc.card_path_of(card, n)
+        if x is not None and x.is_file() and str(x).upper() not in seen:
+            seen.add(str(x).upper())
+            backups.append(x)
+    return (sum(len(d) for _, _, d in plan) + len(rel.manifest_bytes)
+            + sum(b.stat().st_size for b in backups))
+
+
 def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool = False, force: bool = False,
             nova_zip: Optional[Path] = None, confirm: bool = True) -> int:
     global LAST_SETTLE
     LAST_SETTLE = ""
     nc = _nova_card()
     card = Path(card)
-    if purpose == "final" and nova_zip:
-        nova_release_matches(prof, nova_zip)        # before anything on the card is moved or written
+    nova_rel = nova_release_matches(prof, nova_zip) if purpose == "final" and nova_zip else None
     writes, _ = plan_files(t, prof, purpose)
-    need0 = sum((src.stat().st_size if isinstance(src, Path) else len(src)) for _, _, src, _, _ in writes)
+    need0 = sum(_source_size(src) for _, _, src, _, _ in writes)
     if not card.is_dir():
         raise InstallerError(check_ready(card, need0)[0], EXIT_START)
     probs = check_ready(card, need0) if not dry_run else ([] if has_dcim(card) or force else
@@ -540,8 +670,8 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
     for f in root_files(card):
         up = f.name.upper()
         if purpose == "final":
-            if up in package_names:          # the model's card file, or one renamed for another body
-                holds.append(f)
+            if up in package_names or up.endswith(".NOVATMP"):
+                holds.append(f)      # the model's card file, another body's, or a stale temp file
             elif up == LOADER_FILE and sha_file(f) == tp_sha:
                 holds.append(f)
         elif purpose == "loader-test":
@@ -549,21 +679,42 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
                 holds.append(f)
         else:
             holds.append(f)     # the owner flashed with nothing else in the card root
+    # Final cleanup also parks interrupted-write leftovers in subfolders (for example LUTS/*.novatmp).
+    extra_holds: list[Path] = []
+    if purpose == "final":
+        for dirpath, dirs, files in os.walk(card):
+            d = Path(dirpath)
+            if d == card:
+                dirs[:] = [x for x in dirs if x.upper() != HOLD_DIR]
+            for fname in sorted(files):
+                if fname.upper().endswith(".NOVATMP"):
+                    f = d / fname
+                    if f not in holds and f not in extra_holds:
+                        extra_holds.append(f)
+    to_hold = holds + extra_holds
 
-    need = sum((src.stat().st_size if isinstance(src, Path) else len(src)) for _, _, src, _, _ in writes)
+    nova_need = 0
+    if nova_rel is not None:
+        try:
+            nova_need = _nova_release_space_needed(card, nova_rel, nc)
+        except OSError as e:
+            raise InstallerError(f"The NOVA release space on the card cannot be checked ({e}).",
+                                 EXIT_START) from None
+    need = sum(_source_size(src) for _, _, src, _, _ in writes) + nova_need
     try:
         free = shutil.disk_usage(card).free
     except OSError as e:
         raise InstallerError(f"The card's free space cannot be read ({e}). Fix: put the card in the reader again.",
                              EXIT_START) from None
     ui.title(f"SD card: {card}  ({purpose})")
-    for f in holds:
-        ui.say(f"  move   {f.name}  ->  {HOLD_DIR}/<date-time>/{f.name}")
+    for f in to_hold:
+        rel = f.relative_to(card).as_posix()
+        ui.say(f"  move   {rel}  ->  {HOLD_DIR}/<date-time>/{rel}")
     for name, what, src, digest, _ in writes:
         ui.say(f"  write  {name}  ({what}, SHA-256 {digest[:16]}...)")
     if purpose == "final" and nova_zip:
         ui.say(f"  then   install NOVA release {nova_zip.name} with nova_card.py")
-    if not holds and not writes and not nova_zip:
+    if not to_hold and not writes and not nova_zip:
         ui.say("  nothing to do")
     if free < need + MIN_FREE_MARGIN:
         raise InstallerError(f"The card does not have enough free space ({free // 1048576} MB free, "
@@ -575,18 +726,20 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
         ui.require_yes("Change the card as listed above?")
 
     try:
-        if holds:
+        if to_hold:
             hold = nc.unique_dir(card / HOLD_DIR, stamp())
             hold.mkdir(parents=True)
             hold_rel = hold.relative_to(card).as_posix()
-            for f in holds:
+            for f in to_hold:
+                rel = f.relative_to(card)
                 before = sha_file(f)
-                dst = hold / f.name
+                dst = hold / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(f), str(dst))
                 if sha_file(dst) != before:
-                    raise InstallerError(f"moving {f.name} to {hold} changed it", EXIT_WRITE)
-                hold_expected.append((f"{hold_rel}/{f.name}", before))
-            ui.say(f"Moved {len(holds)} file(s) to {hold}")
+                    raise InstallerError(f"moving {rel.as_posix()} to {hold} changed it", EXIT_WRITE)
+                hold_expected.append((f"{hold_rel}/{rel.as_posix()}", before))
+            ui.say(f"Moved {len(to_hold)} file(s) to {hold}")
         for name, what, src, digest, _ in writes:
             data = src.read_bytes() if isinstance(src, Path) else src
             dst = nc.target_path(card, name)
@@ -623,10 +776,8 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
     return 0
 
 
-def nova_release_matches(prof: dict, nova_zip: Path) -> None:
-    """Check a NOVA release archive and that it works on the camera's firmware. Releases made by the current
-    make_release.py carry no firmware field and are v1.2 builds; a release for 1.3 must say "firmware": "1.3".
-    The whole archive is verified here, before any card file is moved or written."""
+def _load_nova_release(prof: dict, nova_zip: Path):
+    """Verify a NOVA release archive and return its Release object for this camera firmware."""
     nc = _nova_card()
     try:
         rel = nc.Release(nova_zip)
@@ -646,6 +797,14 @@ def nova_release_matches(prof: dict, nova_zip: Path) -> None:
         raise InstallerError(f"This NOVA release ({m.get('version', '?')}) is built for camera firmware {fw}, but "
                              f"the camera has firmware {prof['label']}. Fix: download the NOVA release for firmware "
                              f"{prof['label']}, then start the installer again. Nothing was changed.", EXIT_START)
+    return rel
+
+
+def nova_release_matches(prof: dict, nova_zip: Path):
+    """Check a NOVA release archive and that it works on the camera's firmware. Releases made by the current
+    make_release.py carry no firmware field and are v1.2 builds; a release for 1.3 must say "firmware": "1.3".
+    The whole archive is verified here, before any card file is moved or written. Returns its Release object."""
+    return _load_nova_release(prof, nova_zip)
 
 
 def check_card(t: Targets, prof: dict, card: Path, purpose: str, ui, nova_zip: Optional[Path] = None) -> int:

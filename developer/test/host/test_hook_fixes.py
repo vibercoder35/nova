@@ -52,6 +52,12 @@ def main() -> int:
         # expo: MP4 box bounds, chunked hidden-FHD repair, menu-open deferral
         compile_and_run(tmp, "host_expo.c", ["-O0", "-w", "-ffunction-sections", "-fdata-sections",
                                              "-Wl,--gc-sections", "-Wl,--unresolved-symbols=ignore-all"])
+        # opengate: sensor window validation and restore ownership
+        compile_and_run(tmp, "host_opengate.c", ["-O2", "-w", "-no-pie", "-ffunction-sections", "-fdata-sections",
+                                                 "-Wl,--gc-sections"])
+        # expo c24: restore ownership incl. full-height sensor override
+        compile_and_run(tmp, "host_expo_c24.c", ["-O2", "-w", "-no-pie", "-ffunction-sections", "-fdata-sections",
+                                                 "-Wl,--gc-sections"])
         # fw: journal reserve, IRQ-locked key queue, legacy hook ownership (x86_64 host stubs)
         compile_and_run(tmp, "host_fw.c", ["-O0", "-w", "-no-pie", "-DUNHOOK_HOST",
                                            "-ffunction-sections", "-fdata-sections",
@@ -60,6 +66,14 @@ def main() -> int:
         r = run([CC, "-fsyntax-only", "-w", "-I" + str(SRC), "-I" + str(HERE.parents[1] / "sdk"),
                  str(SRC / "feat.c")])
         ok(r.returncode == 0, "feat.c syntax check after c24_fix_poll(open) update" + ("" if r.returncode == 0 else ": " + r.stderr[-300:]))
+        # fwdisp: payload size checks (ARM assembly text cannot run on the x86 host)
+        fd = (SRC / "fwdisp.c").read_text()
+        ok("beq 5f" in fd and "5: movs r2, #4" in fd and "add r1, sp, #0x20" in fd and
+           "lsrs r2, r5, #11" in fd and "beq 7f" in fd,
+           "fwdisp: rejects short/bad-size payloads and probes EOF at the 1 MiB limit")
+        feat = (SRC / "feat.c").read_text()
+        ok("r == -4" in feat and "firmware hook bytes differ" in feat,
+           "feat: Synchro Scan reports a foreign hook instead of success")
     if fails:
         print(f"{len(fails)} FAILED")
         return 1

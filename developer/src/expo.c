@@ -31,6 +31,8 @@ static void put(const patch_t *p, const u8 *b)
 }
 static int check_all(const patch_t *t, u32 n, int want_orig)
 { u32 i; for (i = 0; i < n; i++) if (!same(t[i].addr, want_orig ? t[i].orig : t[i].val, t[i].n)) return 0; return 1; }
+static void restore_if_ours(const patch_t *p)
+{ if (same(p->addr, p->val, p->n)) put(p, p->orig); }
 
 /* ------------------------------------------------------------------ 1. cinema 24 */
 enum { C24_OFF = 0, C24_2400_CROP = 1, C24_2398_FW = 2, C24_2400_FW = 3 };
@@ -138,11 +140,11 @@ int c24_set(int mode)
     if (c24_state != C24_OFF) {
         if (p_peek8(S_BASE + 0x1db) == 0x27) p_ui_call(FN_QID_SET | 1, 0x28, 0, 0, 0); /* never leave hidden qid 0x27 */
         if (c24_state == C24_2400_CROP || c24_state == C24_2400_FW) {
-            for (i = 0; i < N(PE24); i++) put(&PE24[i], PE24[i].orig);
-            for (i = 0; i < N(PA); i++) if (!same(PA[i].addr, PA[i].orig, PA[i].n)) put(&PA[i], PA[i].orig);   /* older builds */
+            for (i = 0; i < N(PE24); i++) restore_if_ours(&PE24[i]);
+            for (i = 0; i < N(PA); i++) restore_if_ours(&PA[i]);   /* older builds */
         }
-        if (c24_state == C24_2400_CROP) for (i = 0; i < N(PT8); i++) put(&PT8[i], PT8[i].orig);
-        if (c24_state == C24_2398_FW || c24_state == C24_2400_FW) for (i = N(PFW); i-- > 0;) put(&PFW[i], PFW[i].orig);
+        if (c24_state == C24_2400_CROP) for (i = 0; i < N(PT8); i++) restore_if_ours(&PT8[i]);
+        if (c24_state == C24_2398_FW || c24_state == C24_2400_FW) for (i = N(PFW); i-- > 0;) restore_if_ours(&PFW[i]);
         c24_state = C24_OFF;
     }
     c24_ticket = 0; c24_armed = 0;
@@ -440,6 +442,7 @@ int c24_fix_poll(int open)                 /* open=1: NOVA menu is open; defer a
  * beyond its mode-9 window when only the TG/FE are told so (the sensor drive id stays 0x40000024): if not, the
  * extra rows come out black/garbage — RAM only, no damage. */
 int c24_full;                                     /* set by opengate.c before c24_fw_raw(1, ..) */
+static int c24_fw_full;                           /* c24_fw_raw applied full-height sensor mode 1 over PFW entries 3 and 9 */
 static void full_height_patch(void)
 {
     /* [video-fix 22] h 3472 -> 3488: the 4:3 capture window ends at readout row 30 + 3448 = 3478 > 3472 */
@@ -450,7 +453,15 @@ static void full_height_patch(void)
 int c24_fw_raw(int on, int exact24)
 {
     u32 i, r;
-    if (!on) { for (i = N(PFW); i-- > 0;) put(&PFW[i], PFW[i].orig); return 0; }
+    if (!on) {                                     /* newest first; only bytes still equal to what we wrote are restored */
+        for (i = N(PFW); i-- > 0;) {
+            u8 exp[4] = { PFW[i].val[0], PFW[i].val[1], PFW[i].val[2], PFW[i].val[3] };
+            if (c24_fw_full && (i == 3u || i == 9u)) { exp[0] = 1; exp[1] = exp[2] = exp[3] = 0; }
+            if (same(PFW[i].addr, exp, PFW[i].n)) put(&PFW[i], PFW[i].orig);
+        }
+        c24_fw_full = 0;
+        return 0;
+    }
     if (c24_state != C24_OFF) return -9;
     if (p_recording()) return C24E_REC;
     PFW[N(PFW) - 1].val[0] = 0; PFW[N(PFW) - 1].val[1] = 0; PFW[N(PFW) - 1].val[2] = 0; PFW[N(PFW) - 1].val[3] = 0;
@@ -465,6 +476,7 @@ int c24_fw_raw(int on, int exact24)
         static const u8 m[4] = { 1, 0, 0, 0 };
         p_code_patch(0x006b5c50, m, 4); p_code_patch(0x006ba8d0, m, 4);
     }
+    c24_fw_full = c24_full ? 1 : 0;
     put(&PFW[0], PFW[0].val);
     return 0;
 }
@@ -547,16 +559,17 @@ int sscan_set(u32 hz_x100)                /* e.g. 5030 = 1/50.30 s; valid 2400..
     if (hz_x100 < 2400 || hz_x100 > 100000) return -1;
     if (p_peek8(D_MODE) != 0x0d) return -2;                  /* Creative Video only (mode code 0x0d, predicate 0x2b211e) */
     if (!ss_submode_ok()) return -3;                         /* ... and its S or M exposure mode */
+    if (ss_patched && same(HOOK_AT, ss_patch, 4)) {          /* already our hook */
+        ss_anchor = (i16)p_peek16(S_TV); ss_hz = hz_x100; return 0;
+    }
+    ss_patched = 0;
+    if (!same(HOOK_AT, HOOK_ORIG, 4)) { ss_hz = 0; return -4; }   /* foreign hook: do not claim Synchro Scan is on */
+    enc_bw(HOOK_AT, (u32)sscan_entry, b);
+    p_code_patch(HOOK_AT, b, 4);
+    for (int i = 0; i < 4; i++) ss_patch[i] = b[i];
+    ss_patched = 1;
     ss_anchor = (i16)p_peek16(S_TV);                         /* the camera keeps showing this standard Tv */
     ss_hz = hz_x100;
-    if (ss_patched && same(HOOK_AT, ss_patch, 4)) return 0;  /* already our hook */
-    ss_patched = 0;
-    if (same(HOOK_AT, HOOK_ORIG, 4)) {
-        enc_bw(HOOK_AT, (u32)sscan_entry, b);
-        p_code_patch(HOOK_AT, b, 4);
-        for (int i = 0; i < 4; i++) ss_patch[i] = b[i];
-        ss_patched = 1;
-    }
     return 0;
 }
 void sscan_off(void)

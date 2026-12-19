@@ -12,6 +12,7 @@ namespace Gx80Installer;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm = new();
+    private bool _allowClose, _shutDownStarted, _scrollQueued;
 
     public MainWindow()
     {
@@ -19,11 +20,19 @@ public partial class MainWindow : Window
         DataContext = _vm;
         _vm.PickFileRequested += PickFile;
         _vm.CloseRequested += Close;
-        _vm.DetailsChanged += () => Dispatcher.UIThread.Post(() => this.FindControl<ScrollViewer>("DetailsScroll")?.ScrollToEnd(), DispatcherPriority.Background);
-        Closing += (_, e) =>
+        _vm.DetailsChanged += OnDetailsChanged;
+        Closing += async (_, e) =>
         {
-            if (!_vm.CanClose) { e.Cancel = true; return; }      // never while the camera is writing its firmware
-            _vm.ShutDown();
+            if (_allowClose) return;
+            e.Cancel = true;
+            if (!_vm.CanClose) { _vm.NotifyCannotClose(); return; }      // never while the camera is writing its firmware
+            if (_shutDownStarted) return;
+            _shutDownStarted = true;
+            _vm.BeginClose();
+            IsEnabled = false;
+            await ShutDownAsync(_vm);
+            _allowClose = true;
+            Close();
         };
 
         Opened += (_, _) =>
@@ -44,6 +53,24 @@ public partial class MainWindow : Window
         }
         var typed = this.FindControl<TextBox>("TypedBox");
         if (typed != null) typed.KeyDown += (_, e) => { if (e.Key == Key.Enter && _vm.CanPrimary) _vm.PrimaryCommand.Execute(null); };
+    }
+
+    internal static async Task ShutDownAsync(MainViewModel vm)
+    {
+        try { await Task.Run(() => vm.ShutDown()); }
+        catch (Exception) { /* the window must still close */ }
+    }
+
+    private void OnDetailsChanged()
+    {
+        if (!_vm.ShowDetails || _scrollQueued) return;
+        _scrollQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _scrollQueued = false;
+            if (!_vm.ShowDetails) return;
+            this.FindControl<ScrollViewer>("DetailsScroll")?.ScrollToEnd();
+        }, DispatcherPriority.Background);
     }
 
     private async Task<string?> PickFile(string hint)

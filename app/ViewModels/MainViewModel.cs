@@ -4,7 +4,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -18,8 +18,12 @@ public sealed class FactVM { public string Label { get; init; } = ""; public str
 
 public sealed class MainViewModel : Observable
 {
-    private readonly EngineClient _engine = new();
-    private readonly StringBuilder _details = new();
+    private const int MaxDetailLines = 2000;
+    private const int MaxDetailChars = 256_000;
+    private readonly EngineClient _engine;
+    private readonly LinkedList<string> _detailLines = new();
+    private int _detailChars;
+    private bool _closing;
     private string? _promptId;
     private string _kind = "";
 
@@ -33,7 +37,8 @@ public sealed class MainViewModel : Observable
     private void SetMode(Mode m)
     {
         _mode = m;
-        foreach (var n in new[] { nameof(IsWelcome), nameof(IsWorking), nameof(IsScreen), nameof(IsDone), nameof(InProgress), nameof(CanClose) }) Raise(n);
+        foreach (var n in new[] { nameof(IsWelcome), nameof(IsWorking), nameof(IsScreen), nameof(IsDone), nameof(InProgress), nameof(CanClose), nameof(CanPrimary) }) Raise(n);
+        StartCommand.Refresh(); RemoveCommand.Refresh(); DemoCommand.Refresh(); PrimaryCommand.Refresh(); CancelCommand.Refresh();
     }
 
     // ------------------------------------------------------------ the big stages
@@ -128,17 +133,29 @@ public sealed class MainViewModel : Observable
     public bool HasLogPath => !string.IsNullOrEmpty(_logPath);
 
     // ------------------------------------------------------------ details
-    public string Details => _details.ToString();
+    public string Details => _detailLines.Count == 0 ? "" : string.Join(Environment.NewLine, _detailLines) + Environment.NewLine;
     public event Action? DetailsChanged;
     private bool _showDetails;
-    public bool ShowDetails { get => _showDetails; set => Set(ref _showDetails, value); }
+    public bool ShowDetails
+    {
+        get => _showDetails;
+        set
+        {
+            if (!Set(ref _showDetails, value) || !value) return;
+            Raise(nameof(Details));
+            DetailsChanged?.Invoke();
+        }
+    }
 
     // ------------------------------------------------------------ window
     /// <summary>Never close the window while the engine is working or the camera is being updated.</summary>
     public bool CanClose => !InProgress || (IsScreen && !_lock);
     private bool _lock;
+    private string _closeNote = "";
+    public string CloseNote { get => _closeNote; private set { if (Set(ref _closeNote, value)) Raise(nameof(HasCloseNote)); } }
+    public bool HasCloseNote => _closeNote.Length > 0;
     /// <summary>Developer aids (demo button, autopilot) are only on with GX80_DEV=1.</summary>
-    public bool DevMode { get; } = Environment.GetEnvironmentVariable("GX80_DEV") == "1" || Environment.GetEnvironmentVariable("GX80_AUTOSTART") != null;
+    public bool DevMode { get; } = Environment.GetEnvironmentVariable("GX80_DEV") == "1";
     public event Func<string, Task<string?>>? PickFileRequested;
     public event Action? CloseRequested;
 
@@ -156,26 +173,37 @@ public sealed class MainViewModel : Observable
     public RelayCommand CloseCommand { get; }
     public RelayCommand ToggleDetailsCommand { get; }
 
-    public MainViewModel()
+    public MainViewModel() : this(new EngineClient()) { }
+
+    internal MainViewModel(EngineClient engine)
     {
-        StartCommand = new RelayCommand(() => Begin(false, "install"));
-        RemoveCommand = new RelayCommand(() => Begin(false, "uninstall"));
-        DemoCommand = new RelayCommand(() => Begin(true, null));
-        PrimaryCommand = new RelayCommand(Primary, () => CanPrimary);
-        SecondaryCommand = new RelayCommand(Secondary_);
-        ChooseFileCommand = new RelayCommand(() => _ = PickFileAsync());
-        NoFileCommand = new RelayCommand(() => Answer(""));
-        OpenUrlCommand = new RelayCommand(() => { try { Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true }); } catch { } });
-        PickOptionCommand = new RelayCommand(o => { if (o is OptionVM v) Answer(v.Index); });
-        CancelCommand = new RelayCommand(() => _engine.Cancel());
-        OpenLogCommand = new RelayCommand(OpenLog);
+        _engine = engine;
+        StartCommand = new RelayCommand(() => Begin(false, "install"), () => IsWelcome && !_engine.Running && !_closing);
+        RemoveCommand = new RelayCommand(() => Begin(false, "uninstall"), () => IsWelcome && !_engine.Running && !_closing);
+        DemoCommand = new RelayCommand(() => Begin(true, null), () => IsWelcome && !_engine.Running && !_closing);
+        PrimaryCommand = new RelayCommand(Primary, () => CanPrimary && !_closing);
+        SecondaryCommand = new RelayCommand(Secondary_, () => !_closing);
+        ChooseFileCommand = new RelayCommand(() => _ = PickFileAsync(), () => !_closing);
+        NoFileCommand = new RelayCommand(() => Answer(""), () => !_closing);
+        OpenUrlCommand = new RelayCommand(OpenUrl, () => HasUrl && !_closing);
+        PickOptionCommand = new RelayCommand(o => { if (o is OptionVM v) Answer(v.Index); }, _ => !_closing);
+        CancelCommand = new RelayCommand(() => _engine.Cancel(), () => IsWorking && !_closing);
+        OpenLogCommand = new RelayCommand(OpenLog, () => !_closing);
         CloseCommand = new RelayCommand(() => CloseRequested?.Invoke());
         ToggleDetailsCommand = new RelayCommand(() => ShowDetails = !ShowDetails);
 
         Facts.CollectionChanged += (_, _) => Raise(nameof(HasFacts));
         Actions.CollectionChanged += (_, _) => Raise(nameof(HasActions));
-        _engine.Message += m => Dispatcher.UIThread.Post(() => Handle(m));
-        _engine.Exited += (code, err) => Dispatcher.UIThread.Post(() => OnExited(code, err));
+        _engine.Message += m =>
+        {
+            if (_closing) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_closing) return;
+                try { Handle(m); } catch (Exception) { /* ignore malformed protocol messages */ }
+            });
+        };
+        _engine.Exited += (code, err) => Dispatcher.UIThread.Post(() => { if (!_closing) OnExited(code, err); });
     }
 
     private bool _demo;
@@ -187,6 +215,7 @@ public sealed class MainViewModel : Observable
     // ------------------------------------------------------------ start
     private void Begin(bool demo, string? mode)
     {
+        if (_closing || InProgress || _engine.Running) return;
         try
         {
             _demo = demo;
@@ -205,10 +234,19 @@ public sealed class MainViewModel : Observable
     }
 
     // ------------------------------------------------------------ engine events
-    private void Handle(EngineMessage m)
+    internal void Handle(EngineMessage m)
     {
+        if (_closing) return;
         switch (m.Type)
         {
+            case "hello":
+                if (m.Int("protocol", -1) != 1)
+                {
+                    _engine.Cancel();
+                    Finish(false, "The installer engine is not compatible with this app.", Array.Empty<string>(),
+                           new[] { "Download NOVA Installer again so the app and engine come from the same release." }, "");
+                }
+                break;
             case "say":
                 Log(m.Str("text"));
                 var t = m.Str("text").TrimStart();
@@ -231,9 +269,14 @@ public sealed class MainViewModel : Observable
                 break;
             case "facts":
                 Facts.Clear();
-                if (m.Json.TryGetProperty("items", out var arr))
+                if (m.Json.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
                     foreach (var it in arr.EnumerateArray())
-                        Facts.Add(new FactVM { Label = it[0].GetString() ?? "", Value = it[1].GetString() ?? "" });
+                    {
+                        if (it.ValueKind != JsonValueKind.Array || it.GetArrayLength() < 2) continue;
+                        var label = it[0]; var value = it[1];
+                        if (label.ValueKind != JsonValueKind.String || value.ValueKind != JsonValueKind.String) continue;
+                        Facts.Add(new FactVM { Label = label.GetString() ?? "", Value = value.GetString() ?? "" });
+                    }
                 break;
             case "working": ShowWorking(m.Str("headline"), m.Str("body")); break;
             case "progress":
@@ -247,7 +290,7 @@ public sealed class MainViewModel : Observable
 
     private void ShowWorking(string headline, string body)
     {
-        _promptId = null; _kind = "";
+        _promptId = null; _kind = ""; _lock = false; CloseNote = "";
         WorkHeadline = headline; WorkBody = body;
         Indeterminate = true; Progress = 0; Raise(nameof(Percent));
         SetMode(Mode.Working);
@@ -262,9 +305,10 @@ public sealed class MainViewModel : Observable
     // ------------------------------------------------------------ questions
     private void OnPrompt(EngineMessage m)
     {
+        if (_closing) return;
         _promptId = m.Str("id");
         _kind = m.Str("kind");
-        _currentKey = "";
+        _currentKey = ""; CloseNote = ""; _url = "";
         var text = m.Str("text");
         Actions.Clear(); Options.Clear(); Choices.Clear(); SelectedChoice = -1;
         Typed = ""; Checked = false; _hint = m.Str("hint");
@@ -297,7 +341,7 @@ public sealed class MainViewModel : Observable
                 headline = "We need Panasonic's firmware file";
                 body = (text.StartsWith("(demo)") ? text + " " : "") +
                        $"Download {(_hint.Length > 0 ? _hint : "the firmware")} from Panasonic's support page (unpack it if it came as an .exe or .zip), then choose it here. The installer checks that it is the genuine file.";
-                icon = "chip"; _url = m.Str("url");
+                icon = "chip"; _url = SafeHttpUrl(m.Str("url"));
                 break;
             case "choice":
                 headline = text; icon = "card";
@@ -322,6 +366,7 @@ public sealed class MainViewModel : Observable
 
     private void Primary()
     {
+        if (_closing) return;
         switch (_kind)
         {
             case "screen": Answer("primary"); break;
@@ -336,6 +381,7 @@ public sealed class MainViewModel : Observable
 
     private void Secondary_()
     {
+        if (_closing) return;
         switch (_kind)
         {
             case "screen": Answer("secondary"); break;
@@ -349,7 +395,7 @@ public sealed class MainViewModel : Observable
 
     private void Answer(object value)
     {
-        if (_promptId == null) return;
+        if (_closing || _promptId == null) return;
         var id = _promptId; _promptId = null; _kind = "";
         Log("> " + (value is string s ? (s.Length == 0 ? "(done)" : s) : value));
         Banners.Clear();
@@ -359,18 +405,21 @@ public sealed class MainViewModel : Observable
 
     /// <summary>Development aid only: GX80_AUTOPILOT=a,b answers every question by itself except screens whose key
     /// starts with one of the listed words (to look at the screens without a camera). Not set in normal use.</summary>
+    internal static bool ShouldAutoPilot(string kind, bool devMode, bool locked, bool canPrimary) =>
+        devMode && !locked && (kind != "screen" || canPrimary);
+
     private void AutoPilot(string kind)
     {
+        if (!ShouldAutoPilot(kind, DevMode, _lock, CanPrimary)) return;
         var pause = Environment.GetEnvironmentVariable("GX80_AUTOPILOT");
         if (pause == null) return;
-        var key = ""; 
+        var key = _currentKey;
         var stops = pause.Split(',', StringSplitOptions.RemoveEmptyEntries);
-        key = _currentKey;
         if (stops.Any(s => key.StartsWith(s) || kind == s)) return;
         var id = _promptId;
         DispatcherTimer.RunOnce(() =>
         {
-            if (_promptId != id) return;
+            if (_closing || _promptId != id || !ShouldAutoPilot(kind, DevMode, _lock, CanPrimary)) return;
             switch (kind)
             {
                 case "screen": Answer("primary"); break;
@@ -387,7 +436,7 @@ public sealed class MainViewModel : Observable
     // ------------------------------------------------------------ end
     private void OnExited(int code, string stderr)
     {
-        if (IsDone) return;
+        if (_closing || IsDone) return;
         Finish(false, "The installer engine stopped unexpectedly (exit code " + code + ").", Array.Empty<string>(),
                string.IsNullOrWhiteSpace(stderr) ? Array.Empty<string>() : new[] { stderr.Trim() }, "");
     }
@@ -430,8 +479,43 @@ public sealed class MainViewModel : Observable
     // ------------------------------------------------------------ misc
     private void Log(string text)
     {
-        _details.AppendLine(text);
+        var normalized = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+        foreach (var line in normalized.Split('\n')) AddDetailLine(line);
+        if (!ShowDetails) return;
         Raise(nameof(Details)); DetailsChanged?.Invoke();
+    }
+
+    private void AddDetailLine(string line)
+    {
+        _detailLines.AddLast(line);
+        _detailChars += line.Length + Environment.NewLine.Length;
+        while (_detailLines.Count > MaxDetailLines || (_detailChars > MaxDetailChars && _detailLines.Count > 1))
+        {
+            var old = _detailLines.First!.Value;
+            _detailChars -= old.Length + Environment.NewLine.Length;
+            _detailLines.RemoveFirst();
+        }
+    }
+
+    internal static bool IsHttpUrl(string? value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+
+    internal static string SafeHttpUrl(string? value) => IsHttpUrl(value) ? value! : "";
+
+    private void OpenUrl()
+    {
+        if (!IsHttpUrl(_url)) return;
+        try { Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true }); } catch { }
+    }
+
+    /// <summary>Tell the user why the window cannot close yet when it is busy or writing firmware.</summary>
+    public void NotifyCannotClose()
+    {
+        if (_closing) return;
+        var text = _lock ? "The camera firmware is being written. Wait until this step finishes before you close the window."
+                         : "The installer is busy. Wait for this step to finish, or use Cancel.";
+        if (IsScreen) AddBanner(text, true);
+        else CloseNote = text;
     }
 
     private void OpenLog()
@@ -447,6 +531,7 @@ public sealed class MainViewModel : Observable
 
     private async Task PickFileAsync()
     {
+        if (_closing) return;
         var path = await SafePickFile(PickFileRequested, _hint, msg => AddBanner("The file picker could not be opened: " + msg, false));
         if (string.IsNullOrEmpty(path)) return;
         try { Answer(path); }
@@ -468,7 +553,14 @@ public sealed class MainViewModel : Observable
         return psi;
     }
 
-    public void ChooseFileDropped(string path) { if (IsFile) Answer(path); }
+    public void ChooseFileDropped(string path) { if (!_closing && IsFile) Answer(path); }
 
-    public void ShutDown() { _engine.Quit(); _engine.Dispose(); }
+    internal void BeginClose()
+    {
+        if (_closing) return;
+        _closing = true; CloseNote = "";
+        StartCommand.Refresh(); RemoveCommand.Refresh(); DemoCommand.Refresh(); PrimaryCommand.Refresh(); CancelCommand.Refresh();
+    }
+
+    public void ShutDown() { _closing = true; _engine.Quit(); _engine.Dispose(); }
 }

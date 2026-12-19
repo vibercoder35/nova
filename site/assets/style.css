@@ -109,6 +109,7 @@ figcaption { color: var(--muted); font-size: .92rem; margin-top: 8px; text-align
 .tabs [role="tab"][aria-selected="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .tabs [role="tabpanel"][hidden] { display: none; }
 .js-off .tabs [role="tablist"] { display: none; }
+.js-off .tabs [role="tabpanel"][hidden] { display: block; }
 
 ol.big { padding-left: 1.3em; }
 ol.big > li { margin: 0 0 14px; padding-left: 4px; }

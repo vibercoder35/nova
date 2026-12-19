@@ -245,7 +245,11 @@ int pstyle_install_curve(int row, const u8 rec[42], int which)
 void pstyle_restore_row(int row)
 {
     if (row < 0 || row >= PS_DESC_ROWS) return;
-    for (int k = 1; k < 5; k++) p_poke32(PS_DESC_TABLE + 0x18 * row + 4 * k, rom_desc[row * 6 + k]);
+    u32 mine0 = (u32)cbuf[row][0], mine1 = (u32)cbuf[row][1];
+    for (int k = 1; k < 5; k++) {
+        u32 a = PS_DESC_TABLE + 0x18 * row + 4 * k, cur = p_peek32(a);
+        if (cur == mine0 || cur == mine1) p_poke32(a, rom_desc[row * 6 + k]);   /* only our own curve pointer */
+    }
 }
 void pstyle_restore_all_rows(void) { for (int r = 0; r < PS_DESC_ROWS; r++) pstyle_restore_row(r); }
 int pstyle_row_is_rom(int row)
@@ -255,15 +259,73 @@ int pstyle_row_is_rom(int row)
     return 1;
 }
 /* family records are read by the register-image builders on every frame build (block+0x82 = holder+0x1f0), so
- * restoring them takes effect at the next live frame; 16-bit writes keep each lo/hi gain pair consistent. */
+ * restoring them takes effect at the next live frame; 16-bit writes keep each lo/hi gain pair consistent.
+ * NOVA records the bytes it wrote per family so a foreign writer's bytes are left alone on restore. Only the
+ * tone-gain/mixer range 0x10..0xbf is edited individually (144 bytes); a copy_rom is kept as one source index.
+ * This state stays under 1.8 KiB: the test image has little room below the warm-restart journal. */
+#define FAM_EDIT_BASE 0x10u
+#define FAM_EDIT_LEN  0xb0u                                  /* 0x10..0xbf */
+#define FAM_TOUCH_N   ((FAM_EDIT_LEN + 7u) / 8u)
+static u8 fam_src[PS_FAMILIES];                              /* 0 = none, else copied ROM family + 1 */
+static u8 fam_mine[PS_FAMILIES][FAM_EDIT_LEN];
+static u8 fam_touch[PS_FAMILIES][FAM_TOUCH_N];
+static void fam_mark(int f, u32 off, u8 v)
+{
+    if (off < FAM_EDIT_BASE || off >= FAM_EDIT_BASE + FAM_EDIT_LEN) return;
+    u32 o = off - FAM_EDIT_BASE;
+    fam_mine[f][o] = v;
+    fam_touch[f][o >> 3] |= (u8)(1u << (o & 7));
+}
+static int fam_mine_at(int f, u32 off, u8 *v)
+{
+    if (off >= FAM_EDIT_BASE && off < FAM_EDIT_BASE + FAM_EDIT_LEN) {
+        u32 o = off - FAM_EDIT_BASE;
+        if (fam_touch[f][o >> 3] & (u8)(1u << (o & 7))) { *v = fam_mine[f][o]; return 1; }
+    }
+    if (fam_src[f]) { *v = rom_fam[(u32)(fam_src[f] - 1u) * PS_FAMILY_SIZE + off]; return 1; }
+    return 0;
+}
+void pstyle_family_set8(int f, u32 off, u8 v)
+{
+    if (f < 0 || f >= PS_FAMILIES || off < FAM_EDIT_BASE || off >= FAM_EDIT_BASE + FAM_EDIT_LEN) return;
+    p_poke8(PS_FAMILY_TABLE + (u32)f * PS_FAMILY_SIZE + off, v);
+    fam_mark(f, off, v);
+}
+void pstyle_family_set16(int f, u32 off, u16 v)
+{
+    if (f < 0 || f >= PS_FAMILIES || (off & 1u) || off < FAM_EDIT_BASE || off + 2u > FAM_EDIT_BASE + FAM_EDIT_LEN) return;
+    p_poke16(PS_FAMILY_TABLE + (u32)f * PS_FAMILY_SIZE + off, v);
+    fam_mark(f, off, (u8)v); fam_mark(f, off + 1u, (u8)(v >> 8));
+}
+void pstyle_family_copy_rom(int f, int src_f)
+{
+    const u8 *src = pstyle_rom_family(src_f);
+    if (f < 0 || f >= PS_FAMILIES || !src) return;
+    fam_src[f] = (u8)(src_f + 1);
+    for (u32 k = 0; k < FAM_TOUCH_N; k++) fam_touch[f][k] = 0;
+    u32 a = PS_FAMILY_TABLE + (u32)f * PS_FAMILY_SIZE;
+    for (u32 i = 0; i < PS_FAMILY_SIZE; i++) p_poke8(a + i, src[i]);
+}
 void pstyle_restore_family(int f)
 {
     if (f < 0 || f >= PS_FAMILIES) return;
-    u32 a = PS_FAMILY_TABLE + f * PS_FAMILY_SIZE; const u8 *s = &rom_fam[f * PS_FAMILY_SIZE];
-    for (int i = 0; i < PS_FAMILY_SIZE; i += 2) {            /* records start at even addresses (0x13e is even) */
-        u16 v = (u16)(s[i] | s[i + 1] << 8);
-        if (p_peek16(a + i) != v) p_poke16(a + i, v);
+    u32 a = PS_FAMILY_TABLE + (u32)f * PS_FAMILY_SIZE; const u8 *s = &rom_fam[f * PS_FAMILY_SIZE];
+    for (u32 i = 0; i < PS_FAMILY_SIZE; i += 2) {            /* records start at even addresses (0x13e is even) */
+        u8 m0 = 0, m1 = 0;
+        int t0 = fam_mine_at(f, i, &m0), t1 = fam_mine_at(f, i + 1u, &m1);
+        if (!t0 && !t1) continue;
+        int ok0 = t0 && p_peek8(a + i) == m0;
+        int ok1 = t1 && p_peek8(a + i + 1u) == m1;
+        if (ok0 && ok1) {
+            u16 v = (u16)(s[i] | s[i + 1] << 8);
+            if (p_peek16(a + i) != v) p_poke16(a + i, v);
+        } else {
+            if (ok0 && m0 != s[i]) p_poke8(a + i, s[i]);
+            if (ok1 && m1 != s[i + 1]) p_poke8(a + i + 1u, s[i + 1]);
+        }
     }
+    fam_src[f] = 0;
+    for (u32 k = 0; k < FAM_TOUCH_N; k++) fam_touch[f][k] = 0;
 }
 void pstyle_restore_all_families(void) { for (int f = 0; f < PS_FAMILIES; f++) pstyle_restore_family(f); }
 int pstyle_family_is_rom(int f)
@@ -306,6 +368,7 @@ u32 pstyle_f3(u32 v, u32 tab, u32 col)
     return 0;
 }
 /* trampolines: run the filter with the caller's r0-r3 saved; not handled -> replay the overwritten instructions */
+#ifdef __arm__
 __asm__(
     ".text\n.thumb\n.syntax unified\n"
     ".global pstyle_tr2\n.thumb_func\n.type pstyle_tr2,%function\npstyle_tr2:\n"
@@ -319,6 +382,10 @@ __asm__(
     "  movw r12, #0x24dd\n  movt r12, #0xa3\n  bx r12\n"
     "2: uxth r0, r0\n  add sp, #16\n  pop {r4, pc}\n");
 extern void pstyle_tr2(void), pstyle_tr3(void);
+#else
+static void pstyle_tr2(void) {}
+static void pstyle_tr3(void) {}
+#endif
 static int enc_bw(u32 at, u32 to, u8 out[4])
 {
     int off = (int)((to & ~1u) - (at + 4));

@@ -16,6 +16,7 @@ int p_fread(void *d, u32 n)
 }
 int p_fseek(u32 off) { if ((long)off > g_len) return -1; g_pos = (long)off; return 0; }
 void p_fclose(void) {}
+u32 p_ticks(void) { return 0; }
 
 config cfg;
 int nm_language(void) { return 1; }

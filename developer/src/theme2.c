@@ -33,8 +33,11 @@ static void t2_sleep(u32 ms)
 #define FW_REDRAW    0x002bd114u
 
 /* ------------------------------------------------------------------ journal */
-typedef struct { u32 addr, orig, mine; u8 code; } jent;
+typedef struct { u32 addr, orig, mine; } jent;
 static jent J[T2_MAX_PATCH];
+static u8 J_code[(T2_MAX_PATCH + 7) / 8];
+static void jset_code(u32 i, int code) { if (code) J_code[i >> 3] |= (u8)(1u << (i & 7)); else J_code[i >> 3] &= (u8)~(1u << (i & 7)); }
+static int j_is_code(u32 i) { return (J_code[i >> 3] >> (i & 7)) & 1; }
 static u32 nj, cur_flags;
 static u8 pool[T2_POOL_BYTES] FAR __attribute__((aligned(16)));   /* build 2: in the FAR region (plat.h): valid in every mode, outside NOVA's image */
 static u32 pool_used;
@@ -43,7 +46,7 @@ static int jpoke(u32 addr, u32 expect, u32 v)
 {
     if (nj >= T2_MAX_PATCH) return -4;
     if (p_peek32(addr) != expect) return -1;
-    J[nj].addr = addr; J[nj].orig = expect; J[nj].mine = v; J[nj].code = 0; nj++;
+    J[nj].addr = addr; J[nj].orig = expect; J[nj].mine = v; jset_code(nj, 0); nj++;
     { extern void p_poke32_j(u32 a, u32 v); p_poke32_j(addr, v); }   /* b20: always journalled (theme tables in firmware RAM survive a warm restart) */
     return 0;
 }
@@ -52,7 +55,7 @@ static int jcode(u32 addr, u32 expect, u32 v)
 {
     if (nj >= T2_MAX_PATCH) return -4;
     if ((addr & 3) || p_peek32(addr) != expect) return -1;
-    J[nj].addr = addr; J[nj].orig = expect; J[nj].mine = v; J[nj].code = 1; nj++;
+    J[nj].addr = addr; J[nj].orig = expect; J[nj].mine = v; jset_code(nj, 1); nj++;
     p_code_patch(addr, (const u8 *)&v, 4);
     return 0;
 }
@@ -406,12 +409,12 @@ static void restore_all(void)
         jent *e = &J[i];
         if (e->addr == ENTRY_PATH || e->addr == ENTRY_MEASURE) continue;   /* removed in the UI task */
         if (p_peek32(e->addr) != e->mine) continue;
-        if (e->code) p_code_patch(e->addr, (const u8 *)&e->orig, 4);
+        if (j_is_code(i)) p_code_patch(e->addr, (const u8 *)&e->orig, 4);
         else p_poke32(e->addr, e->orig);
     }
     if (keep_font) {                          /* keep only the two pending font hook entries */
         u32 w = 0;
-        for (u32 i = 0; i < nj; i++) if (J[i].addr == ENTRY_PATH || J[i].addr == ENTRY_MEASURE) J[w++] = J[i];
+        for (u32 i = 0; i < nj; i++) if (J[i].addr == ENTRY_PATH || J[i].addr == ENTRY_MEASURE) { jset_code(w, j_is_code(i)); J[w++] = J[i]; }
         nj = w;
     } else nj = 0;
     cur_flags = keep_font ? T2_F_FONT : 0;

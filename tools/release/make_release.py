@@ -74,16 +74,19 @@ CARD_FILES = [
 # Files that NOVA itself creates on the card. A release must never contain them,
 # because unpacking the archive would overwrite the user's settings or state.
 USER_STATE_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|NOVA\d{4}\.BMP|"
-                           r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)$", re.IGNORECASE)
+                           r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)\Z", re.IGNORECASE)
 # Root names that collide with folders NOVA or the installer use on the card.
 RESERVED_ROOT_NAMES = {"LUTS", "GX80HOLD", "NOVA-BACKUP", "NOVA-REMOVED"}
+DOS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                              "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"})
 
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
 )
-NAME_83_RE = re.compile(r"^[A-Z0-9_~!#$%&'()@^{}-]{1,8}(\.[A-Z0-9_~!#$%&'()@^{}-]{1,3})?$")
+NAME_83_RE = re.compile(r"^[A-Z0-9_~!#$%&'()@^{}-]{1,8}(\.[A-Z0-9_~!#$%&'()@^{}-]{1,3})?\Z")
+BUILD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 
 
 class ReleaseError(Exception):
@@ -95,11 +98,15 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def is_83(name: str) -> bool:
-    return bool(NAME_83_RE.match(name))
+    return bool(NAME_83_RE.fullmatch(name))
+
+
+def is_dos_reserved(name: str) -> bool:
+    return name.split(".", 1)[0].upper() in DOS_DEVICE_NAMES
 
 
 def check_version(version: str) -> str:
-    if not SEMVER_RE.match(version):
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
         raise ReleaseError(f"version {version!r} is not a semantic version (e.g. 0.9.0 or 0.9.0-dev)")
     return version
 
@@ -166,12 +173,16 @@ def collect(build_dirs: list[Path], include_luts: bool = False, extras: list[Pat
                                                    f"{out[key]} and {p}")
                             continue
                         out[key] = p
+    if include_luts and not any(k.startswith("LUTS/") for k in out):
+        raise ReleaseError("--include-luts was given but no LUTS/*.CUB files were found in the build folders")
     for card_path in out:
         base = card_path.rsplit("/", 1)[-1]
         if "/" not in card_path and base.upper() in RESERVED_ROOT_NAMES:
             raise ReleaseError(f"{card_path} is a reserved folder name on the card; it must not be in a release")
-        if USER_STATE_RE.match(base):
+        if USER_STATE_RE.fullmatch(base):
             raise ReleaseError(f"{card_path} is a file NOVA creates itself; it must not be in a release")
+        if is_dos_reserved(base):
+            raise ReleaseError(f"{card_path} is a reserved device name on Windows/FAT; it must not be in a release")
         if not is_83(base):
             raise ReleaseError(f"{card_path} is not an 8.3 file name; the camera cannot read it")
         if card_path.startswith("LUTS/") and not base.endswith(".CUB"):
@@ -197,6 +208,8 @@ def default_build_date(sources: list[Path]) -> str:
 
 
 def check_build_date(s: str) -> str:
+    if not isinstance(s, str) or not BUILD_DATE_RE.fullmatch(s):
+        raise ReleaseError(f"build date {s!r} must look like 2026-11-20T21:55:00Z")
     try:
         _dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
@@ -302,7 +315,8 @@ def make_release(build_dirs: list[Path], version: str, out_dir: Path, api_level:
     data = {p: src.read_bytes() for p, src in sources.items()}
     build_date = check_build_date(build_date) if build_date else default_build_date(list(sources.values()))
     dual = "NOVA12.BIN" in data and "NOVA13.BIN" in data
-    data[README_NAME] = readme_text(version, build_date, api_level, dual, include_luts).encode("utf-8")
+    luts_included = any(p.startswith("LUTS/") for p in data)
+    data[README_NAME] = readme_text(version, build_date, api_level, dual, luts_included).encode("utf-8")
     manifest = build_manifest(data, version, build_date, api_level)
     entries = dict(data)
     entries[MANIFEST_NAME] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")

@@ -74,6 +74,10 @@ def write_sidecar(output: Path, data: bytes, area: int, start: int, partial: boo
     tmp = side.with_name(side.name + ".tmp")
     try:
         tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, side)
     finally:
         try:
@@ -146,7 +150,15 @@ def main() -> int:
     mode = "ab" if have_words else "wb"
     usb = None
     try:
+        if args.output.exists():
+            try:
+                os.chmod(args.output, 0o600)
+            except OSError:
+                pass
         if remaining:
+            if not args.output.exists():
+                fd = os.open(args.output, os.O_WRONLY | os.O_CREAT, 0o600)
+                os.close(fd)
             prefix = args.output.read_bytes() if have_words else b""
             # Bind the partial file to this area, start index and prefix before adding any new words.
             write_sidecar(args.output, prefix, args.area, args.start, partial=True, total_bytes=args.count * 2)

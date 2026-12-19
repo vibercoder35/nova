@@ -5,7 +5,7 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
 (the integer `loader_api_level` in `NOVA-MANIFEST.json`), and mention it in the changelog.
 
 ## 1. Build
-- [ ] Clean build of the payload and data files (`cd developer && CARD=1 ./build.sh`):
+- [ ] Clean build of the payload and data files (`cd developer && VERSION=X.Y.Z CARD=1 ./build.sh`):
       `developer/out/GX80LDR_nova.BIN` plus `NOVALUTS.BIN`, `THEME2UI.BIN`, `THEMEDCW.BIN`, optional
       `NOVALANG.BIN`; and `developer/out/card/GX80LDR.BIN` (dispatcher) + `NOVA12.BIN` + `NOVA13.BIN`.
 - [ ] Test the build on a real camera: cold start, hold-MENU NOVA menu, S9 menu, a LUT from `LUTS\`,
@@ -25,7 +25,8 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
           --version X.Y.Z --api-level N --build-date YYYY-MM-DDTHH:MM:SSZ --out out
       ```
       `--include-luts` ships every `LUTS/*.CUB` file found in the build folders passed on the command line
-      (for example `developer/out/LUTS`); it does not select a sample subset. `--extra FILE` adds one card-root
+      (for example `developer/out/LUTS`); it does not select a sample subset, and the build fails when no
+      `LUTS/*.CUB` file exists. `--extra FILE` adds one card-root
       file (repeatable); extra names must be 8.3 names and must not collide with reserved names such as `LUTS`
       or `GX80HOLD`.
 - [ ] Note the printed SHA-256 (also in `out/NOVA-X.Y.Z.zip.sha256`).
@@ -42,6 +43,8 @@ or `1.0.0-rc.1`. Raise `--api-level` whenever the payload needs a newer loader o
 - [ ] Upload `NOVA-X.Y.Z.zip`, `NOVA-X.Y.Z.zip.sha256`, `nova_card.py` and `README.md`.
 - [ ] Put the SHA-256 in the release notes and the changelog, so users can compare it.
 - [ ] Build and publish the installers that carry this release: [developer/INSTALLER.md §15](../../developer/INSTALLER.md#15-releasing-the-installers) (four archives + `SHA256SUMS`).
+- [ ] Bump `__version__` in `installer/gx80inst/__init__.py` and `webcam/engine/gx80webcam/__init__.py` to `X.Y.Z`
+      before building; the build scripts reject a `--version` that does not match the engine version.
 - [ ] Build the NOVA Webcam packages with the same version: `python3 tools/release/build_webcam.py --version X.Y.Z`;
       check `sha256sum -c SHA256SUMS-webcam` in `tools/release/out/installers/`; upload the four
       `NOVA-Webcam-X.Y.Z-*` archives and `SHA256SUMS-webcam` to the release.

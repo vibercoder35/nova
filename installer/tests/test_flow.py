@@ -531,10 +531,6 @@ class TestRamKeyBuiltin(unittest.TestCase):
         self.assertEqual(len(writes), 32)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @unittest.skipUnless(have("decrypted_v12/program.plaintext.bin", "decrypted_v13/program.plaintext.bin",
                           "dumps/gx80_mem_22m.bin", "dumps/live_data_1d00000.bin"), "images/dumps missing")
 class TestEndToEndReplay(FlowBase):
@@ -1134,3 +1130,7 @@ class TestDemoHasNoState(FlowBase):
         flow._save("demo step done", done=True)
         self.assertFalse((state_dir() / "progress.json").exists())
         self.assertFalse((state_dir() / "installer.lock").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

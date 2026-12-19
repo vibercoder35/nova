@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mkv13.py -- produce a firmware-v1.3 variant of a NOVA tree by rewriting firmware-address literals (source to source).
 
-Usage: mkv13.py SRC_MOD DST_DIR [--sdk PATH_TO_gx80.h] [--force]
+Usage: mkv13.py SRC_MOD DST_DIR [--force]
   * SRC_MOD is never modified. DST_DIR receives a copy of SRC_MOD (without out/) with:
       - every literal of kind addr:* replaced by its v1.3 address from fwreloc (classes high, or MANUAL); thumb bit kept,
         same digit width / case / suffix;
@@ -15,7 +15,6 @@ Usage: mkv13.py SRC_MOD DST_DIR [--sdk PATH_TO_gx80.h] [--force]
 import os, sys, shutil, re
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import extract_addrs as X
-from fwreloc import Reloc
 
 def fmt(old, new):
     m = re.fullmatch(r'(0[xX])([0-9a-fA-F]+)([uUlL]*)', old)
@@ -24,11 +23,23 @@ def fmt(old, new):
     if dig.isupper() or (any(c.isalpha() for c in dig) and dig == dig.upper()): s = s.upper()
     return pre + s + suf
 
-def main():
-    a = sys.argv[1:]
-    if len(a) < 2: print(__doc__); sys.exit(1)
-    src, dst = os.path.abspath(a[0]), os.path.abspath(a[1]); force = '--force' in a
-    R = Reloc()
+def check_destination(src, dst):
+    """Refuse a destination whose deletion would destroy the source tree or the filesystem root."""
+    src_r = os.path.realpath(src); dst_r = os.path.realpath(dst)
+    root = os.path.realpath(os.sep)
+    try:
+        contains_src = os.path.commonpath([src_r, dst_r]) == dst_r
+    except ValueError:                                  # different drives on Windows: neither contains the other
+        contains_src = False
+    if dst_r == root or dst_r == src_r or contains_src:
+        sys.exit(f"mkv13: refusing destination {dst!r}: it is the source tree, an ancestor of it, or the filesystem root")
+
+def rewrite(src, dst, force=False, R=None):
+    src = os.path.abspath(src); dst = os.path.abspath(dst)
+    check_destination(src, dst)
+    if R is None:
+        from fwreloc import Reloc
+        R = Reloc()
     rows, texts, files = X.collect(src)
     enc = X.find_encodings([r for r in rows if not r['file'].endswith('.py')], texts, R)
     encpos = {(e['file'], e['start']) for e in enc}
@@ -56,7 +67,6 @@ def main():
             body = texts[e['file']][e['start']:e['end']]
             hexstyle = '0x' in body; sep = ', ' if ', ' in body else ','
             new = sep.join((f'0x{x:02x}' if hexstyle else str(x)) for x in b13)
-            if not body.startswith(' ') and body != body.strip(): pass
             lead = body[:len(body) - len(body.lstrip())]; trail = body[len(body.rstrip()):]
             edits.setdefault(e['file'], []).append((e['start'], e['end'], lead + new + trail))
             log.append((e['file'], e['line'], ' '.join(body.split()), new, f"enc:bytes@{e['site']:#x}", 'v13 bytes', f"v12 {b12.hex()} -> v13 {b13.hex()} at {rr['new']:#x}"))
@@ -69,7 +79,7 @@ def main():
     if errors:
         print('\n'.join('ERROR ' + x for x in errors), file=sys.stderr)
         if not force: print(f'{len(errors)} unresolved literal(s): refusing (use --force to list and continue)', file=sys.stderr); sys.exit(2)
-    # write the tree
+    # write the tree (check_destination above guarantees dst is not src and does not contain src)
     if os.path.exists(dst): shutil.rmtree(dst)
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns('out', 'tmp.*', '__pycache__'))
     os.makedirs(os.path.join(dst, 'sdk13'), exist_ok=True)
@@ -95,7 +105,20 @@ def main():
         for l in log: f.write('\t'.join(str(x) for x in l) + '\n')
         for x in errors: f.write('UNRESOLVED\t\t\t\t\t\t' + x + '\n')
     n_addr = sum(1 for l in log if l[4].startswith('addr')); n_enc = sum(1 for l in log if l[4].startswith('enc')); n_lay = sum(1 for l in log if l[4] == 'layout')
-    print(f'mkv13: {n_addr} address literals and {n_enc} byte/word encodings, {n_lay} layout constants rewritten in {len(edits)} files; {len(errors)} unresolved -> {dst}')
+    return f'mkv13: {n_addr} address literals and {n_enc} byte/word encodings, {n_lay} layout constants rewritten in {len(edits)} files; {len(errors)} unresolved -> {dst}'
+
+def main():
+    args = sys.argv[1:]
+    if '-h' in args or '--help' in args:
+        print(__doc__); return
+    force = False; pos = []
+    for a in args:
+        if a == '--force': force = True
+        elif a.startswith('-'): sys.exit(f'mkv13: unknown option {a}')
+        else: pos.append(a)
+    if len(pos) != 2:
+        print(__doc__, file=sys.stderr); sys.exit(1)
+    print(rewrite(pos[0], pos[1], force=force))
 
 if __name__ == '__main__':
     main()

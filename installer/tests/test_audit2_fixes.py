@@ -479,8 +479,8 @@ class TestLocaleSafeCardCommands(unittest.TestCase):
                 return self.R("", 0)
             if cmd[:2] == ["udisksctl", "mount"]:
                 return self.R("Gerät eingehängt", 0)       # no English ' at '
-            if cmd[:2] == ["lsblk"]:
-                return self.R("sdz")
+            if cmd[0] == "lsblk":
+                return self.R("1 usb" if "RM,TRAN" in cmd else "sdz")
             return self.R("", 0)
 
         got = cardmod.settle_card(card, expected, quiet_ui([]), run=run,

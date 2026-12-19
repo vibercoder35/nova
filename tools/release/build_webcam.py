@@ -53,11 +53,44 @@ REQUIRED = ["gx80webcam/__main__.py", "gx80webcam/engine.py", "gx80webcam/core.p
             "libusb/LICENSE-libusb-package.txt"]
 
 
+def read_engine_version() -> str:
+    return bi.read_engine_version(ENGINE / "gx80webcam" / "__init__.py")
+
+
 def site_dir(eng: Path, key: str) -> Path:
     if key.startswith("win"):
         return eng / "python" / "Lib" / "site-packages"
     lib = next((eng / "python" / "lib").glob("python3.*"))
     return lib / "site-packages"
+
+
+def copy_docs(dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, src in DOC_SOURCES.items():
+        if src.is_file():
+            shutil.copy2(src, dest / name)
+
+
+def check_engine(key: str, eng: Path) -> None:
+    missing = [f for f in REQUIRED if not (eng / f).is_file()]
+    if missing:
+        raise SystemExit(f"engine for {key} is missing: {', '.join(missing)}")
+    py = bi.engine_python(key, eng)
+    if not py.is_file() or py.stat().st_size == 0:
+        raise SystemExit(f"engine for {key} is missing its bundled Python interpreter ({py.relative_to(eng)})")
+    if key == "linux-x64":                                    # the only target this machine can run
+        env = {"PATH": "/usr/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+        r = subprocess.run([str(py), "-W", "ignore", "-c",
+                            "import numpy, PIL, simplejpeg; from gx80webcam import core, engine, checks, helptext; "
+                            "print('imports ok')"], cwd=str(eng), capture_output=True, text=True, env=env)
+        if r.returncode != 0 or "imports ok" not in r.stdout:
+            raise SystemExit(f"the webcam engine for {key} fails its import check:\n{r.stderr[-800:]}")
+        r = subprocess.run([str(py), "-W", "ignore", "-m", "gx80webcam", "check"], cwd=str(eng), capture_output=True,
+                           text=True, env=env)
+        if r.returncode != 0 or "-> OK" not in r.stdout:
+            raise SystemExit(f"the webcam engine's self check fails:\n{r.stdout[-600:]}{r.stderr[-400:]}")
+        log("engine import and self check ok")
+        bi.clean_pycache(eng)
 
 
 def build_engine(key: str, stage: Path) -> Path:
@@ -83,8 +116,7 @@ def build_engine(key: str, stage: Path) -> Path:
     log("pip install (hash-checked)", key)
     subprocess.run(pip, check=True)
     bi.drop(site, SITE_DROP)
-    for p in (eng / "python").rglob("__pycache__"):
-        shutil.rmtree(p, ignore_errors=True)
+    bi.clean_pycache(eng / "python")
 
     bi.copy_tree_clean(ENGINE / "gx80webcam", eng / "gx80webcam")
     shutil.copy2(ENGINE / "gx80cam.py", eng / "gx80cam.py")
@@ -94,38 +126,24 @@ def build_engine(key: str, stage: Path) -> Path:
     (eng / "libusb").mkdir()
     (eng / "libusb" / name).write_bytes(data)
     (eng / "libusb" / "LICENSE-libusb-package.txt").write_bytes(bi.libusb_wrapper_licence(wheel_tag))
-    (eng / "docs").mkdir()
-    for name, src in DOC_SOURCES.items():
-        if src.is_file():
-            shutil.copy2(src, eng / "docs" / name)
+    copy_docs(eng / "docs")
     for name, src in LICENSES.items():
         if not src.is_file():
             raise SystemExit(f"licence file missing: {src}")
         shutil.copy2(src, eng / "docs" / name)
-    missing = [f for f in REQUIRED if not (eng / f).is_file()]
-    if missing:
-        raise SystemExit(f"engine for {key} is missing: {', '.join(missing)}")
-    if key == "linux-x64":                                    # the only target this machine can run
-        py = eng / "python" / "bin" / "python3"
-        r = subprocess.run([str(py), "-W", "ignore", "-c",
-                            "import numpy, PIL, simplejpeg; from gx80webcam import core, engine, checks, helptext; "
-                            "print('imports ok')"], cwd=str(eng), capture_output=True, text=True, env={"PATH": "/usr/bin"})
-        if "imports ok" not in r.stdout:
-            raise SystemExit(f"the webcam engine for {key} fails its import check:\n{r.stderr[-800:]}")
-        r = subprocess.run([str(py), "-W", "ignore", "-m", "gx80webcam", "check"], cwd=str(eng), capture_output=True,
-                           text=True, env={"PATH": "/usr/bin"})
-        if "-> OK" not in r.stdout:
-            raise SystemExit(f"the webcam engine's self check fails:\n{r.stdout[-600:]}{r.stderr[-400:]}")
-        log("engine import and self check ok")
+    check_engine(key, eng)
     return eng
 
 
-def dotnet_publish(rid: str, out: Path) -> None:
+def dotnet_publish(rid: str, out: Path, ver: str | None = None) -> None:
     dotnet = shutil.which("dotnet") or str(Path.home() / ".dotnet" / "dotnet")
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1", DOTNET_ROOT=str(Path(dotnet).parent))
     log("dotnet publish", rid)
-    subprocess.run([dotnet, "publish", str(APP / "NOVA-Webcam.csproj"), "-c", "Release", "-r", rid, "--self-contained",
-                    "true", "-p:PublishTrimmed=false", "-p:DebugType=none", "-o", str(out)], check=True, env=env)
+    cmd = [dotnet, "publish", str(APP / "NOVA-Webcam.csproj"), "-c", "Release", "-r", rid, "--self-contained",
+           "true", "-p:PublishTrimmed=false", "-p:DebugType=none", "-o", str(out)]
+    if ver is not None:
+        cmd += [f"-p:Version={ver}", f"-p:InformationalVersion={ver}"]
+    subprocess.run(cmd, check=True, env=env)
 
 
 README_COMMON = """NOVA Webcam {ver}
@@ -161,9 +179,6 @@ def mode_for(path: Path, rel: str) -> int:
     return 0o755 if exe else 0o644
 
 
-bi.mode_for = mode_for                # the archive writers of build_installers use this name
-
-
 def package(key: str, ver: str) -> Path:
     rid, triple, _, _, label = bi.TARGETS[key]
     stage = WORK / key
@@ -176,7 +191,7 @@ def package(key: str, ver: str) -> Path:
     if key.startswith("osx-"):
         app = stage / "NOVA Webcam.app"
         macos, res = app / "Contents" / "MacOS", app / "Contents" / "Resources"
-        dotnet_publish(rid, macos)
+        dotnet_publish(rid, macos, ver)
         res.mkdir(parents=True, exist_ok=True)
         shutil.copy2(icon / "icon.icns", res / "icon.icns")
         (app / "Contents" / "Info.plist").write_text(INFO_PLIST.format(ver=ver))
@@ -187,14 +202,15 @@ def package(key: str, ver: str) -> Path:
         for name, src in LICENSES.items():
             shutil.copy2(src, stage / name)
             shutil.copy2(src, res / name)
+        copy_docs(stage / "docs")
         fix = stage / "Fix-macOS.command"
         fix.write_text(FIX_MACOS)
         fix.chmod(0o755)
         dest = OUT / f"NOVA-Webcam-{ver}-{label}.zip"
-        bi.write_zip(stage, dest)
+        bi.write_zip(stage, dest, mode_fn=mode_for)
     else:
         top = stage / "NOVA-Webcam"
-        dotnet_publish(rid, top)
+        dotnet_publish(rid, top, ver)
         eng = build_engine(key, stage / "_engine")
         shutil.move(str(eng), str(top / "engine"))
         shutil.rmtree(stage / "_engine")
@@ -202,16 +218,13 @@ def package(key: str, ver: str) -> Path:
         (top / "README.txt").write_text(text)
         for name, src in LICENSES.items():
             shutil.copy2(src, top / name)
-        (top / "docs").mkdir(exist_ok=True)
-        for name, src in DOC_SOURCES.items():
-            if src.is_file():
-                shutil.copy2(src, top / "docs" / name)
+        copy_docs(top / "docs")
         if key == "win-x64":
             dest = OUT / f"NOVA-Webcam-{ver}-{label}.zip"
-            bi.write_zip(top, dest, "NOVA-Webcam")
+            bi.write_zip(top, dest, "NOVA-Webcam", mode_fn=mode_for)
         else:
             dest = OUT / f"NOVA-Webcam-{ver}-{label}.tar.gz"
-            bi.write_targz(top, dest, "NOVA-Webcam")
+            bi.write_targz(top, dest, "NOVA-Webcam", mode_fn=mode_for)
     log("package", dest.name, f"{dest.stat().st_size // 1024 // 1024} MB")
     return dest
 
@@ -227,21 +240,24 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help="comma list of: " + ", ".join(bi.TARGETS))
     ap.add_argument("--version", default=None, help="default: gx80webcam.__version__")
+    ap.add_argument("--keep-stage", action="store_true", help="keep .build/webcam (unpacked apps, for testing)")
     a = ap.parse_args()
+    source_ver = read_engine_version()
     if a.version:
-        ver = a.version
+        ver = bi.validate_version(a.version)
+        if ver != source_ver:
+            raise SystemExit(f"--version {ver} does not match the engine version {source_ver} in "
+                             f"gx80webcam/__init__.py; update the engine version first")
     else:
-        m = re.search(r'__version__ = "([^"]+)"', (ENGINE / "gx80webcam" / "__init__.py").read_text())
-        if not m:
-            raise SystemExit("cannot read __version__ from webcam/engine/gx80webcam/__init__.py")
-        ver = m.group(1)
-    ver = bi.validate_version(ver)
+        ver = source_ver
     keys = [k.strip() for k in a.only.split(",")] if a.only else list(bi.TARGETS)
     for k in keys:
         if k not in bi.TARGETS:
             raise SystemExit(f"unknown target {k}")
     made = [package(k, ver) for k in keys]
     write_checksums(made, ver)
+    if not a.keep_stage:
+        shutil.rmtree(WORK, ignore_errors=True)
     log("done:", ", ".join(p.name for p in made))
     return 0
 

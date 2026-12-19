@@ -101,7 +101,7 @@ More screens: [docs/features.md](docs/features.md) and [docs/images/screens](doc
 - **Exposure compensation in M** (useful with Auto ISO).
 - **Minimum shutter speed** and **Auto ISO lower / upper limits** for photo and video.
 - **Exposure offset** per metering mode, **AF point scope**, **night mode** (red screen) for monitor and viewfinder.
-- **NOVA Fn** – put one of 32 NOVA functions on an Fn button: one-press white balance, one-press Photo Style,
+- **NOVA Fn** – put one of 27 NOVA functions on an Fn button: one-press white balance, one-press Photo Style,
   operation lock and more.
 - **Save camera settings** to the card and check them later.
 

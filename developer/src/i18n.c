@@ -32,7 +32,8 @@ typedef struct { u32 id, off; } ent_t;
 typedef struct { u32 n, blob; const u16 *cp; const glyph *g; const u8 *data; } pack_t;
 static const ent_t *ents; static u32 nents; static const char *pool; static pack_t packs[I18N_NFONTS];
 static int loaded = 1;                                  /* LANGS index of what is in RAM: 1 = English (nothing loaded) */
-static int want_last = -1; static u32 gen_no = 1;
+static int want_last = -1; static u32 gen_no = 1, retry_t;
+#define I18N_RETRY_MS 2000u
 volatile u32 i18n_stats[6];                             /* loads, load failures (no file / no block / too big), strings, arena bytes, block bytes, lookups */
 int i18n_lang(void) { return loaded; }
 u32 i18n_generation(void) { return gen_no; }
@@ -116,10 +117,11 @@ static int pack_glyphs_ok(const pack_t *p, u32 blob_len)
     }
     return 1;
 }
-static void unload(void) { nents = 0; ents = 0; pool = 0; for (int i = 0; i < I18N_NFONTS; i++) packs[i].n = 0; loaded = 1; gen_no++; }
+static void unload(void) { nents = 0; ents = 0; pool = 0; for (int i = 0; i < I18N_NFONTS; i++) packs[i].n = 0; loaded = 1; }
 static int __attribute__((minsize)) load(int li)       /* 0 = ok; English needs nothing; minsize: the image is tight */
 {
-    unload(); if (li <= 1) return 0;
+    int old = loaded; unload();
+    if (li <= 1) { if (old != 1) gen_no++; return 0; }
     u8 hd[8]; if (p_fopen(LANG_PATH)) { i18n_stats[1]++; return -1; }
     int r = -2; u32 al; u8 *A = arena(&al);
     if (p_fread(hd, 8) == 8 && hd[0] == 'N' && hd[1] == 'L' && hd[2] == 'N' && hd[3] == 'G') {
@@ -178,15 +180,25 @@ static int __attribute__((minsize)) load(int li)       /* 0 = ok; English needs 
     }
     p_fclose(); i18n_stats[3] = al;
     if (r) i18n_stats[1]++; else i18n_stats[0]++;
-    gen_no++; return r;
+    if (!r || old != 1) gen_no++;   /* refresh caches on a language change, not on repeated failed retries in English */
+    return r;
 }
 int i18n_wanted(void) { int l = cfg.lang; if (l > 0 && l < NL) return l; int cam = nm_language(); return cam >= 0 && cam < 28 ? CAM[cam] : 1; }   /* the camera language byte 0x3c64e70 (natmenu.c) */
 int i18n_last_error;
-__attribute__((minsize)) void i18n_tick(void)           /* NOVA's task: load the language when the wish changes */
+__attribute__((minsize)) void i18n_tick(void)           /* NOVA's task: load the language when the wish changes (and retry a missing/corrupt file) */
 {
     int w = i18n_wanted();
-    if (w == want_last) return;
+    u32 now = p_ticks();
+    if (w == want_last) {
+        if (!i18n_last_error) return;
+        if (retry_t && (u32)(now - retry_t) < I18N_RETRY_MS) return;
+        retry_t = now ? now : 1;
+        i18n_last_error = load(w);
+        if (!i18n_last_error) retry_t = 0;
+        return;
+    }
     want_last = w; i18n_last_error = load(w);
+    retry_t = i18n_last_error ? (now ? now : 1) : 0;
     if (i18n_last_error && w > 1) feat_note(LANGS[w].ename, 3000);   /* the file / block is missing: English stays */
 }
 void i18n_init(void) { want_last = -1; i18n_tick(); }

@@ -185,8 +185,15 @@ def test_i18n(tmp):
     exe = compile_exe(tmp / "host_i18n", base, ["-DCUBE_HOST"])
     # optional sanitizer build: proves the rejected files never read out of bounds
     san = tmp / "host_i18n_san"
-    san_ok = run([CC, "-O1", "-g", "-w", "-DCUBE_HOST", "-fsanitize=address,undefined", "-I" + str(SRC),
-                  "-o", str(san), *map(str, base)]).returncode == 0
+    san_res = run([CC, "-O1", "-g", "-w", "-DCUBE_HOST", "-fsanitize=address,undefined", "-I" + str(SRC),
+                   "-o", str(san), *map(str, base)])
+    san_ok = san_res.returncode == 0
+    if not san_ok:
+        msg = "sanitizer build unavailable; ASan/UBSan checks skipped"
+        if os.environ.get("NOVA_REQUIRE_SAN") == "1":
+            ok(False, msg + ": " + san_res.stderr.strip()[:160])
+        else:
+            print("SKIP " + msg)
     good_pack = make_pack([0x10D], b"\xAB\xCD")
     valid_block = make_block()
     cases = {
@@ -432,6 +439,102 @@ def test_buildsh_undefined_and_magic(tmp):
     ok(r3.returncode != 0 and "no GXLD header" in (r3.stdout + r3.stderr), "build.sh rejects a payload without GXLD magic (rc=%d)" % r3.returncode)
 
 
+def test_buildsh_card_rejects_test_flavour(tmp):
+    work = _dev_copy(tmp, "devcopy_card")
+    stale = work / "out" / "card" / "NOVA12.BIN"
+    stale.parent.mkdir(parents=True); stale.write_bytes(b"stale")
+    fake = tmp / "fakebin_card"
+    _stub_toolchain(fake, _clang_ok_body())
+    env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""), CARD="1", FLAVOUR="test",
+               PY=sys.executable, GX80_ROOT=str(tmp / "no_firmware_workspace"))
+    r = run(["sh", str(work / "build.sh")], cwd=str(work), env=env)
+    ok(r.returncode != 0 and "FLAVOUR=test" in (r.stdout + r.stderr),
+       "CARD=1 rejects FLAVOUR=test instead of packing stale release payloads (rc=%d, %r)" % (r.returncode, (r.stdout + r.stderr).strip()[-100:]))
+    ok(not (work / "out" / "card").exists(), "CARD=1 removes stale out/card before validating the flavour")
+
+
+def test_port13_skips_and_guard(tmp):
+    port = DEV / "tools" / "port13"
+    sys.path.insert(0, str(port))
+    import extract_addrs as X
+    rows, texts, files = X.collect(str(DEV))
+    rels = {rel for _, rel in files}
+    ok("src/unhook.h" not in rels and "src/unhook_tab.inc" not in rels and
+       not any(r["file"] in ("src/unhook.h", "src/unhook_tab.inc") for r in rows),
+       "port13 collect skips version-independent unhook.h and unhook_tab.inc")
+    import mkv13
+    src = tmp / "mkvsrc"; (src / "src").mkdir(parents=True); (src / "sdk").mkdir()
+    uh = "/* 0x123456 hook */\n#define K 0x150000u\n"
+    ut = "static const unsigned val[] = { 0x123456u, 0x150000u };\n"
+    (src / "src" / "unhook.h").write_text(uh); (src / "src" / "unhook_tab.inc").write_text(ut)
+    (src / "sdk" / "gx80.h").write_text("/* empty */\n")
+    dst = tmp / "mkvdst"
+    try:
+        mkv13.rewrite(str(src), str(dst), R=object())
+        same = (dst / "src" / "unhook.h").read_text() == uh and (dst / "src" / "unhook_tab.inc").read_text() == ut
+    except SystemExit:
+        same = False
+    ok(same, "mkv13 leaves version-independent unhook files byte-identical")
+    refused = 0
+    for bad in (src, src.parent, Path("/")):
+        try:
+            mkv13.check_destination(str(src), str(bad))
+        except SystemExit:
+            refused += 1
+    ok(refused == 3, "mkv13 refuses source, ancestor and filesystem-root destinations")
+    try:
+        mkv13.check_destination(str(src), str(src / "out" / "v13" / "tree")); nested_ok = True
+    except SystemExit:
+        nested_ok = False
+    ok(nested_ok, "mkv13 allows the normal out/v13/tree destination inside the source")
+
+
+def test_simulator_build(tmp):
+    sys.path.insert(0, str(DEV / "host"))
+    import sim_sources
+    exe = tmp / "host_sim"
+    cmd = [CC, "-O2", "-w", "-DCUBE_HOST", "-I" + str(SRC), "-I" + str(DEV / "sdk"), "-o", str(exe)] + \
+          [str(DEV / s) for s in sim_sources.SIM_SOURCES]
+    r = run(cmd)
+    ok(r.returncode == 0 and exe.exists(), "PC simulator build links with the shared source list" +
+       ("" if r.returncode == 0 else ": " + r.stderr.strip()[-200:]))
+
+
+def test_aux_build_scripts_nm_failure(tmp):
+    work = tmp / "auxbuild"
+    for rel in ("test/hud", "test/disp", "src", "sdk", "old"):
+        (work / rel).mkdir(parents=True, exist_ok=True)
+    shutil.copy2(DEV / "test" / "hud" / "build.sh", work / "test" / "hud" / "build.sh")
+    shutil.copy2(DEV / "test" / "disp" / "build.sh", work / "test" / "disp" / "build.sh")
+    for rel in ("test/hud/stub.c", "test/disp/stub_new.c", "test/disp/stub_old.c", "src/hud.c", "src/disp.c", "old/hud.c"):
+        (work / rel).write_text("")
+    fake = tmp / "fakebin_aux"
+    _stub_toolchain(fake, _clang_ok_body(), nm_body='#!/bin/sh\necho "fake llvm-nm failure" >&2\nexit 2\n')
+    env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""), SDK="../../sdk", OLD=str(work / "old"))
+    r = run(["sh", "build.sh"], cwd=str(work / "test" / "hud"), env=env)
+    ok(r.returncode != 0 and "llvm-nm failed" in (r.stdout + r.stderr),
+       "hud build script fails when llvm-nm fails (rc=%d)" % r.returncode)
+    r = run(["sh", "build.sh"], cwd=str(work / "test" / "disp"), env=env)
+    ok(r.returncode != 0 and "llvm-nm failed" in (r.stdout + r.stderr),
+       "disp build script fails when llvm-nm fails (rc=%d)" % r.returncode)
+
+
+def test_fhd_repair_bounds(tmp):
+    tool = DEV / "tools" / "fhd_repair.py"
+    bad1 = tmp / "bad1.mp4"
+    bad1.write_bytes(struct.pack(">I4s", 8, b"ftyp") + struct.pack(">I4s", 8, b"moov"))
+    r = run([sys.executable, str(tool), str(bad1), str(tmp / "out1.mp4")], timeout=10)
+    ok(r.returncode != 0 and "no LPCM" in r.stderr and "Traceback" not in r.stderr,
+       "fhd_repair rejects an MP4 with no audio track cleanly")
+    moov_payload = struct.pack(">I4s", 0, b"trak")
+    bad2 = tmp / "bad2.mp4"
+    bad2.write_bytes(struct.pack(">I4s", 8, b"ftyp") +
+                     struct.pack(">I4s", 8 + len(moov_payload), b"moov") + moov_payload)
+    r = run([sys.executable, str(tool), str(bad2), str(tmp / "out2.mp4")], timeout=10)
+    ok(r.returncode != 0 and "invalid trak box size" in r.stderr and "Traceback" not in r.stderr,
+       "fhd_repair rejects a zero-size trak box without looping")
+
+
 def test_host_bins(tmp):
     """New focused host executables for theme2, bounded, hud, unhook, g9_ae, sscan, s9 ref lookup, gfx fit."""
     inc = ["-I" + str(SRC)]
@@ -464,7 +567,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nova_fw_host_") as d:
         tmp = Path(d)
         for fn in (test_cfgint, test_cube, test_i18n, test_usbcam, test_source_checks, test_buildsh_failure,
-                   test_buildsh_no_stale_generated_table, test_buildsh_undefined_and_magic, test_host_bins):
+                   test_buildsh_no_stale_generated_table, test_buildsh_undefined_and_magic,
+                   test_buildsh_card_rejects_test_flavour, test_port13_skips_and_guard, test_simulator_build,
+                   test_aux_build_scripts_nm_failure, test_fhd_repair_bounds, test_host_bins):
             try:
                 fn(tmp)
             except Exception as e:  # noqa: BLE001

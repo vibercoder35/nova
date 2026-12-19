@@ -25,7 +25,7 @@ Examples:
 Python: needs Pillow + numpy for the native v4l2 sink / raw frames / test source (the project venv has both);
 the ffmpeg sink works with neither for MJPEG sources.
 """
-import argparse, ctypes, ctypes.util, glob, hmac, io, os, select, socket, struct, subprocess, sys, tempfile, threading, time
+import argparse, ctypes, ctypes.util, glob, hmac, io, math, os, select, socket, struct, subprocess, sys, tempfile, threading, time
 import urllib.parse, urllib.request, uuid
 try:
     import fcntl                                   # Linux/macOS only: needed by the v4l2 sink alone
@@ -140,14 +140,15 @@ def _limited_luts():
 def ycc444_to_yuyv(y, cb, cr, limited=True):
     """full-range planar 4:4:4 (h x w uint8) -> packed YUYV bytes (chroma = mean of each pixel pair)."""
     h, w = y.shape
-    w2 = w & ~1
-    y, cb, cr = y[:, :w2], cb[:, :w2].astype(np.uint16), cr[:, :w2].astype(np.uint16)
+    if h <= 0 or w <= 0 or w & 1:
+        raise ValueError('YUYV needs a positive even width (got %dx%d)' % (w, h))
+    y, cb, cr = y, cb.astype(np.uint16), cr.astype(np.uint16)
     u = ((cb[:, 0::2] + cb[:, 1::2] + 1) >> 1).astype(np.uint8)
     v = ((cr[:, 0::2] + cr[:, 1::2] + 1) >> 1).astype(np.uint8)
     if limited:
         ly, lc = _limited_luts()
         y, u, v = ly[y], lc[u], lc[v]
-    out = np.empty((h, w2 * 2), np.uint8)
+    out = np.empty((h, w * 2), np.uint8)
     out[:, 0::4], out[:, 1::4], out[:, 2::4], out[:, 3::4] = y[:, 0::2], u, y[:, 1::2], v
     return out.tobytes()
 
@@ -316,6 +317,8 @@ def blend_osd(jpeg, osd_rgba, quality=90):
 
 def jpeg_to_yuyv(data, w, h, limited=True):
     _need(Image, 'Pillow'); _need(np, 'numpy')
+    if w <= 0 or h <= 0 or w & 1:
+        raise ValueError('YUYV output needs a positive even width (got %dx%d)' % (w, h))
     im = Image.open(io.BytesIO(data))
     im.draft('YCbCr', (w, h))
     im = im.convert('YCbCr')
@@ -336,6 +339,12 @@ def jpeg_to_yuyv(data, w, h, limited=True):
 def nv16_to_yuyv(data, w, h, stride, swap_uv=False, limited=False):
     """camera MONW frame: Y plane (stride x h) then interleaved CbCr plane (stride x h), 4:2:2."""
     _need(np, 'numpy')
+    if w <= 0 or h <= 0 or w & 1:
+        raise ValueError('YUYV output needs a positive even width (got %dx%d)' % (w, h))
+    if stride < w:
+        raise ValueError('NV16 stride %d is smaller than width %d' % (stride, w))
+    if len(data) < stride * h * 2:
+        raise ValueError('NV16 frame is %d bytes, needs %d' % (len(data), stride * h * 2))
     a = np.frombuffer(data, np.uint8, count=stride * h * 2)
     y = a[:stride * h].reshape(h, stride)[:, :w]
     c = a[stride * h:].reshape(h, stride)[:, :w]
@@ -350,7 +359,11 @@ def nv16_to_yuyv(data, w, h, stride, swap_uv=False, limited=False):
 
 def yuyv_to_jpeg(data, w, h, q=85):
     _need(Image, 'Pillow'); _need(np, 'numpy')
-    a = np.frombuffer(data, np.uint8).reshape(h, w * 2)
+    if w <= 0 or h <= 0 or w & 1:
+        raise ValueError('YUYV needs a positive even width (got %dx%d)' % (w, h))
+    if len(data) < w * h * 2:
+        raise ValueError('YUYV frame is %d bytes, needs %d' % (len(data), w * h * 2))
+    a = np.frombuffer(data, np.uint8, count=w * h * 2).reshape(h, w * 2)
     y = a[:, 0::2]
     u = np.repeat(a[:, 1::4], 2, axis=1)
     v = np.repeat(a[:, 3::4], 2, axis=1)
@@ -374,6 +387,10 @@ class TestSource(Source):
 
     def __init__(self, w=640, h=480, fps=30, fmt='jpeg'):
         _need(Image, 'Pillow'); _need(np, 'numpy')
+        if w <= 0 or h <= 0 or w & 1:
+            raise ValueError('TestSource needs a positive even width (got %dx%d)' % (w, h))
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError('TestSource fps must be positive')
         self.w, self.h, self.fps, self.fmt, self.n, self.t0 = w, h, fps, fmt, 0, time.time()
         bars = [(235, 235, 235), (235, 235, 16), (16, 235, 235), (16, 235, 16), (235, 16, 235), (235, 16, 16), (16, 16, 235), (16, 16, 16)]
         self.base = Image.new('RGB', (w, h))
@@ -388,8 +405,9 @@ class TestSource(Source):
             time.sleep(dt)
         im = self.base.copy()
         d = ImageDraw.Draw(im)
-        x = (self.n * 7) % (self.w - 60)
-        d.rectangle([x, self.h // 2 - 30, x + 60, self.h // 2 + 30], fill=(255, 255, 255))
+        bw = min(60, self.w)
+        x = (self.n * 7) % max(1, self.w - bw + 1)
+        d.rectangle([x, self.h // 2 - 30, x + bw, self.h // 2 + 30], fill=(255, 255, 255))
         d.text((10, 10), 'GX80 test %06d' % self.n, fill=(0, 0, 0))
         self.n += 1
         if self.fmt == 'jpeg':
@@ -408,7 +426,13 @@ class MjpegFileSource(Source):
             self.f = sys.stdin.buffer
             self.fps = 0                                       # a pipe paces itself
         elif os.path.isdir(path):
-            self.files = sorted(glob.glob(os.path.join(path, '*.jp*g')) + glob.glob(os.path.join(path, '*.JP*G')))
+            matches = sorted(glob.glob(os.path.join(path, '*.jp*g')) + glob.glob(os.path.join(path, '*.JP*G')))
+            self.files, seen = [], set()
+            for p in matches:                               # case-insensitive filesystems can match both patterns
+                key = os.path.normcase(os.path.abspath(p))
+                if key not in seen:
+                    seen.add(key)
+                    self.files.append(p)
             if not self.files:
                 raise SystemExit('no JPEG files in ' + path)
             self.fi = 0
@@ -423,7 +447,8 @@ class MjpegFileSource(Source):
                     raise StopIteration
                 self.fi = 0
             self.fi += 1
-            return open(self.files[self.fi - 1], 'rb').read()
+            with open(self.files[self.fi - 1], 'rb') as f:
+                return f.read()
         while not self.q:
             chunk = self.f.read1(1 << 16) if hasattr(self.f, 'read1') else self.f.read(1 << 16)
             if not chunk:
@@ -562,7 +587,10 @@ def build_cbw_e2(tag, addr, nbytes):
     """CBW for postboot5 0x139558a: CDB[0]=0xE2, address CDB[2..5] big-endian, count CDB[7..10] big-endian in
     512-byte units (map/usb-flash-factory.md 2.2, CERTAIN). dCBWDataTransferLength is only echoed (not used)."""
     # never E2-read display buffer handles (0x9xxxxxxx): on b23 such a read hung the camera's USB service task
-    assert nbytes > 0 and nbytes % 512 == 0 and 0 <= addr < 0x20000000
+    if nbytes <= 0 or nbytes % 512:
+        raise ValueError('E2 transfer size must be a positive multiple of 512 (got %r)' % nbytes)
+    if not 0 <= addr < 0x20000000:
+        raise ValueError('E2 address out of range: %#x' % addr)
     cdb = bytes([0xE2, 0]) + addr.to_bytes(4, 'big') + b'\0' + (nbytes // 512).to_bytes(4, 'big') + bytes(5)
     return struct.pack('<4sIIBBB', b'USBC', tag, nbytes, 0x80, 0, 16) + cdb
 
@@ -573,6 +601,8 @@ class E2Transport:
     = 'CBW data-IN allowed' (postboot5 0x1360a8a, 0x13608ee, 0x1360b10; LIKELY - first hardware test)."""
 
     def __init__(self, usb, chunk=65536, prefix='auto', timeout_ms=4000):
+        if chunk <= 0 or chunk % 512:
+            raise ValueError('E2 chunk must be a positive multiple of 512 (got %r)' % chunk)
         self.u, self.chunk, self.prefix, self.tag, self.to = usb, chunk, prefix, 0x47580000, timeout_ms
         self.bytes = 0
         self.calls = 0
@@ -685,6 +715,7 @@ class E2Transport:
 
 # ---------------------------------------------------------------- the usbcam ring (protocol defined in usbcam.h)
 UCAM_MAGIC = 0x4d435847
+UCAM_MAX_SLOT_SIZE = 4 << 20             # hard cap for one slot read (the firmware's largest ring slot is 1 MiB)
 # MJPEG output sizes the camera accepts in cmd_arg bits 0..3 (usbcam.h UCAM_SZ_*). Order = menu order for front ends.
 USB_SIZES = {'1920x1080': 3}              # the webcam is 1080p only (owner, b25): in-camera JPEG of the genuine HDMI
 USB_SIZE_DEFAULT = '1920x1080'             # picture (virtual attach + condition 2, ~30 fps). 720p / 2160p and the classic
@@ -777,7 +808,8 @@ class Hdr:
                  wh(self.layer_wh), wh(self.layer_rect), wh(self.out_wh), wh(self.jpeg_wh)))
 
     def ok(self):
-        return self.magic == UCAM_MAGIC and self.version == 1 and self.hdr_size == 512 and self.nslots <= 4
+        return (self.magic == UCAM_MAGIC and self.version == 1 and self.hdr_size == 512 and self.nslots <= 4
+                and self.slot_size <= UCAM_MAX_SLOT_SIZE)
 
 
 class Ring:
@@ -813,16 +845,19 @@ class Ring:
             time.sleep(0.05)
         raise UsbError('camera did not acknowledge command %d (is NOVA running ucam_poll?)' % cmd)
 
-    def frames(self, poll_s=0.002, stats=None, timeout=None, tick=None):
+    def frames(self, poll_s=0.002, stats=None, timeout=None, tick=None, first_timeout=None):
         """Yield frames. Torn-read check: the header read after a slot read must still show the same seq for it.
-        timeout: raise UsbError when no new frame arrives for that many seconds (None = wait for ever)."""
+        timeout: raise UsbError when no new frame arrives for that many seconds after the first frame
+        (None = wait for ever). first_timeout: separate limit while waiting for the first frame (default: timeout).
+        A stream that is switched off cleanly ends the iterator; a camera error raises UsbError."""
         last_seq, pend = None, None
         t_new = time.time()
         off = None                                       # host ms - camera ms (minimum seen = freshest mapping)
         while not self.stop.is_set():
-            if timeout and time.time() - t_new > timeout:
+            limit = timeout if last_seq is not None else (first_timeout if first_timeout is not None else timeout)
+            if limit and time.time() - t_new > limit:
                 h = self.hdr()
-                raise UsbError('no frame for %.0f s (%s; %s)' % (timeout, h.diag(), h.diag2()))
+                raise UsbError('no frame for %.0f s (%s; %s)' % (limit, h.diag(), h.diag2()))
             th = time.time()
             h = self.hdr()
             if not h.ok():
@@ -839,22 +874,32 @@ class Ring:
                 elif stats is not None:
                     stats['torn'] = stats.get('torn', 0) + 1
                 pend = None
-            if h.state in (0, 2) and h.last_err and last_seq is not None:
+            if h.state != 1:
                 e = h.last_err - (1 << 32) if h.last_err >= 1 << 31 else h.last_err
-                raise UsbError('camera stopped the stream: error %d (%s)' % (e, UCAM_ERRORS.get(e, '?')))
-            if h.state != 1 or h.latest >= h.nslots or h.seq == last_seq:
+                if h.state in (0, 2) and not e:
+                    return                               # clean stop (state off/stopping, no error)
+                if e:
+                    raise UsbError('camera stopped the stream: error %d (%s)' % (e, UCAM_ERRORS.get(e, '?')))
+                if h.state == 3:
+                    raise UsbError('camera stopped the stream: error state')
+                raise UsbError('camera stopped the stream: state %s' % ST_NAMES.get(h.state, h.state))
+            if h.latest >= h.nslots or h.seq == last_seq:
                 # b24: polling the header every 2 ms while the camera produces nothing (recording pause) wedged its
                 # USB service during movie recording: back off to 10 Hz after 0.25 s without a new frame
                 idle = time.time() - t_new
-                if tick is not None and (h.state != 1 or idle > 0.25):
+                if tick is not None and idle > 0.25:
                     tick()                               # keep-alive stays active while the camera pauses (recording / menus)
-                if h.state == 1 and last_seq is not None and idle > 0.6 and not getattr(self, '_stall_logged', False):
+                if last_seq is not None and idle > 0.6 and not getattr(self, '_stall_logged', False):
                     self._stall_logged = True            # b38: the header stays readable ~2 s into a stall: log it now
                     log('no new frame for %.1f s: %s | %s' % (idle, h.diag(), h.diag2()))
-                time.sleep(0.1 if (h.state != 1 or idle > 0.25) else 0.001)   # low latency: poll tightly while frames flow
+                time.sleep(0.1 if idle > 0.25 else 0.001)   # low latency: poll tightly while frames flow
                 continue
             seq, ln, addr, _ = h.slots[h.latest]
-            if seq == 0 or seq != h.seq or ln == 0 or ln > max(h.slot_size, 0x400000):
+            slot_limit = max(h.slot_size, 0x400000)
+            if slot_limit > UCAM_MAX_SLOT_SIZE:
+                slot_limit = UCAM_MAX_SLOT_SIZE
+            if (seq == 0 or seq != h.seq or ln == 0 or ln > slot_limit or addr == 0 or addr % 512
+                    or addr >= 0x10000000):
                 idle = time.time() - t_new
                 if tick is not None and idle > 0.25:
                     tick()
@@ -939,19 +984,25 @@ class UsbSource(Source):
         if args.start:
             if h.state == 1:                                # a previous run did not stop it: restart with our settings
                 log('stream already running (left over): stopping it first')
+                self.started = True                         # own the stop: constructor cleanup retries it on failure
                 self.ring.command(3)
                 t1 = time.time()
                 while self.ring.hdr().state != 0 and time.time() - t1 < 4:
                     self._sleep(0.05)
                 h = self.ring.hdr()
-            if True:
-                self._start_chain(args, h)
+                if h.state != 0:
+                    raise UsbError('leftover camera stream did not stop (state %s); close it on the camera and retry'
+                                   % ST_NAMES.get(h.state, h.state))
+                self.started = False
+            self._start_chain(args, h)
         h = self.ring.hdr()
         self.layer = bool((h.mode >> 8) & (F2_LAYERJPEG >> 8)) and h.state == 1
         # layer mode behaves like an HDMI cable: the camera pauses (recording / playback / menus) instead of stopping;
-        # the PC repeats the last frame meanwhile and only gives up on USB loss
+        # the PC repeats the last frame meanwhile and only gives up on USB loss.  The first-frame timeout still applies
+        # so a missing start cannot wait forever; after the first frame a pause is not a timeout.
         self._ka, self._t_ka, self._t_osd = 0, 0.0, 0.0
-        self.it = self.ring.frames(stats=self.stats, timeout=None if self.layer else (getattr(args, 'frame_timeout', 5.0) or None),
+        ft = getattr(args, 'frame_timeout', 5.0) or None
+        self.it = self.ring.frames(stats=self.stats, timeout=None if self.layer else ft, first_timeout=ft,
                                    tick=self._tick if getattr(args, 'reader_thread', True) else None)
         self.q, self.th, self.last, self.hud, self.pool = None, None, None, None, None
         self._hud_ensure_state()
@@ -968,14 +1019,20 @@ class UsbSource(Source):
 
     TV_SCREEN_V12 = 0x03dc3090                       # TV screen entry (usbcam.h UCAM_FW_TV_SCREEN, firmware v1.2)
 
+    @staticmethod
+    def _tv_addr_ok(a, size):
+        return bool(a) and 0x05000000 <= a and size > 0 and a + size <= 0x08000000
+
     def _tv_slot0(self, h, size):
         """the TV OSD record's +0x10 buffer, the only one that is safe to read (b38 exp. 2: E2 reads of the +0x14 buffer
         stalled the encoder feed after ~20 s; +0x10 ran 3 min clean in both flip states). NOVA with CAP_SLOT0 reports
         it (hdr 0x160); older cards (b38fmt): resolved from the v1.2 surface record and accepted only if the camera's
-        reported front buffer is one of that record's two buffers (so another firmware layout is never guessed)"""
+        reported front buffer is one of that record's two buffers (so another firmware layout is never guessed)."""
         force = getattr(self.args, 'hud_addr', 0)
         if force:
-            return force
+            if force == 0x06014d00:                       # known-bad experiment address: stalls the camera
+                return 0
+            return force if self._tv_addr_ok(force, size) else 0
         if h.tvosd_slot0:
             a = h.tvosd_slot0
         elif getattr(self, '_tv_s0_cache', None) and self._tv_s0_cache[0] == (h.tvosd_wh, h.tvosd_stride) \
@@ -993,7 +1050,7 @@ class UsbSource(Source):
                 return 0
             a = b0 & 0x0fffffff
             self._tv_s0_cache = ((h.tvosd_wh, h.tvosd_stride), a, (b0 & 0x0fffffff, b1 & 0x0fffffff))
-        return a if 0x05000000 <= a and a + size <= 0x08000000 else 0
+        return a if self._tv_addr_ok(a, size) else 0
 
     HUD_SAMPLE_ROWS = (24, 60, 100, 140, 300, 540, 780, 940, 990, 1020, 1040, 1060)   # where the HDMI HUD draws
 
@@ -1178,7 +1235,10 @@ class UsbSource(Source):
         w, hh = h.osd_pic_wh & 0xffff, h.osd_pic_wh >> 16
         if not (0 < w <= 720 and 0 < hh <= 480 and 0 <= x and 0 <= y and x + w <= 1280 and y + hh <= 480):
             x, y, w, hh = 0, 0, 720, 480
-        raw = self.tr.read(h.osd_addr + 5120 * y, 5120 * hh)
+        start = h.osd_addr + 5120 * y
+        if not (0x05000000 <= start and start + 5120 * hh <= 0x06000000):
+            return None                                  # IVA OSD region ends at 0x06000000: never read past it
+        raw = self.tr.read(start, 5120 * hh)
         a = np.frombuffer(raw, np.uint8).reshape(hh, 1280, 4)[:, x:x + w]
         return np.ascontiguousarray(a[:, :, [2, 1, 0, 3]])          # BGRA in memory (0xAARRGGBB words) -> RGBA
 
@@ -1501,11 +1561,18 @@ def parse_lumix_udp(d):
     if len(d) < 32:
         return None
     ln, ver, idx, more = struct.unpack_from('>HHIB', d, 0)
+    if ver != 0x0100 or ln < 32 or ln > len(d):
+        return None                                      # unknown version or truncated/oversized length field
     info = struct.unpack_from('>H', d, 30)[0]
-    return idx, more, d[32:min(len(d), ln) if ln >= 32 else len(d)], info
+    if info > ln - 32:
+        return None                                      # camera-info block does not fit in the datagram
+    return idx, more, d[32:ln], info
 
 
 class WifiSource(Source):
+    MAX_FRAGMENTS = 256                 # a VGA JPEG is a handful of UDP fragments; cap hostile chains
+    MAX_FRAME_BYTES = 4 << 20
+
     def __init__(self, ip='192.168.54.1', port=49199, name='gx80cam', keepalive=2.0, restream=0.0, http_port=80, size='vga',
                  stop_evt=None):
         self.ip, self.port, self.base = ip, port, 'http://%s:%d/cam.cgi' % (ip, http_port)
@@ -1555,13 +1622,15 @@ class WifiSource(Source):
             if self._should_stop():
                 raise StopIteration
             try:
-                d, _ = self.sock.recvfrom(0x10000)
+                d, addr = self.sock.recvfrom(0x10000)
             except socket.timeout:
                 continue
             except OSError:
                 if self._should_stop():
                     raise StopIteration
                 raise
+            if not isinstance(addr, tuple) or not addr or addr[0] != self.ip:
+                continue                                    # ignore datagrams from other hosts on the network
             p = parse_lumix_udp(d)
             if p is None:
                 continue
@@ -1572,12 +1641,17 @@ class WifiSource(Source):
                 self.parts.append(pay)
                 self.expect += 1
             else:
-                self.parts = []                                              # lost fragment: drop the frame
+                self.parts, self.info, self.expect = [], 0, 0   # lost fragment: drop the frame
+                continue
+            if len(self.parts) > self.MAX_FRAGMENTS or sum(len(x) for x in self.parts) > self.MAX_FRAME_BYTES:
+                self.parts, self.info, self.expect = [], 0, 0   # hostile/broken fragment chain: reset
                 continue
             if more:
                 continue
             blob = b''.join(self.parts)
             self.parts = []
+            if self.info > len(blob):
+                continue
             j = blob[self.info:] if blob[self.info:self.info + 2] == b'\xff\xd8' else blob[max(0, blob.find(b'\xff\xd8')):]
             if j[:2] != b'\xff\xd8':
                 continue
@@ -1632,6 +1706,8 @@ class V4L2Sink:
     """Native v4l2loopback writer: S_FMT on the OUTPUT queue, then write() one frame per call."""
 
     def __init__(self, dev, w, h, mjpeg=False, limited=True, swap_uv=False, raw_limited=False, allow_non_loopback=False):
+        if w <= 0 or h <= 0 or (not mjpeg and w & 1):
+            raise ValueError('v4l2 sink needs positive dimensions and an even width for YUYV (got %dx%d)' % (w, h))
         self.dev, self.w, self.h, self.mjpeg, self.limited, self.swap, self.raw_limited = dev, w, h, mjpeg, limited, swap_uv, raw_limited
         self.fd = None
         fd = os.open(dev, os.O_RDWR)
@@ -1661,18 +1737,30 @@ class V4L2Sink:
         log('%s: %dx%d %s' % (dev, f.fmt.pix.width, f.fmt.pix.height, 'MJPG' if mjpeg else 'YUYV'))
 
     def write(self, fr):
-        if self.mjpeg and fr.fmt == 'jpeg':
+        if self.mjpeg:
+            if fr.fmt != 'jpeg':
+                raise FrameDataError('MJPG v4l2 sink needs JPEG frames, got %s' % fr.fmt)
             _write_all(self.fd, fr.data)
             return
         try:
             if fr.fmt == 'jpeg':
                 b = jpeg_to_yuyv(fr.data, self.w, self.h, self.limited)
             elif fr.fmt == 'nv16':
+                if (fr.w, fr.h) != (self.w, self.h):
+                    raise FrameDataError('raw NV16 frame %dx%d does not match v4l2 sink %dx%d' %
+                                         (fr.w, fr.h, self.w, self.h))
                 b = nv16_to_yuyv(fr.data, fr.w, fr.h, fr.stride, self.swap, self.raw_limited)
             elif fr.fmt == 'yuyv':
+                if (fr.w, fr.h) != (self.w, self.h):
+                    raise FrameDataError('raw YUYV frame %dx%d does not match v4l2 sink %dx%d' %
+                                         (fr.w, fr.h, self.w, self.h))
+                if len(fr.data) != self.w * self.h * 2:
+                    raise FrameDataError('YUYV frame is %d bytes, expected %d' % (len(fr.data), self.w * self.h * 2))
                 b = fr.data
             else:
-                raise FrameDataError(fr.fmt)
+                raise FrameDataError('unsupported frame format %s' % fr.fmt)
+            if len(b) != self.w * self.h * 2:
+                raise FrameDataError('converted frame is %d bytes, expected %d' % (len(b), self.w * self.h * 2))
         except FrameDataError:
             raise
         except Exception as e:                             # bad JPEG / conversion: skip this frame, keep the sink
@@ -1884,6 +1972,7 @@ def run(src, sink, max_frames=0, stats_every=2.0, max_seconds=0.0):
     n, nb, t0 = 0, 0, time.time()
     tl, nl, nn, nnl = t0, 0, 0, 0
     lat_cam, lat_pc, nlat = 0.0, 0.0, 0
+    caught = False
     try:
         for fr in src:
             sink.write(fr)
@@ -1909,10 +1998,21 @@ def run(src, sink, max_frames=0, stats_every=2.0, max_seconds=0.0):
             if max_seconds and now - t0 >= max_seconds:
                 break
     except KeyboardInterrupt:
-        pass
+        caught = True
+    except BaseException:
+        caught = True
+        raise
     finally:
-        src.close()
-        sink.close()
+        cleanup = []
+        for obj, label in ((src, 'source'), (sink, 'sink')):
+            try:
+                obj.close()
+            except Exception as e:
+                log('%s close failed:' % label, e)
+                if not caught:
+                    cleanup.append(e)
+        if cleanup:
+            raise cleanup[0]
     dt = time.time() - t0
     log('done: %d frames in %.1f s (%.1f fps)' % (n, dt, n / dt if dt else 0))
     return n
@@ -1938,7 +2038,12 @@ def make_source(args):
 def make_sink(args, first):
     s = args.sink
     if s == 'v4l2':
+        if args.v4l2_mjpeg and first.fmt != 'jpeg':
+            raise SystemExit('--v4l2-mjpeg needs a JPEG source (got %s)' % first.fmt)
         w, h = (args.out_width or first.w or args.width), (args.out_height or first.h or args.height)
+        if first.fmt in ('nv16', 'yuyv') and (w, h) != (first.w, first.h):
+            raise SystemExit('--out-width/--out-height are only supported for JPEG sources (got %dx%d frame)'
+                             % (first.w, first.h))
         return V4L2Sink(args.device, w, h, args.v4l2_mjpeg, not args.full_range, args.swap_uv, args.raw_limited,
                         allow_non_loopback=getattr(args, 'allow_non_loopback_sink', False))
     if s == 'ffmpeg':
@@ -2157,8 +2262,8 @@ def e2_bench(total, addr=0x800000, chunks=(16384, 65536, 131072, 262144)):
     """read-only E2 throughput test: `total` bytes from `addr` (NOVA's own image) per chunk size"""
     total = max(512, total & ~511)
     u = LibUsb()
-    u.open()
     try:
+        u.open()
         for c in chunks:
             tr = E2Transport(u, chunk=c)
             try:
@@ -2180,6 +2285,66 @@ def e2_bench(total, addr=0x800000, chunks=(16384, 65536, 131072, 262144)):
     return 0
 
 
+def _positive_float(s):
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('invalid number: %r' % s)
+    if not math.isfinite(v) or v <= 0:
+        raise argparse.ArgumentTypeError('must be a positive number')
+    return v
+
+
+def _nonneg_float(s):
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('invalid number: %r' % s)
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError('must be a non-negative number')
+    return v
+
+
+def _nonneg_int(s):
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('invalid integer: %r' % s)
+    if v < 0:
+        raise argparse.ArgumentTypeError('must not be negative')
+    return v
+
+
+def _positive_even_int(s):
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('invalid integer: %r' % s)
+    if v <= 0 or v & 1:
+        raise argparse.ArgumentTypeError('must be a positive even integer')
+    return v
+
+
+def _even_or_zero_int(s):
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('invalid integer: %r' % s)
+    if v < 0 or v & 1:
+        raise argparse.ArgumentTypeError('must be zero or a positive even integer')
+    return v
+
+
+def _chunk_size(s):
+    try:
+        v = int(s, 0)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('invalid integer: %r' % s)
+    if v <= 0 or v % 512:
+        raise argparse.ArgumentTypeError('must be a positive multiple of 512')
+    return v
+
+
 def build_parser():
     """The command-line parser; front ends (dist/webcam) call build_parser().parse_args([...]) to get the options
     object that UsbSource / make_source / make_sink expect."""
@@ -2187,12 +2352,12 @@ def build_parser():
     ap.add_argument('--source', default='test')
     ap.add_argument('--sink', default='v4l2')
     ap.add_argument('--device', default='/dev/video10')
-    ap.add_argument('--fps', type=float, default=30)
-    ap.add_argument('--width', type=int, default=640)
-    ap.add_argument('--height', type=int, default=480)
-    ap.add_argument('--out-width', type=int, default=0, help='v4l2 sink size (default: source size)')
-    ap.add_argument('--out-height', type=int, default=0)
-    ap.add_argument('--frames', type=int, default=0, help='stop after N frames')
+    ap.add_argument('--fps', type=_positive_float, default=30)
+    ap.add_argument('--width', type=_positive_even_int, default=640)
+    ap.add_argument('--height', type=_positive_even_int, default=480)
+    ap.add_argument('--out-width', type=_even_or_zero_int, default=0, help='v4l2 sink size for JPEG sources (default: source size)')
+    ap.add_argument('--out-height', type=_even_or_zero_int, default=0)
+    ap.add_argument('--frames', type=_nonneg_int, default=0, help='stop after N frames')
     ap.add_argument('--loop', action='store_true', help='file source: loop')
     ap.add_argument('--test-yuyv', action='store_true')
     ap.add_argument('--v4l2-mjpeg', action='store_true', help='v4l2 sink: pass JPEGs through as MJPG (no decode)')
@@ -2248,20 +2413,20 @@ def build_parser():
                     'dumps/ucam_probe_LABEL.json (+ summary), then exit; with --start: snapshot during the stream (--probe-at)')
     ap.add_argument('--regions', default='', help='with --probe (no --start): dump these regions instead, '
                     'NAME:ADDR:LEN[,...] (read-only), for setting diffs')
-    ap.add_argument('--probe-at', type=float, default=4.0, help='with --start and --probe: seconds after start (default 4)')
+    ap.add_argument('--probe-at', type=_nonneg_float, default=4.0, help='with --start and --probe: seconds after start (default 4)')
     ap.add_argument('--probe-diff', nargs=2, metavar=('A.json', 'B.json'), help='print the words that differ, then exit')
-    ap.add_argument('--frame-timeout', type=float, default=5.0, help='usb: give up when no frame arrives for N s (0 = never)')
-    ap.add_argument('--seconds', type=float, default=0.0, help='stop after N seconds (clean stop)')
+    ap.add_argument('--frame-timeout', type=_nonneg_float, default=5.0, help='usb: give up when no frame arrives for N s (0 = never)')
+    ap.add_argument('--seconds', type=_nonneg_float, default=0.0, help='stop after N seconds (clean stop)')
     ap.add_argument('--bench', type=lambda s: int(s, 0), default=0, metavar='BYTES',
                     help='usb: read BYTES from NOVA\'s image (0x800000, read-only) with E2 at several chunk sizes, print MB/s')
-    ap.add_argument('--hd-timeout', type=float, default=6.0, help='usb HD: seconds to wait for the first frame (default 6)')
+    ap.add_argument('--hd-timeout', type=_positive_float, default=6.0, help='usb HD: seconds to wait for the first frame (default 6)')
     ap.add_argument('--stop-on-exit', action='store_true')
-    ap.add_argument('--chunk', type=lambda s: int(s, 0), default=262144, help='usb: bytes per E2 transfer (multiple of 512; 256 KiB = fastest measured, 35.6 MB/s)')
+    ap.add_argument('--chunk', type=_chunk_size, default=262144, help='usb: bytes per E2 transfer (multiple of 512; 256 KiB = fastest measured, 35.6 MB/s)')
     ap.add_argument('--e2-prefix', choices=('auto', '0', '1'), default='auto')
     # wifi
     ap.add_argument('--udp-port', type=int, default=49199)
     ap.add_argument('--wifi-size', choices=('vga', 'qvga', ''), default='vga', help="wifi: live view size ('' = leave)")
-    ap.add_argument('--restream', type=float, default=0.0, help='wifi: resend startstream every N s (0 = never)')
+    ap.add_argument('--restream', type=_nonneg_float, default=0.0, help='wifi: resend startstream every N s (0 = never)')
     ap.add_argument('--allow-non-loopback-sink', action='store_true',
                     help='v4l2 sink: allow a device that is not v4l2loopback (dangerous)')
     ap.add_argument('--http-token', default='', help='http sink: require ?token=... (or X-Gx80-Token) on the stream')
@@ -2269,6 +2434,13 @@ def build_parser():
                     help='http sink: allow a non-loopback host (needs --http-token)')
     ap.add_argument('--selftest', action='store_true', help='run the offline tests (no camera, no v4l2loopback)')
     return ap
+
+
+def _close_quietly(obj):
+    try:
+        obj.close()
+    except Exception as e:
+        log('close failed:', e)
 
 
 def main(argv=None):
@@ -2282,78 +2454,98 @@ def main(argv=None):
             return 2
         return gx80cam_selftest.main()
     if args.bench:
-        return e2_bench(args.bench)
+        try:
+            return e2_bench(args.bench)
+        except Exception as e:
+            log('ERROR:', e)
+            return 2
     if getattr(args, 'capwin_scan', False):
         if not args.start:
             raise SystemExit('--capwin-scan needs --source usb --start mjpeg --res ...')
         try:
             return capwin_scan(args)
-        except UsbError as e:
+        except Exception as e:
             log('ERROR:', e)
             return 2
     if args.probe_diff:
-        return probe_diff(*args.probe_diff)
+        try:
+            return probe_diff(*args.probe_diff)
+        except Exception as e:
+            log('ERROR:', e)
+            return 2
     if getattr(args, 'r1scan', ''):                    # one-shot, read-only: which parts of the R1 work area change
-        u = LibUsb()
-        u.open()
         try:
-            tr = E2Transport(u, chunk=args.chunk)
-            blk, lo, hi = 0x10000, 0x08000000, 0x10000000
-            def snap():
-                out = []
-                for a in range(lo, hi, 0x100000):
-                    d = tr.read(a, 0x100000)
-                    out += [hash(d[i:i + blk]) if any(d[i:i + blk]) else 0 for i in range(0, 0x100000, blk)]
-                return out
-            s1 = snap()
-            time.sleep(1.0)
-            s2 = snap()
-            lines, cur = [], None
-            for i, (x, y) in enumerate(zip(s1, s2)):
-                st = 'changing' if x != y else ('static data' if x else 'zero')
-                a = lo + i * blk
-                if cur and cur[1] == st:
-                    cur[2] = a + blk
-                else:
-                    if cur: lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
-                    cur = [a, st, a + blk]
-            lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
-            path = _dump_path('r1scan_%s.txt' % args.r1scan)
-            open(path, 'w').write('\n'.join(lines) + '\n')
-            log('R1 scan saved to %s:\n%s' % (path, '\n'.join(l for l in lines if 'zero' not in l)))
-        finally:
-            u.close()
-        return 0
+            u = LibUsb()
+            try:
+                u.open()
+                tr = E2Transport(u, chunk=args.chunk)
+                blk, lo, hi = 0x10000, 0x08000000, 0x10000000
+                def snap():
+                    out = []
+                    for a in range(lo, hi, 0x100000):
+                        d = tr.read(a, 0x100000)
+                        out += [hash(d[i:i + blk]) if any(d[i:i + blk]) else 0 for i in range(0, 0x100000, blk)]
+                    return out
+                s1 = snap()
+                time.sleep(1.0)
+                s2 = snap()
+                lines, cur = [], None
+                for i, (x, y) in enumerate(zip(s1, s2)):
+                    st = 'changing' if x != y else ('static data' if x else 'zero')
+                    a = lo + i * blk
+                    if cur and cur[1] == st:
+                        cur[2] = a + blk
+                    else:
+                        if cur: lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
+                        cur = [a, st, a + blk]
+                lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
+                path = _dump_path('r1scan_%s.txt' % args.r1scan)
+                open(path, 'w').write('\n'.join(lines) + '\n')
+                log('R1 scan saved to %s:\n%s' % (path, '\n'.join(l for l in lines if 'zero' not in l)))
+            finally:
+                u.close()
+            return 0
+        except Exception as e:
+            log('ERROR:', e)
+            return 2
     if getattr(args, 'stop_stream', False):             # one-shot: stop whatever stream runs on the camera
-        u = LibUsb()
-        u.open()
         try:
-            tr = E2Transport(u, chunk=args.chunk)
-            a = args.hdr if args.hdr is not None else Ring.locate(tr)
-            if a is None:
-                log('ERROR: usbcam header not found in 0x800000..0x910000')
-                return 2
-            r = Ring(tr, a)
-            h = r.hdr()
-            log('state before: %s | %s' % (h.diag(), h.diag2()))
-            if h.state == 1:
-                log('stop ->', r.command(3))
-                t1 = time.time()
-                while r.hdr().state != 0 and time.time() - t1 < 4:
-                    time.sleep(0.05)
-            log('state after: %d' % r.hdr().state)
-        finally:
-            u.close()
-        return 0
+            u = LibUsb()
+            try:
+                u.open()
+                tr = E2Transport(u, chunk=args.chunk)
+                a = args.hdr if args.hdr is not None else Ring.locate(tr)
+                if a is None:
+                    log('ERROR: usbcam header not found in 0x800000..0x910000')
+                    return 2
+                r = Ring(tr, a)
+                h = r.hdr()
+                log('state before: %s | %s' % (h.diag(), h.diag2()))
+                if h.state == 1:
+                    log('stop ->', r.command(3))
+                    t1 = time.time()
+                    while r.hdr().state != 0 and time.time() - t1 < 4:
+                        time.sleep(0.05)
+                log('state after: %d' % r.hdr().state)
+            finally:
+                u.close()
+            return 0
+        except Exception as e:
+            log('ERROR:', e)
+            return 2
     if args.probe and not args.start:
-        regions = parse_regions(args.regions)           # NAME:ADDR:LEN,... (read-only), e.g. settings:0x40000:0x8000
-        u = LibUsb()
-        u.open()
         try:
-            probe_save(E2Transport(u, chunk=args.chunk), args.probe, regions)
-        finally:
-            u.close()
-        return 0
+            regions = parse_regions(args.regions)       # NAME:ADDR:LEN,... (read-only), e.g. settings:0x40000:0x8000
+            u = LibUsb()
+            try:
+                u.open()
+                probe_save(E2Transport(u, chunk=args.chunk), args.probe, regions)
+            finally:
+                u.close()
+            return 0
+        except Exception as e:
+            log('ERROR:', e)
+            return 2
     import signal
     try:                                            # `timeout`/kill -TERM: stop the camera stream cleanly
         signal.signal(signal.SIGTERM, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -2367,40 +2559,44 @@ def main(argv=None):
             pass
     try:
         src = make_source(args)
-    except UsbError as e:
+    except Exception as e:
         log('ERROR:', e)
         return 2
     try:
         first = next(src)
     except StopIteration:
-        src.close()
+        _close_quietly(src)
         raise SystemExit('source produced no frames')
-    except (UsbError, KeyboardInterrupt) as e:
-        log('ERROR:' if isinstance(e, UsbError) else 'interrupted', e)
-        src.close()
+    except KeyboardInterrupt as e:
+        log('interrupted', e)
+        _close_quietly(src)
+        return 2
+    except Exception as e:
+        log('ERROR:', e)
+        _close_quietly(src)
         return 2
     if not first.w and first.fmt == 'jpeg':
         first.w, first.h = jpeg_dims(first.data) or (args.width, args.height)
     try:
         sink = make_sink(args, first)
     except SystemExit:
-        try:
-            src.close()
-        except Exception:
-            pass
+        _close_quietly(src)
         raise
     except Exception as e:
         log('ERROR:', e)
-        try:
-            src.close()
-        except Exception:
-            pass
+        _close_quietly(src)
         return 2
     if args.probe and isinstance(src, UsbSource):
-        src = _ProbeAt(src, args.probe, args.probe_at, parse_regions(args.regions))
+        try:
+            probe_regions = parse_regions(args.regions)
+        except Exception as e:
+            log('ERROR:', e)
+            _close_quietly(src)
+            return 2
+        src = _ProbeAt(src, args.probe, args.probe_at, probe_regions)
     try:
         return 0 if run(_Peek(first, src), sink, args.frames, max_seconds=args.seconds) else 1
-    except UsbError as e:                           # run() has already stopped the camera stream (src.close)
+    except Exception as e:                           # run() has already closed the source and sink
         log('ERROR:', e)
         return 2
 

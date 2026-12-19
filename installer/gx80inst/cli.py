@@ -22,6 +22,7 @@ import platform
 import shlex
 import sys
 from pathlib import Path
+from typing import Optional
 
 from . import (EXIT_ABORTED, EXIT_OK, EXIT_REFUSED, EXIT_START, EXIT_VERIFY, EXIT_WRITE, InstallerError,
                __version__, paths, usbshim)
@@ -33,6 +34,28 @@ from .package import (build_package, check_project_key, package_path, rebuild_pr
                       verify_package)
 from .targets import Targets
 from .ui import UI, default_log_path
+
+UDEV_RULES_DIR = Path("/etc/udev/rules.d")
+
+
+def _udev_camera_rules(rules_dir: Optional[Path] = None) -> list[Path]:
+    """Readable udev rules that match both the camera's vendor and product IDs."""
+    rules = UDEV_RULES_DIR if rules_dir is None else Path(rules_dir)
+    try:
+        if not rules.is_dir():
+            return []
+        paths = sorted(rules.glob("*.rules"))
+    except OSError:
+        return []
+    found = []
+    for p in paths:
+        try:
+            text = p.read_text(errors="ignore").lower()
+        except OSError:
+            continue
+        if "04da" in text and "2370" in text:
+            found.append(p)
+    return found
 
 
 def make_camera(t, ui, simulate):
@@ -53,9 +76,7 @@ def cmd_env(t, ui, a) -> int:
         ui.say("  PROBLEM: libusb-1.0 is needed to talk to the camera. Download the installer again (it carries its "
                "own copy).")
     if platform.system() == "Linux":
-        rules = [p for p in sorted(Path("/etc/udev/rules.d").glob("*.rules"))
-                 if "2370" in p.read_text(errors="ignore") and "04da" in p.read_text(errors="ignore").lower()] \
-            if Path("/etc/udev/rules.d").is_dir() else []
+        rules = _udev_camera_rules()
         ui.say(f"  udev rule for 04da:2370: {rules[0] if rules else 'not installed (needed unless you run as root)'}")
     root = paths.repo_root()
     for s in paths.SCRIPTS:
@@ -203,8 +224,7 @@ UDEV_RULE_DST = "/etc/udev/rules.d/60-gx80-service.rules"
 def _udev_rule_missing() -> bool:
     if platform.system() != "Linux" or os.geteuid() == 0:
         return False
-    rules = Path("/etc/udev/rules.d")
-    return not (rules.is_dir() and any("2370" in p.read_text(errors="ignore") for p in rules.glob("*.rules")))
+    return not _udev_camera_rules()
 
 
 def offer_udev_rule(ui) -> None:
@@ -285,9 +305,7 @@ def selftest(t, ui, quiet: bool = False, demo: bool = False) -> int:
                          "copy); when running from source on Linux, install the package 'libusb-1.0'.")
         sysname = platform.system()
         if sysname == "Linux" and os.geteuid() != 0:
-            rules = Path("/etc/udev/rules.d")
-            ok = rules.is_dir() and any("2370" in p.read_text(errors="ignore") for p in rules.glob("*.rules"))
-            if not ok:
+            if not _udev_camera_rules():
                 probs.append("USB permission for the camera is missing. Fix: run install-linux.sh and answer 'y' when "
                              "it offers the USB rule.")
         if sysname == "Windows":

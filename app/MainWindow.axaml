@@ -90,10 +90,13 @@
             <TextBlock Text="{Binding WorkBody}" Classes="muted" FontSize="16" TextWrapping="Wrap" />
             <ProgressBar Height="8" CornerRadius="4" Minimum="0" Maximum="100" Margin="0,8,0,0"
                          Value="{Binding Progress}" IsIndeterminate="{Binding Indeterminate}" Foreground="{DynamicResource Accent}" />
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Text="Please wait. You don't need to do anything." Classes="muted" FontSize="13.5" />
-              <TextBlock Grid.Column="1" Text="{Binding Percent}" IsVisible="{Binding ShowPercent}" FontWeight="SemiBold" Foreground="{DynamicResource Accent}" />
+            <Grid ColumnDefinitions="*,Auto,Auto">
+              <TextBlock Text="Please wait. You don't need to do anything." Classes="muted" FontSize="13.5" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="1" Text="{Binding Percent}" IsVisible="{Binding ShowPercent}" FontWeight="SemiBold" Foreground="{DynamicResource Accent}"
+                         Margin="12,0" VerticalAlignment="Center" />
+              <Button Grid.Column="2" Classes="secondary" Content="Cancel" Command="{Binding CancelCommand}" />
             </Grid>
+            <TextBlock Text="{Binding CloseNote}" IsVisible="{Binding HasCloseNote}" Foreground="#E5484D" FontSize="13" TextWrapping="Wrap" />
           </StackPanel>
         </Border>
 

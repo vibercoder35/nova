@@ -9,6 +9,11 @@ clang $CF -I../../src -c ../../src/disp.c -o $T/disp.o; clang $CF -I../../src -c
 ld.lld -T $T/t.ld $T/disp.o $T/hud.o $T/sn.o -o new.elf
 clang $CF -I$OLD -c $OLD/hud.c -o $T/hudo.o; clang $CF -I$OLD -I. -c stub_old.c -o $T/so.o
 ld.lld -T $T/t.ld $T/hudo.o $T/so.o -o old.elf
-for n in new old; do llvm-objcopy -O binary $n.elf $n.bin; llvm-nm $n.elf | sort > $n.sym
-  if llvm-nm -u $n.elf | grep -q .; then echo "UNDEFINED in $n"; llvm-nm -u $n.elf; exit 1; fi; done
+for n in new old; do
+  llvm-objcopy -O binary $n.elf $n.bin
+  if ! llvm-nm $n.elf > $T/$n.sym; then echo "llvm-nm failed in $n"; rm -rf $T; exit 1; fi
+  sort $T/$n.sym > $n.sym
+  if ! llvm-nm -u $n.elf > $T/$n.undef; then echo "llvm-nm failed in $n"; rm -rf $T; exit 1; fi
+  if [ -s $T/$n.undef ]; then echo "UNDEFINED in $n"; cat $T/$n.undef; rm -rf $T; exit 1; fi
+done
 rm -rf $T; ls -l new.bin old.bin | awk '{print $9, $5, "bytes"}'

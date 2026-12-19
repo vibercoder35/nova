@@ -21,9 +21,11 @@ class Page(HTMLParser):
         self.links = []                 # href / src / srcset URLs
         self.imgs = []                  # (src, alt)
         self.ids = set()
+        self.tags = []                  # (tag, attrs) in document order
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        self.tags.append((tag, a))
         if "id" in a:
             self.ids.add(a["id"])
         if tag == "meta":
@@ -109,7 +111,35 @@ class TestFeaturesAltTexts(unittest.TestCase):
                 self.assertTrue((SITE / src).is_file(), src)
 
 
+class TestTabsWithoutScript(unittest.TestCase):
+    def test_tabs_have_initial_aria_state_and_hidden_panels(self):
+        for name in ("install.html", "webcam.html"):
+            p = parse(SITE / name)
+            tabs = [a for tag, a in p.tags if tag == "button" and a.get("role") == "tab"]
+            panels = [a for tag, a in p.tags if tag == "div" and a.get("role") == "tabpanel"]
+            with self.subTest(page=name):
+                self.assertEqual(len(tabs), 3)
+                self.assertEqual(len(panels), 3)
+                self.assertEqual(tabs[0].get("type"), "button")
+                self.assertEqual(tabs[0].get("aria-selected"), "true")
+                self.assertEqual(tabs[0].get("tabindex"), "0")
+                self.assertNotIn("hidden", panels[0])
+                for tab in tabs[1:]:
+                    self.assertEqual(tab.get("type"), "button")
+                    self.assertEqual(tab.get("aria-selected"), "false")
+                    self.assertEqual(tab.get("tabindex"), "-1")
+                for panel in panels[1:]:
+                    self.assertIn("hidden", panel)
+                for tab, panel in zip(tabs, panels):
+                    self.assertEqual(tab.get("aria-controls"), panel.get("id"))
+                    self.assertEqual(panel.get("aria-labelledby"), tab.get("id"))
+
+
 class TestSiteScript(unittest.TestCase):
+    def test_tabs_show_hidden_panels_when_javascript_is_off(self):
+        css = (SITE / "assets" / "style.css").read_text(encoding="utf-8")
+        self.assertIn('.js-off .tabs [role="tabpanel"][hidden] { display: block; }', css)
+
     def test_tabs_support_home_end_and_guard_missing_panels(self):
         js = (SITE / "assets" / "site.js").read_text(encoding="utf-8")
         self.assertIn("'ArrowLeft'", js)

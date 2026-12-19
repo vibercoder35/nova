@@ -98,6 +98,78 @@ def test_i18n_utf8(tmp: Path):
         ok(rr.returncode == 0 and got == (werr, wtr), "i18n loader %-18s -> %s" % (name, got))
 
 
+def test_i18n_retry(tmp: Path):
+    exe = build(tmp, "host_i18n_retry", [HERE / "host_i18n_retry.c"],
+                ["-DCUBE_HOST", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+    p = tmp / "lang_retry.bin"
+    p.write_bytes(tff.lang_file(tff.make_block()))
+    r = run([str(exe), str(p)])
+    ok(r.returncode == 0 and "PASS i18n_retry" in r.stdout,
+       "i18n: reloads a language after an initial load error " + (r.stdout + r.stderr).strip().splitlines()[-1])
+
+
+def test_g9_extra(tmp: Path):
+    sdk = ["-I" + str(DEV / "sdk")]
+    exe = build(tmp, "host_g9night", [HERE / "host_g9night.c"],
+                [*sdk, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS g9night" in r.stdout,
+       "g9_night: stock table validation before snapshot " + (r.stdout + r.stderr).strip().splitlines()[-1])
+    exe = build(tmp, "host_g9afscope", [HERE / "host_g9afscope.c"],
+                [*sdk, "-no-pie", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS g9afscope" in r.stdout,
+       "g9_afscope: failed removal keeps state for retry " + (r.stdout + r.stderr).strip().splitlines()[-1])
+    exe = build(tmp, "host_pstyle", [HERE / "host_pstyle.c"],
+                [*sdk, "-no-pie", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS pstyle" in r.stdout,
+       "pstyle: row/family restore leaves foreign pointers/bytes untouched " + (r.stdout + r.stderr).strip().splitlines()[-1])
+    exe = build(tmp, "host_g9rating", [HERE / "host_g9rating.c"],
+                ["-DG9R_HOST", "-no-pie", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS g9rating" in r.stdout,
+       "g9_rating: DCF path and XMP get/set parser " + (r.stdout + r.stderr).strip().splitlines()[-1])
+    exe = build(tmp, "host_g9folder", [HERE / "host_g9folder.c"],
+                [*sdk, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+    r = run([str(exe)])
+    ok(r.returncode == 0 and "PASS g9folder" in r.stdout,
+       "g9_folder: signature check and next-file name " + (r.stdout + r.stderr).strip().splitlines()[-1])
+
+
+def test_source_audit_fixes(tmp: Path):
+    _ = tmp
+    menu = (SRC / "menu.c").read_text()
+    ok("s_cat(b, look_get(f)->name)" not in menu and "if (f > 0 && f <= look_count())" in menu,
+       "menu: loading screen guards look_get(0)")
+    ok("value_text(const item *it, char *b, int cap)" in menu and "s_cat_n(sub, sizeof sub" in menu and
+       "s_cat_n(t, sizeof t" in menu, "menu: translation appends are bounded")
+    feat = (SRC / "feat.c").read_text()
+    ok("int feat_chip_text(char *b, int cap)" in feat and "s_cat_n(b, cap" in feat,
+       "feat: chip text takes a capacity and appends bounded")
+    ovl = (SRC / "ovl.c").read_text()
+    ok("feat_chip_text(t, (int)sizeof t)" in ovl and "chip_txt[sizeof chip_txt - 1] = 0" in ovl,
+       "ovl: chip copy and compare are bounded")
+    pages = (SRC / "pages.c").read_text()
+    ok('NOVA_VERSION "1.0.0"' in pages and 'NOVA_FW == 13' in pages and '"1.3 + loader v6"' in pages,
+       "pages: About firmware/version derive from the build")
+    build = (DEV / "build.sh").read_text()
+    ok("VERSION=${VERSION:-1.0.0}" in build and "-DNOVA_VERSION=" in build,
+       "build: VERSION define reaches the firmware About text")
+    expo = (SRC / "expo.c").read_text()
+    ok("restore_if_ours" in expo and "c24_fw_full" in expo and "return -4;" in expo,
+       "expo: c24 drains only owned patches and sscan rejects a foreign hook")
+    pstyle = (SRC / "pstyle.c").read_text()
+    ok("cur == mine0 || cur == mine1" in pstyle and "family_edit_all" not in pstyle and "fam_touch" in pstyle,
+       "pstyle: row/family restore checks ownership")
+    feat = (SRC / "feat.c").read_text()
+    ok("pstyle_family_copy_rom" in feat and "pstyle_family_set16" in feat,
+       "feat: family edits go through pstyle ownership helpers")
+    og = (SRC / "opengate.c").read_text()
+    ok("og_restore_list" in og and "fh_ours" in og and "og_fh_n > 0u" in og,
+       "opengate: restore checks ownership and rejects zero fh_n")
+
+
 def test_wrap(tmp: Path):
     flags = ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
     exe = build(tmp, "host_wrap", [HERE / "host_wrap.c"], flags)
@@ -117,7 +189,8 @@ def test_hud(tmp: Path):
 def main():
     with tempfile.TemporaryDirectory(prefix="nova_core_host_") as d:
         tmp = Path(d)
-        for fn in (test_theme2, test_g9cam, test_decoders, test_i18n_utf8, test_wrap, test_hud):
+        for fn in (test_theme2, test_g9cam, test_decoders, test_i18n_utf8, test_i18n_retry, test_g9_extra,
+                   test_source_audit_fixes, test_wrap, test_hud):
             try:
                 fn(tmp)
             except Exception as e:  # noqa: BLE001

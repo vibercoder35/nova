@@ -10,6 +10,7 @@ import io
 import json
 import queue
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -922,6 +923,475 @@ class TestMjpegFileSourceClose(unittest.TestCase):
             self.assertTrue(f.closed)
             self.assertIsNone(src.f)
             src.close()
+
+
+class TestRingFrames(unittest.TestCase):
+    def header(self, **kw):
+        d = dict(state=1, last_err=0, seq=0, latest=0, nslots=1, slots=((0, 0, 0, 0),), format=gx80cam.FMT_MJPEG,
+                 width=16, height=16, stride=0, slot_size=0x1000, now=0, ok=True)
+        d.update(kw)
+        ok = d['ok']
+        d['ok'] = lambda: ok
+        d['diag'] = lambda: 'diag'
+        d['diag2'] = lambda: 'diag2'
+        return types.SimpleNamespace(**d)
+
+    def ring(self, headers):
+        class Tr:
+            def __init__(self):
+                self.reads = []
+            def read(self, a, n):
+                self.reads.append((a, n))
+                data = b'\xff\xd8\xff\xd9'
+                return (data * ((n // len(data)) + 1))[:n]
+        ring = gx80cam.Ring(Tr(), 0x800000)
+        it = iter(headers)
+        ring.hdr = lambda: next(it)
+        return ring, ring.tr
+
+    def raw_hdr(self, slot_size=0x1000, slots=((1, 4, 0x1000, 0),)):
+        raw = bytearray(512)
+        struct.pack_into('<5I2H18I', raw, 0, gx80cam.UCAM_MAGIC, 1, 512, 1, gx80cam.FMT_MJPEG, 16, 16,
+                         0, len(slots), 0, 1, 0, 0, 0, 0, 0, 0, 0, slot_size, 0, 0, 0, 0, 0, 0)
+        for i, (seq, ln, addr, tick) in enumerate(slots):
+            struct.pack_into('<4I', raw, 0x80 + 16 * i, seq, ln, addr, tick)
+        return bytes(raw)
+
+    def test_clean_stop_before_first_frame_ends_iterator(self):
+        for state in (0, 2):
+            with self.subTest(state=state):
+                ring, _ = self.ring([self.header(state=state, last_err=0)])
+                self.assertEqual(list(ring.frames()), [])
+
+    def test_error_states_raise_even_before_first_frame(self):
+        for state, err, want in ((0, -10, 'error -10'), (2, -4, 'error -4'),
+                                 (3, 0, 'error state'), (3, -7, 'error -7'), (4, 0, 'state 4')):
+            with self.subTest(state=state, err=err):
+                ring, tr = self.ring([self.header(state=state, last_err=err & 0xffffffff)])
+                with self.assertRaises(gx80cam.UsbError) as cm:
+                    list(ring.frames())
+                self.assertIn(want, str(cm.exception))
+                self.assertEqual(tr.reads, [])
+
+    def test_clean_stop_after_one_frame_yields_then_ends(self):
+        slots = ((7, 4, 0x1000, 0),)
+        ring, tr = self.ring([self.header(state=1, seq=7, latest=0, slots=slots),
+                              self.header(state=0, seq=7, latest=0, slots=slots)])
+        frames = list(ring.frames())
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].seq, 7)
+        self.assertEqual(tr.reads, [(0x1000, 4)])
+
+    def test_first_frame_timeout_applies_in_layer_mode(self):
+        ring, _ = self.ring([])
+        ring.hdr = lambda: self.header(state=1, seq=0, latest=0, slots=((0, 0, 0, 0),))
+        with mock.patch.object(gx80cam.time, 'time', side_effect=[0.0, 1.0]):
+            with self.assertRaises(gx80cam.UsbError) as cm:
+                next(ring.frames(timeout=None, first_timeout=0.05))
+        self.assertIn('no frame', str(cm.exception))
+
+    def test_hdr_rejects_oversized_slot_size(self):
+        self.assertFalse(gx80cam.Hdr(self.raw_hdr(slot_size=gx80cam.UCAM_MAX_SLOT_SIZE + 1)).ok())
+        self.assertTrue(gx80cam.Hdr(self.raw_hdr(slot_size=gx80cam.UCAM_MAX_SLOT_SIZE)).ok())
+
+    def test_invalid_slot_length_and_address_are_not_read(self):
+        bad_slots = [
+            (1, gx80cam.UCAM_MAX_SLOT_SIZE + 1, 0x1000, 0),    # oversized length
+            (1, 4, 0x90000000, 0),                              # display-area handle, not group A
+            (1, 4, 0x1001, 0),                                  # unaligned address
+            (1, 4, 0, 0),                                       # null address
+        ]
+        for slot in bad_slots:
+            with self.subTest(slot=slot):
+                ring, tr = self.ring([])
+                ring.hdr = lambda slot=slot: self.header(state=1, seq=1, latest=0, slot_size=0xffffffff,
+                                                          slots=(slot,))
+                sleeps = []
+
+                def fake_sleep(dt):
+                    sleeps.append(dt)
+                    if len(sleeps) >= 4:
+                        ring.stop.set()
+                with mock.patch.object(gx80cam.time, 'sleep', side_effect=fake_sleep):
+                    self.assertEqual(list(ring.frames()), [])
+                self.assertGreaterEqual(len(sleeps), 4)
+                self.assertEqual(tr.reads, [])
+
+    def test_build_cbw_rejects_bad_size_and_address(self):
+        with self.assertRaises(ValueError):
+            gx80cam.build_cbw_e2(1, 0x1000, 0)
+        with self.assertRaises(ValueError):
+            gx80cam.build_cbw_e2(1, 0x1000, 1000)
+        with self.assertRaises(ValueError):
+            gx80cam.build_cbw_e2(1, 0x20000000, 512)
+
+
+class TestEngineOutputCleanup(unittest.TestCase):
+    def test_stuck_output_is_reported_and_blocks_start_until_released(self):
+        class Blocking(core.Output):
+            name = 'blocking'
+            label = 'blocked output'
+
+            def __init__(self):
+                self.entered, self.release, self.closes = threading.Event(), threading.Event(), 0
+
+            def write(self, fr):
+                self.entered.set()
+                self.release.wait(5.0)
+
+            def close(self):
+                self.closes += 1
+
+        class FastSrc:
+            def __init__(self):
+                self.closed, self.n = False, 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                time.sleep(0.01)
+                self.n += 1
+                return frame(self.n)
+
+            def close(self):
+                self.closed = True
+
+        out, src = Blocking(), FastSrc()
+        opens = []
+        ev = queue.Queue()
+
+        def opener(args):
+            opens.append(1)
+            return src
+
+        eng = core.Engine('320x240', test=True, plan=core.OutputPlan('blocking', http=False), events=ev,
+                          opener=opener, factories={'blocking': lambda: out})
+        eng.OUTPUT_CLOSE_TIMEOUT = 0.05
+        try:
+            eng.start()
+            self.assertTrue(out.entered.wait(2.0))
+            self.assertFalse(eng.stop(2.0))
+            events = drain(ev)
+            self.assertTrue(any(k == 'warn' and ('did not stop' in p or 'still open' in p) for k, p in events))
+            self.assertEqual(events[-1][0], 'stopped')
+            self.assertTrue(eng.running)
+            with self.assertRaises(RuntimeError):
+                eng.start()
+            self.assertEqual(len(opens), 1)
+            self.assertEqual(out.closes, 0)
+            out.release.set()
+            self.assertTrue(wait_for(lambda: not eng.running))
+            self.assertEqual(out.closes, 1)
+        finally:
+            out.release.set()
+
+
+class TestUsbLeftoverStop(unittest.TestCase):
+    def make_args(self):
+        return types.SimpleNamespace(start='mjpeg', chunk=512, e2_prefix='auto', hdr=0x800000,
+                                     stop_on_exit=False, frame_timeout=5.0)
+
+    def fake_ring_class(self, created):
+        class FakeRing:
+            def __init__(self, tr, addr):
+                self.addr, self.commands, self.stop = addr, [], threading.Event()
+                created.append(self)
+
+            def hdr(self):
+                return types.SimpleNamespace(state=1, format=gx80cam.FMT_MJPEG, width=16, height=16,
+                                             produced=0, last_err=0)
+
+            def command(self, n):
+                self.commands.append(n)
+                return 0
+        return FakeRing
+
+    def test_open_leftover_stop_failure_aborts_before_start_chain(self):
+        created = []
+        u = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        u.stop_evt, u.u, u.started = None, types.SimpleNamespace(open=lambda: None), False
+        u._start_chain = mock.Mock()
+        with mock.patch.object(gx80cam, 'Ring', self.fake_ring_class(created)), \
+                mock.patch.object(gx80cam.time, 'time', side_effect=[100.0, 200.0]):
+            with self.assertRaises(gx80cam.UsbError) as cm:
+                u._open(self.make_args())
+        self.assertIn('did not stop', str(cm.exception))
+        u._start_chain.assert_not_called()
+        self.assertEqual(created[0].commands, [3])
+        self.assertTrue(u.started)
+
+    def test_constructor_retries_stop_and_closes_usb_on_failure(self):
+        created = []
+
+        class FakeU:
+            def __init__(self):
+                self.opened, self.closed = False, False
+
+            def open(self):
+                self.opened = True
+
+            def close(self):
+                self.closed = True
+        fakeu = FakeU()
+        with mock.patch.object(gx80cam, 'LibUsb', lambda: fakeu), \
+                mock.patch.object(gx80cam, 'Ring', self.fake_ring_class(created)), \
+                mock.patch.object(gx80cam.time, 'time', side_effect=[100.0, 200.0]):
+            with self.assertRaises(gx80cam.UsbError):
+                gx80cam.UsbSource(self.make_args())
+        self.assertTrue(fakeu.opened)
+        self.assertTrue(fakeu.closed)
+        self.assertEqual(created[0].commands, [3, 3])       # initial stop + constructor cleanup retry
+
+
+class TestCliCleanupAndErrors(unittest.TestCase):
+    def test_run_closes_sink_when_source_close_fails(self):
+        class Src:
+            def __init__(self):
+                self.it = iter([frame(1)])
+            def __iter__(self):
+                return self
+            def __next__(self):
+                return next(self.it)
+            def close(self):
+                raise RuntimeError('source close failed')
+
+        class Sink:
+            def __init__(self):
+                self.writes, self.closed = 0, False
+            def write(self, fr):
+                self.writes += 1
+            def close(self):
+                self.closed = True
+        sink = Sink()
+        with mock.patch.object(gx80cam, 'log'):
+            with self.assertRaisesRegex(RuntimeError, 'source close failed'):
+                gx80cam.run(Src(), sink, max_frames=1)
+        self.assertEqual(sink.writes, 1)
+        self.assertTrue(sink.closed)
+
+    def test_run_preserves_stream_error_when_source_close_also_fails(self):
+        class Src:
+            def __iter__(self):
+                return self
+            def __next__(self):
+                raise gx80cam.UsbError('stream boom')
+            def close(self):
+                raise RuntimeError('source close failed')
+
+        class Sink:
+            def __init__(self):
+                self.closed = False
+            def write(self, fr):
+                pass
+            def close(self):
+                self.closed = True
+        sink = Sink()
+        with mock.patch.object(gx80cam, 'log'):
+            with self.assertRaisesRegex(gx80cam.UsbError, 'stream boom'):
+                gx80cam.run(Src(), sink)
+        self.assertTrue(sink.closed)
+
+    def test_main_reports_oserror_from_source(self):
+        logs = []
+        with mock.patch.object(gx80cam, 'make_source', side_effect=OSError('libusb missing')), \
+                mock.patch.object(gx80cam, 'log', side_effect=lambda *a: logs.append(' '.join(map(str, a)))):
+            rc = gx80cam.main(['--source', 'usb'])
+        self.assertEqual(rc, 2)
+        self.assertTrue(any('libusb missing' in s for s in logs))
+
+    def test_main_reports_sink_write_error_and_closes_both(self):
+        class Src:
+            def __init__(self):
+                self.n, self.closed = 0, False
+            def __iter__(self):
+                return self
+            def __next__(self):
+                self.n += 1
+                if self.n == 1:
+                    return frame(1)
+                raise StopIteration
+            def close(self):
+                self.closed = True
+
+        class Sink:
+            def __init__(self):
+                self.closed = False
+            def write(self, fr):
+                raise OSError('write boom')
+            def close(self):
+                self.closed = True
+        src, sink, logs = Src(), Sink(), []
+        with mock.patch.object(gx80cam, 'make_source', return_value=src), \
+                mock.patch.object(gx80cam, 'make_sink', return_value=sink), \
+                mock.patch.object(gx80cam, 'log', side_effect=lambda *a: logs.append(' '.join(map(str, a)))):
+            rc = gx80cam.main(['--source', 'test', '--sink', 'null'])
+        self.assertEqual(rc, 2)
+        self.assertTrue(src.closed)
+        self.assertTrue(sink.closed)
+        self.assertTrue(any('write boom' in s for s in logs))
+
+    def test_one_shot_usb_commands_close_libusb_when_open_fails(self):
+        for argv in (['--stop-stream'], ['--probe', 'label'], ['--r1scan', 'label'], ['--bench', '512']):
+            with self.subTest(argv=argv):
+                created = []
+
+                class FakeU:
+                    def __init__(self):
+                        self.closed = False
+                        created.append(self)
+                    def open(self):
+                        raise OSError('no libusb')
+                    def close(self):
+                        self.closed = True
+                logs = []
+                with mock.patch.object(gx80cam, 'LibUsb', FakeU), \
+                        mock.patch.object(gx80cam, 'log', side_effect=lambda *a: logs.append(' '.join(map(str, a)))):
+                    rc = gx80cam.main(argv)
+                self.assertEqual(rc, 2)
+                self.assertTrue(created and created[0].closed)
+                self.assertTrue(any('no libusb' in s for s in logs))
+
+
+class TestWifiSourceSecurity(unittest.TestCase):
+    ADDR = '192.168.54.1'
+
+    @staticmethod
+    def udp(idx, more, payload, info=0, ver=0x0100, total=None):
+        ln = 32 + len(payload) if total is None else total
+        return struct.pack('>HHIB', ln, ver, idx, more) + b'\0' * 21 + struct.pack('>H', info) + payload
+
+    def source(self, packets, ip=ADDR):
+        src = gx80cam.WifiSource.__new__(gx80cam.WifiSource)
+        src.ip, src.stop, src.alive, src.stop_evt = ip, threading.Event(), True, None
+        src.parts, src.info, src.expect, src.n = [], 0, 0, 0
+
+        class Sock:
+            def recvfrom(self, n):
+                if not packets:
+                    src.stop.set()
+                    raise socket.timeout()
+                return packets.pop(0)
+            def close(self):
+                pass
+        src.sock = Sock()
+        return src
+
+    def test_parse_rejects_bad_version_length_and_info(self):
+        p = gx80cam.parse_lumix_udp(self.udp(0, 1, b'abc', info=2))
+        self.assertEqual(p, (0, 1, b'abc', 2))
+        for bad in (b'', b'\0' * 32, self.udp(0, 0, b'x', ver=0x0200),
+                    self.udp(0, 0, b'x', total=31), self.udp(0, 0, b'x', total=100),
+                    self.udp(0, 0, b'', info=1)):
+            with self.subTest(bad=bad[:8]):
+                self.assertIsNone(gx80cam.parse_lumix_udp(bad))
+
+    def test_wrong_sender_is_ignored(self):
+        payload = b'\xff\xd8ok\xff\xd9'
+        packets = [(self.udp(0, 0, payload), ('10.0.0.5', 49199)),
+                   (self.udp(0, 0, payload), (self.ADDR, 49199))]
+        fr = next(self.source(packets))
+        self.assertEqual(fr.data, payload)
+
+    def test_info_block_is_skipped_after_assembly(self):
+        payload = b'INFO' + b'\xff\xd8ok\xff\xd9'
+        fr = next(self.source([(self.udp(0, 0, payload, info=4), (self.ADDR, 49199))]))
+        self.assertEqual(fr.data, b'\xff\xd8ok\xff\xd9')
+
+    def test_fragment_count_and_byte_caps_reset_the_chain(self):
+        jpeg = b'\xff\xd8ok\xff\xd9'
+        addr = (self.ADDR, 49199)
+        src = self.source([
+            (self.udp(0, 1, b'a'), addr), (self.udp(1, 1, b'b'), addr),
+            (self.udp(2, 1, b'c'), addr), (self.udp(0, 0, jpeg), addr)])
+        src.MAX_FRAGMENTS = 2
+        self.assertEqual(next(src).data, jpeg)
+        src = self.source([
+            (self.udp(0, 1, b'abcd'), addr), (self.udp(1, 1, b'abcdef'), addr),
+            (self.udp(0, 0, jpeg), addr)])
+        src.MAX_FRAME_BYTES = 8
+        self.assertEqual(next(src).data, jpeg)
+
+
+class TestTvHudAddressBounds(unittest.TestCase):
+    def test_forced_hud_addr_is_range_checked(self):
+        class NoRead:
+            def read(self, a, n):
+                raise AssertionError('must not read invalid HUD address')
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.tr = NoRead()
+        h = types.SimpleNamespace()
+        size = 5120 * 720
+        for addr in (0x04fff000, 0x07fff000, 0x06014d00):
+            with self.subTest(addr=hex(addr)):
+                src.args = types.SimpleNamespace(hud_addr=addr)
+                self.assertEqual(src._tv_slot0(h, size), 0)
+        src.args = types.SimpleNamespace(hud_addr=0x05000000)
+        self.assertEqual(src._tv_slot0(h, size), 0x05000000)
+
+
+class TestCliValidationAndMjpegDirectory(unittest.TestCase):
+    def test_invalid_cli_values_are_clean_parser_errors(self):
+        cases = (['--fps', '0'], ['--fps', 'nan'], ['--width', '61'], ['--height', '0'],
+                 ['--out-width', '-2'], ['--out-width', '33'], ['--chunk', '1000'],
+                 ['--seconds', '-1'], ['--frames', '-1'])
+        for argv in cases:
+            with self.subTest(argv=argv):
+                with mock.patch('sys.stderr', new_callable=io.StringIO):
+                    with self.assertRaises(SystemExit) as cm:
+                        gx80cam.build_parser().parse_args(argv)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_directory_source_deduplicates_glob_matches(self):
+        with tempfile.TemporaryDirectory() as d:
+            p1, p2 = Path(d) / 'A.JPG', Path(d) / 'a.jpg'
+            p1.write_bytes(b'first')
+            p2.write_bytes(b'second')
+            with mock.patch.object(gx80cam.glob, 'glob', side_effect=[[str(p1)], [str(p2)]]), \
+                    mock.patch.object(gx80cam.os.path, 'normcase', side_effect=lambda s: s.lower()):
+                src = gx80cam.MjpegFileSource(d, fps=0)
+                self.assertEqual(src.files, [str(p1)])
+                self.assertEqual(next(src).data, b'first')
+                src.close()
+
+    def test_v4l2_constructor_rejects_odd_yuyv_width_before_opening(self):
+        with mock.patch.object(gx80cam.os, 'open') as op:
+            with self.assertRaises(ValueError):
+                gx80cam.V4L2Sink('/dev/video10', 33, 16)
+            op.assert_not_called()
+
+    def test_v4l2_sink_rejects_mixed_format_and_mismatched_raw_size(self):
+        def sink(**kw):
+            s = gx80cam.V4L2Sink.__new__(gx80cam.V4L2Sink)
+            s.fd, s.mjpeg, s.w, s.h, s.limited, s.swap, s.raw_limited = 7, False, 4, 4, True, False, False
+            for k, v in kw.items():
+                setattr(s, k, v)
+            return s
+        mjpeg = sink(mjpeg=True)
+        with mock.patch.object(gx80cam, '_write_all') as write:
+            with self.assertRaises(gx80cam.FrameDataError):
+                mjpeg.write(gx80cam.Frame('nv16', 4, 4, b'\0' * 32, 1, stride=4))
+            write.assert_not_called()
+        yuyv = sink()
+        with mock.patch.object(gx80cam, '_write_all') as write:
+            with self.assertRaises(gx80cam.FrameDataError):
+                yuyv.write(gx80cam.Frame('yuyv', 2, 2, b'\0' * 8, 1))
+            with self.assertRaises(gx80cam.FrameDataError):
+                yuyv.write(gx80cam.Frame('nv16', 2, 2, b'\0' * 8, 1, stride=2))
+            write.assert_not_called()
+            yuyv.write(gx80cam.Frame('yuyv', 4, 4, b'x' * 32, 1))
+            write.assert_called_once()
+
+    def test_make_sink_rejects_mjpeg_with_non_jpeg_source(self):
+        args = gx80cam.build_parser().parse_args(['--source', 'test', '--sink', 'v4l2', '--v4l2-mjpeg'])
+        first = gx80cam.Frame('yuyv', 4, 4, b'\0' * 32, 1)
+        with self.assertRaises(SystemExit) as cm:
+            gx80cam.make_sink(args, first)
+        self.assertIn('JPEG', str(cm.exception))
+        args = gx80cam.build_parser().parse_args(['--source', 'test', '--sink', 'v4l2', '--out-width', '8'])
+        with self.assertRaises(SystemExit) as cm:
+            gx80cam.make_sink(args, gx80cam.Frame('nv16', 4, 4, b'\0' * 32, 1, stride=4))
+        self.assertIn('out-width', str(cm.exception))
 
 
 class TestHttpOutputClose(unittest.TestCase):

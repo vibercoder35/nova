@@ -3,7 +3,7 @@
 NOVA is built per firmware version from the same sources. The v1.3 build is a mechanical, verified source-to-source
 rewrite of every firmware address.
 
-- **Build commands** (run in `mod/`):
+- **Build commands** (run in `developer/`):
   - `./build.sh` builds for v1.2 into `out/`.
   - `FW=13 ./build.sh` builds for v1.3 into `out/v13/`.
   - `CARD=1 ./build.sh` produces the single card layout for both firmware versions in `out/card/`.
@@ -13,7 +13,7 @@ rewrite of every firmware address.
 
 | file on the card | what it is |
 |---|---|
-| `GX80LDR.BIN` | card dispatcher (`out/card/GX80LDR.BIN`, 568 B). |
+| `GX80LDR.BIN` | card dispatcher (`out/card/GX80LDR.BIN`). |
 | `NOVA12.BIN` | NOVA for firmware v1.2 (= `out/GX80LDR_nova.BIN`). |
 | `NOVA13.BIN` | NOVA for firmware v1.3 (= `out/v13/GX80LDR_nova.BIN`). |
 | `NOVALANG.BIN`, `NOVALUTS.BIN`, … | the same data files for both versions. |
@@ -34,7 +34,7 @@ that NOVA identifies the firmware and stays inert (stage `NB_WRONGFW`: no hook, 
 | file | purpose |
 |---|---|
 | `fwreloc.py ADDR…` | Relocates a v1.2 address to v1.3 and shows the evidence: shift segment, function hash match, unchanged ±16 B, literal pairs, .data layout model. Classes: `high` / `medium` / `REFUSE`. It never guesses. Model cache: `cache/fwreloc.pkl` (`--rebuild`). Hand-verified exceptions: `manual_v13.tsv` (3 entries, disassembly in both images). |
-| `extract_addrs.py MOD [-o x.tsv]` | Mechanical inventory of every firmware literal. Scans `src/`, `../loader/sdk/gx80.h`, `emu.py`, and `test/`, `host/`, `tools/` recursively. Kinds: `addr:*`, `enc` (original bytes, signature words, stock instruction words tied to their site), `noaddr`, `UNDECIDED`. Reviewed constants: `NONADDR`, `NONADDR_AT`. Version-independent files (`fwid.h`, `fwdisp.c`, `test/fw/`) are skipped. |
+| `extract_addrs.py MOD [-o x.tsv]` | Mechanical inventory of every firmware literal. Scans `src/`, `sdk/gx80.h`, `emu.py`, and `test/`, `host/`, `tools/` recursively. Kinds: `addr:*`, `enc` (original bytes, signature words, stock instruction words tied to their site), `noaddr`, `UNDECIDED`. Reviewed constants: `NONADDR`, `NONADDR_AT`. Version-independent files (`fwid.h`, `fwdisp.c`, `unhook.h`, `unhook_tab.inc`, `test/fw/`) are skipped. |
 | `mkmap.py MOD [out.tsv]` | Writes `addrmap_v12_v13.tsv`: every address with kind, v1.3 address, class, bytes in both versions, original-byte checks, users, evidence. |
 | `mkv13.py SRC DST` | Writes the v1.3 tree: addresses, original-byte values that changed, layout constants (FAR 0x7dd300→0x7dd400, emulator free-RAM boundary), `sdk13/gx80.h`. Log: `V13_REWRITE.tsv`. **Exit 2 on any unverified address or UNDECIDED literal.** Called by `FW=13 ./build.sh`. |
 | `mkemu13.py - WORK [--shift]` | Synthetic v1.3 RAM for the emulator, built from the v1.2 dumps. Hybrid by default: .data words never written at run time take their v1.3 initial value. |
@@ -55,9 +55,9 @@ that NOVA identifies the firmware and stays inert (stage `NB_WRONGFW`: no hook, 
 3. Read `out/v13/V13_REWRITE.tsv`.
    - Every `enc` line must be an original-byte or signature check.
    - Every new `addr` line in a shifting range must be a real address.
-4. `../.venv/bin/python ../port13/static_checks.py . ../port13/static`.
+4. `../.venv/bin/python tools/port13/static_checks.py . tools/port13/static`.
    - Expected: (a) 0 flagged; (b) only `0x3180f0` (literal-pool offset, hand-verified); (d) 0 flagged; (e) all
      "same form".
-5. `../.venv/bin/python ../port13/mk13env.py . ../tmp/port13/G13`, rebuild `G13/mod/test/hud` and `test/disp` with
-   `SDK=../../sdk13`, then `../.venv/bin/python ../port13/matrix.py ../tmp/port13/matrix`.
+5. `../.venv/bin/python tools/port13/mk13env.py . ../tmp/port13/G13`, rebuild `G13/mod/test/hud` and `test/disp` with
+   `SDK=../../sdk13`, then `../.venv/bin/python tools/port13/matrix.py ../tmp/port13/matrix`.
    - Every check that passes on v1.2 must pass on v1.3.

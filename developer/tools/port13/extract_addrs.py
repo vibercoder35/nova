@@ -2,7 +2,7 @@
 """extract_addrs.py -- mechanically list every firmware address (and every value tied to firmware bytes) in a NOVA tree.
 
 Usage: extract_addrs.py MOD_DIR [-o out.tsv]
-  Scans MOD_DIR/src/*.{c,h,S,inc}, ../loader/sdk/gx80.h (the SDK header NOVA includes) and MOD_DIR/emu.py (+ test/*.py).
+  Scans MOD_DIR/src/*.{c,h,S,inc}, MOD_DIR/sdk/gx80.h (the SDK header NOVA includes) and MOD_DIR/emu.py (+ test/*.py).
   Comments are skipped (C /* */ and //, asm @, python #); string literals are skipped.
   Output TSV columns: file line col text value region kind context
   kind:
@@ -217,7 +217,7 @@ def collect(mod):
         p = os.path.join(mod, fn)
         if os.path.exists(p): files.append((p, fn))
     # version-independent by design (they hold the addresses of BOTH firmware versions): never extracted / rewritten
-    SKIP = ('src/fwid.h', 'src/fwdisp.c', 'fwdisp.ld')
+    SKIP = ('src/fwid.h', 'src/fwdisp.c', 'fwdisp.ld', 'src/unhook.h', 'src/unhook_tab.inc')
     files = [(p, rel) for p, rel in files if rel not in SKIP and not rel.startswith('test/fw/')]
     rows = []; texts = {}
     for p, rel in files:

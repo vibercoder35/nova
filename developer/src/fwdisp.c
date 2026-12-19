@@ -39,22 +39,25 @@ __attribute__((naked, section(".text.stub"))) void fwdisp_stub(void)
         "  ldr r12, [r4, #0]\n  blx r12\n"      /* fs_open(f, path, 2, 0): 0 = ok */
         "  cmp r0, #0\n  bne 9f\n"
         "  movs r5, #0\n"                       /* r5 = total */
-        "1: ldr r2, [r4, #16]\n  subs r2, r2, r5\n  beq 2f\n"   /* room left */
+        "1: ldr r2, [r4, #16]\n  subs r2, r2, r5\n  beq 5f\n"   /* room left; at the limit probe for EOF */
         "  mov r6, #0x40000\n  cmp r2, r6\n  it hi\n  movhi r2, r6\n  mov r7, r2\n"   /* want = min(room, 256 KiB) */
         "  mov r0, sp\n  ldr r1, [r4, #12]\n  add r1, r1, r5\n"
         "  ldr r12, [r4, #4]\n  blx r12\n"      /* fs_read(f, dst + total, want) */
         "  cmp r0, #0\n  blt 8f\n"              /* 0x8000xxxx = error */
-        "  add r5, r5, r0\n  cmp r0, r7\n  beq 1b\n"   /* short read = end of file */
+        "  add r5, r5, r0\n  cmp r0, r7\n  beq 1b\n"   /* short read = end of file, falls through to close */
         "2: mov r0, sp\n  ldr r12, [r4, #8]\n  blx r12\n"   /* fs_close */
         "  ldr r0, [r4, #12]\n  ldr r1, [r0]\n  ldr r2, [r4, #28]\n  cmp r1, r2\n  bne 7f\n"   /* 'GXLD' */
-        "  cmp r5, #64\n  blo 7f\n"
+        "  lsrs r2, r5, #11\n  beq 7f\n"       /* < 2 KiB: truncated / not a payload */
         "  ldr r0, [r4, #12]\n  bic r0, r0, #63\n  ldr r1, [r4, #12]\n  add r1, r1, r5\n"
         "3: mcr p15, 0, r0, c7, c11, 1\n  add r0, r0, #64\n  cmp r0, r1\n  blo 3b\n"   /* DCCMVAU: image to PoU */
         "  dsb\n  movs r0, #0\n  mcr p15, 0, r0, c7, c1, 0\n  mcr p15, 0, r0, c7, c1, 6\n  dsb\n  isb\n"   /* ICIALLUIS, BPIALLIS */
         "  ldr r0, [r4, #24]\n  ldr r12, [r4, #20]\n  blx r12\n"   /* entry(arg) */
         "  b 6f\n"
         "7: mvn r0, #202\n  b 6f\n"             /* file too short / not a payload: nothing called */
-        "8: mov r0, sp\n  ldr r12, [r4, #8]\n  blx r12\n  mvn r0, #203\n  b 6f\n"   /* read error */
+        /* Probe before label 8 and fall through: clang 22.1.8 emits an undefined .Ltmp8 for a second 8f reference. */
+        "5: movs r2, #4\n  mov r0, sp\n  add r1, sp, #0x20\n  ldr r12, [r4, #4]\n  blx r12\n"
+        "  cmp r0, #0\n  beq 2b\n"                /* limit reached: EOF -> close; extra byte / read error falls through to 8 */
+        "8: mov r0, sp\n  ldr r12, [r4, #8]\n  blx r12\n  mvn r0, #203\n  b 6f\n"   /* read error / payload larger than max */
         "9: mvn r0, #200\n"                     /* no such file */
         "6: add sp, sp, #0x40\n  pop {r4-r8, pc}\n"
         "fwdisp_stub_end:\n");

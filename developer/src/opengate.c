@@ -55,22 +55,41 @@ static void enc_movw(u8 *o, u32 rd, u32 imm)
 }
 static int fh_ok(void)
 {
-    return (og_fh_start & 1u) && og_fh_end > og_fh_start && og_fh_n < 0xfff0u
-        && og_win_w >= 2000u && og_win_w <= 4592u && og_win_h >= 1500u && og_win_h <= 3448u && !(og_win_w & 1u) && !(og_win_h & 1u);
+    return (og_fh_start & 1u) && og_fh_start <= 0xffffu && og_fh_end > og_fh_start && og_fh_end <= 0xffffu
+        && og_fh_n > 0u && og_fh_n < 0xfff0u && og_win_w >= 2000u && og_win_w <= 4592u && og_win_h >= 1500u && og_win_h <= 3448u && !(og_win_w & 1u) && !(og_win_h & 1u);
 }
+static u8 fh_mine[6][4]; static int fh_ours[6];
+static int og_same_b(const u8 *a, const u8 *b, u32 n) { for (u32 i = 0; i < n; i++) if (a[i] != b[i]) return 0; return 1; }
 static void fh_write(void)                          /* write the six movw from the current variables */
 {
     u32 v[6] = { og_uv ? og_fh_start - 1u : og_fh_start, og_fh_end, og_fh_n - 1u, og_fh_n, og_win_w, og_win_h }; u8 b[4];
     for (u32 i = 0; i < 6; i++) {
-        if (i >= 4 && og_win_w == 4592u && og_win_h == 3448u) { og_put(FH_ADDR[i], FH_ORIG[i], 4); continue; }   /* stock full request */
-        enc_movw(b, FH_RD[i], v[i]); og_put(FH_ADDR[i], b, 4);
+        const u8 *want = FH_ORIG[i];
+        if (!(i >= 4 && og_win_w == 4592u && og_win_h == 3448u)) { enc_movw(b, FH_RD[i], v[i]); want = b; }
+        if (og_same_b(want, FH_ORIG[i], 4)) {         /* this site wants the stock bytes */
+            if (fh_ours[i] && og_match(FH_ADDR[i], fh_mine[i], 4)) og_put(FH_ADDR[i], FH_ORIG[i], 4);
+            fh_ours[i] = 0;
+        } else if (og_match(FH_ADDR[i], FH_ORIG[i], 4) || (fh_ours[i] && og_match(FH_ADDR[i], fh_mine[i], 4))) {
+            if (!og_match(FH_ADDR[i], want, 4)) p_code_patch(FH_ADDR[i], want, 4);
+            for (u32 k = 0; k < 4; k++) fh_mine[i][k] = want[k];
+            fh_ours[i] = 1;
+        } else {
+            fh_ours[i] = 0;                          /* foreign writer changed the site: leave it alone */
+        }
     }
+}
+static void og_restore_list(const og_w *t, u32 n)
+{
+    for (u32 i = 0; i < n; i++) if (og_match(t[i].addr, t[i].val, t[i].n)) og_put(t[i].addr, t[i].orig, t[i].n);
 }
 static void restore_all(void)
 {
-    for (u32 i = 0; i < NA(GC); i++) og_put(GC[i].addr, GC[i].orig, GC[i].n);
-    for (u32 i = 0; i < NA(G23); i++) og_put(G23[i].addr, G23[i].orig, G23[i].n);
-    for (u32 i = 0; i < 6; i++) og_put(FH_ADDR[i], FH_ORIG[i], 4);
+    og_restore_list(GC, NA(GC));
+    if (kind == 5 || kind == 7) og_restore_list(G23, NA(G23));
+    for (u32 i = 0; i < 6; i++) {
+        if (fh_ours[i] && og_match(FH_ADDR[i], fh_mine[i], 4)) og_put(FH_ADDR[i], FH_ORIG[i], 4);
+        fh_ours[i] = 0;
+    }
     c24_fw_raw(0, 0);
     applied = 0; kind = 0;
 }

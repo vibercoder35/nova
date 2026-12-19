@@ -7,6 +7,7 @@
  * menu_tick, once per frame. Touch: tap = select + activate, drags scroll (with a short glide), sliders follow the
  * finger, the shelf follows horizontal swipes. Keys: arrows, SET (K_MENU), Fn2 back, DISP peek, dial = next. */
 #include "menu.h"
+#include "bounded.h"
 #include "i18n.h"
 #include "lutc.h"
 #include "ui.h"
@@ -112,13 +113,14 @@ static int lp_idx = -2, lp_want = -1; static u32 lp_t; static u32 lp_patch[24], 
 static const char *toast_pending;
 /* ---------------------------------------------------------------- helpers */
 static int selectable(const item *it) { return it && it->type != IT_HEADER; }
-static void value_text(const item *it, char *b)
+static void value_text(const item *it, char *b, int cap)
 {
+    if (!b || cap <= 0) return;
     b[0] = 0;
-    if (it->info) { const char *s = it->info((item *)it); if (s) s_cat(b, s); return; }
-    if (it->type == IT_TOGGLE && it->val) s_cat(b, *it->val ? "On" : "Off");
-    else if (it->type == IT_CHOICE && it->val && it->choices) s_cat(b, it->choices[clampi(*it->val, 0, it->nch - 1)]);
-    else if (it->type == IT_INT && it->val) { if (*it->val > 0 && it->min < 0) s_cat(b, "+"); fmt_int(b + (b[0] ? 1 : 0), *it->val); if (it->unit) s_cat(b, it->unit); }
+    if (it->info) { const char *s = it->info((item *)it); if (s) s_cat_n(b, cap, s); return; }
+    if (it->type == IT_TOGGLE && it->val) s_cat_n(b, cap, *it->val ? "On" : "Off");
+    else if (it->type == IT_CHOICE && it->val && it->choices) s_cat_n(b, cap, it->choices[clampi(*it->val, 0, it->nch - 1)]);
+    else if (it->type == IT_INT && it->val) { char n[12]; fmt_int(n, *it->val); if (*it->val > 0 && it->min < 0) s_cat_n(b, cap, "+"); s_cat_n(b, cap, n); if (it->unit) s_cat_n(b, cap, it->unit); }
 }
 static void change(item *it, int d)
 {
@@ -247,7 +249,7 @@ static void build_view(frame *f)
         if (s->ntabs == 1 && g_tabs[s->tabs[0]]->sub) v_sub = g_tabs[s->tabs[0]]->sub;
     }
     static char sub[96];
-    if (!v_sub) { sub[0] = 0; int k = 0; for (int i = 0; i < nvr && k < 3; i++) if (vr[i].it->type != IT_HEADER) { if (k) s_cat(sub, ", "); s_cat(sub, tr(vr[i].it->label)); k++; } v_sub = sub; }   /* phase 4: the labels translated */
+    if (!v_sub) { sub[0] = 0; int k = 0; for (int i = 0; i < nvr && k < 3; i++) if (vr[i].it->type != IT_HEADER) { if (k) s_cat_n(sub, sizeof sub, ", "); s_cat_n(sub, sizeof sub, tr(vr[i].it->label)); k++; } v_sub = sub; }   /* phase 4: the labels translated */
     for (int i = 0; i < nvr; i++) { L.h[i] = vr[i].it->type == IT_HEADER ? HDR_H : ROW_H; const item *it = vr[i].it; knob[i].x = it->type == IT_TOGGLE && it->val && *it->val ? Q16(1) : 0; knob[i].v = 0;
         if (it->type == IT_INT && it->val && !is_wide_int(it)) knob[i].x = knob_of(it); }
     list_layout(nvr, P_X, P_W, LIST_Y, LIST_H);
@@ -832,20 +834,21 @@ int menu_animating(void)
     return m;
 }
 /* ---------------------------------------------------------------- drawing: shared */
-static void pill_text(char *b)
+static void pill_text(char *b, int cap)
 {
+    if (!b || cap <= 0) return;
     b[0] = 0;
-    if (cfg.look > 0 && cfg.look <= look_count()) s_cat(b, film_name(cfg.look));
-    if (cfg.lut > 0 && cfg.lut <= n_luts) s_cat(b, b[0] ? "  +  LUT" : "LUT");
+    if (cfg.look > 0 && cfg.look <= look_count()) s_cat_n(b, cap, film_name(cfg.look));
+    if (cfg.lut > 0 && cfg.lut <= n_luts) s_cat_n(b, cap, b[0] ? "  +  LUT" : "LUT");
 }
 static void status(const char *title)
 {
-    char pill[48]; pill_text(pill);
+    char pill[48]; pill_text(pill, (int)sizeof pill);
     ui_topbar(title, sp > 0 || s9_ret != 0, 0, pill, pressed_id(), 1);
 }
 static void status_slim(const char *title, int peek)           /* shelf and detail: their own art row, same big buttons */
 {
-    char pill[48], t[24]; pill_text(pill); upper(t, title, sizeof t);
+    char pill[48], t[24]; pill_text(pill, (int)sizeof pill); upper(t, title, sizeof t);
     ui_topbar(t, sp > 0 || s9_ret != 0, 1, peek ? pill : 0, pressed_id(), peek);
 }
 static void icon_at(int ic, int cx, int cy, u32 c) { if (ic & 0x1000) ui_icon(ic & 0xfff, cx, cy, c); else if (ic >= 0 && ic < IC_COUNT) g_icon(icons_M, ic, cx - 14, cy - 14, c); }
@@ -898,7 +901,7 @@ static void prow(int i, int y, int sel)
     if (it->type == IT_HEADER) { header_row(it->label, y, 0); return; }
     int h = L.h[i], cy = y + h / 2, base = cy + 8, rx = P_X + P_W - 18, lx = P_X + 20, right = 0, research = it->flags & FL_RESEARCH;
     u32 lc = research ? C_TEXT3 : sel ? C_TEXT : ui_gray(205);
-    value_text(it, b);
+    value_text(it, b, (int)sizeof b);
     if (research) { right = 0; }
     else switch (it->type) {
     case IT_TOGGLE: ui_switch(rx, cy, knob[i].x >> 4); right = 76; break;
@@ -925,8 +928,8 @@ static void preview_item(const vrow *v)
     if (it->flags & FL_EXP) g_textb_c(&F_XS, cx, PV_Y + 26, "EXPERIMENTAL", C_ACCENT2, 40);
     if (it->flags & FL_RESEARCH) g_textb_c(&F_XS, cx, PV_Y + 26, "COMING LATER", C_TEXT3, 40);
     if (it->icon >= 0) g_icon(icons_M, it->icon, cx - 14, PV_Y + 44, C_ACCENT); else ui_icon(ICON_SYSTEM, cx, PV_Y + 58, C_ACCENT);
-    value_text(it, b);
-    if (!b[0]) s_cat(b, tr(it->type == IT_SUB ? "Open" : it->type == IT_ACTION ? "Run" : it->label));
+    value_text(it, b, (int)sizeof b);
+    if (!b[0]) s_cat_n(b, sizeof b, tr(it->type == IT_SUB ? "Open" : it->type == IT_ACTION ? "Run" : it->label));
     g_textb_cfit(&F_LG, cx, PV_Y + 112, b, C_TEXT, 0, PV_W - 24);
     int hy = PV_Y + 146;
     if (it->type == IT_CHOICE && it->val && it->choices && !(it->flags & FL_RESEARCH)) {          /* the choices around the current one */
@@ -934,7 +937,7 @@ static void preview_item(const vrow *v)
         for (int k = 0; k < 5 && first + k < it->nch; k++) { int c = first + k; g_textb_cfit(&F_SM, cx, hy + k * 22, it->choices[c], c == cur ? C_ACCENT : C_TEXT3, 0, PV_W - 28); }
         hy += 5 * 22 + 8;
     } else if (it->type == IT_INT && it->val) {
-        char r[40], t[12]; r[0] = 0; fmt_int(t, it->min); s_cat(r, t); s_cat(r, " to "); fmt_int(t, it->max); s_cat(r, t); if (it->unit) s_cat(r, it->unit);
+        char r[40], t[12]; r[0] = 0; fmt_int(t, it->min); s_cat_n(r, sizeof r, t); s_cat_n(r, sizeof r, " to "); fmt_int(t, it->max); s_cat_n(r, sizeof r, t); if (it->unit) s_cat_n(r, sizeof r, it->unit);
         g_textb_cfit(&F_XS, cx, hy, r, C_ACCENT2, 32, PV_W - 24); hy += 26;
     } else if (it->type == IT_SUB && it->sub) {
         const page *q = it->sub; int k = 0;
@@ -968,7 +971,7 @@ static void list_fit(void) { L.vis = LIST_H; if (L.scroll_to > list_max_scroll()
 static void scrub_bubble(void)
 {
     if (!(tc.down && tc.mode == M_SCRUB)) return;
-    item *it = scrub_item(); if (!it) return; char b[32]; value_text(it, b);
+    item *it = scrub_item(); if (!it) return; char b[32]; value_text(it, b, (int)sizeof b);
     int r = tc.id & 0xfff, y = row_y(r); ui_bubble(clampi(tc.x, 60, PV_X - 60), y + 4, b);
 }
 static void draw_page(void)
@@ -984,17 +987,18 @@ static void draw_page(void)
     scrub_bubble();
 }
 /* ---------------------------------------------------------------- home */
-static const char *sect_sub(int i, char *b)
+static const char *sect_sub(int i, char *b, int cap)
 {
+    if (!b || cap <= 0) return b;
     const section *s = &sects[i]; char t[48]; b[0] = 0;
-    if (s->kind == SK_SHELF) { if (cfg.look) { s_cat(b, film_name(cfg.look)); s_cat(b, tr(" loaded")); } else s_cat(b, tr("Camera style")); s_cat(b, "  ·  "); fmt_int(t, look_count() + 1); s_cat(b, t); s_cat(b, tr(" films on the shelf")); return b; }
-    if (s->kind == SK_LUT) { if (cfg.lut > 0 && cfg.lut <= n_luts) { s_cat(b, lut_name[cfg.lut - 1]); }
-        else { s_cat(b, tr("Off  ·  ")); fmt_int(t, n_luts); s_cat(b, t); s_cat(b, tr(" LUTs")); } return b; }
+    if (s->kind == SK_SHELF) { if (cfg.look) { s_cat_n(b, cap, film_name(cfg.look)); s_cat_n(b, cap, tr(" loaded")); } else s_cat_n(b, cap, tr("Camera style")); s_cat_n(b, cap, "  ·  "); fmt_int(t, look_count() + 1); s_cat_n(b, cap, t); s_cat_n(b, cap, tr(" films on the shelf")); return b; }
+    if (s->kind == SK_LUT) { if (cfg.lut > 0 && cfg.lut <= n_luts) { s_cat_n(b, cap, lut_name[cfg.lut - 1]); }
+        else { s_cat_n(b, cap, tr("Off  ·  ")); fmt_int(t, n_luts); s_cat_n(b, cap, t); s_cat_n(b, cap, tr(" LUTs")); } return b; }
     int k = 0;                                                        /* what is switched on here */
     for (int j = 0; j < s->ntabs && k < 2; j++) { const page *p = g_tabs[s->tabs[j]];
         for (int q = 0; q < p->n && k < 2; q++) { const item *it = &p->items[q]; if (!it->val || (it->flags & FL_RESEARCH)) continue;
-            if (it->type == IT_TOGGLE && *it->val) { s_cat(b, k ? "  ·  " : ""); s_cat(b, tr(it->label)); k++; } } }
-    if (!k && s->sub) s_cat(b, s->sub);
+            if (it->type == IT_TOGGLE && *it->val) { s_cat_n(b, cap, k ? "  ·  " : ""); s_cat_n(b, cap, tr(it->label)); k++; } } }
+    if (!k && s->sub) s_cat_n(b, cap, s->sub);
     return b;
 }
 static void home_tile(int i, int focus, int pressed)
@@ -1007,7 +1011,7 @@ static void home_tile(int i, int focus, int pressed)
     int on = s->kind == SK_LUT && cfg.lut > 0;
     icon_at(s->icon, x + 32, y + 32, focus || on ? C_ACCENT : C_TEXT2);
     if (on) g_disc((x + w - 22) * 256, (y + 22) * 256, 5 * 256, C_ACCENT);
-    sect_sub(i, b);
+    sect_sub(i, b, (int)sizeof b);
     if (g_textb_w(&F_MDB, s->title, 0) > w - 30) ui_wrap(&F_MDB, s->title, x + 18, y + h - 42, w - 30, 24, C_TEXT, 0, 2);   /* narrow tile: the title on two lines */
     else { g_textb_fit(&F_MDB, x + 18, y + h - 36, s->title, C_TEXT, 0, w - 30); g_textb_fit(&F_XS, x + 18, y + h - 15, b, C_TEXT3, 8, w - 30); }
     if (focus) g_rframe(x - 3, y - 3, w + 6, h + 6, 19, 2, C_ACCENT);
@@ -1032,7 +1036,7 @@ static void film_card(int focus_card, int focus_ft, int pid)
         g_textb_cfit(&F_LG, cx, y + 28, film_name(cfg.look), C_TEXT, 0, HC_W - 20);
         int n = 20, fw = 6, gap = 2, sw = n * (fw + gap) - gap, sx = cx - sw / 2, sy = y + 42, lit = (cfg.look_strength + 4) / 5;
         for (int i = 0; i < n; i++) g_fill(sx + i * (fw + gap), sy, fw, 10, i < lit - 1 ? C_ACCENT2 : i == lit - 1 ? C_ACCENT : ui_gray(30));
-        b[0] = 0; fmt_int(t, cfg.look_strength); s_cat(b, t); s_cat(b, tr("%  ·  LUT ")); s_cat(b, tr(cfg.lut ? "On" : "Off"));
+        b[0] = 0; fmt_int(t, cfg.look_strength); s_cat_n(b, sizeof b, t); s_cat_n(b, sizeof b, tr("%  ·  LUT ")); s_cat_n(b, sizeof b, tr(cfg.lut ? "On" : "Off"));
         g_textb_c(&F_SM, cx, sy + 30, b, C_TEXT2, 0);
     }
     if (focus_card) g_rframe(HC_X - 3, HC_Y - 3, HC_W + 6, ch + 3, 20, 2, C_ACCENT);
@@ -1065,14 +1069,14 @@ static void lrow(int i, int y, int sel)
         g_ring((rx - 12) * 256, cy * 256, 12 * 256, 2 * 256, cfg.lut ? ui_gray(90) : C_ACCENT); if (!cfg.lut) g_disc((rx - 12) * 256, cy * 256, 6 * 256, C_ACCENT); break;
     case LR_STRENGTH: {
         g_textb(&F_ROW, lx, cy + 8, "Opacity", lc, 0);
-        fmt_int(c, ui_lut_strength); s_cat(c, "%"); int w = value_pill(rx, cy, c, sel);
+        fmt_int(c, ui_lut_strength); s_cat_n(c, sizeof c, "%"); int w = value_pill(rx, cy, c, sel);
         ui_slider(rx - w - 14 - 120, 120, cy, ui_lut_strength * 4096 / 100, 0, 10, sel); break; }
-    case LR_MODE: { const item *it = lut_mode_item; value_text(it, b); int w = g_textb_w(&F_MDB, b, 0);
+    case LR_MODE: { const item *it = lut_mode_item; value_text(it, b, (int)sizeof b); int w = g_textb_w(&F_MDB, b, 0);
         label_fit(lx, cy + 8, it->label, lc, rx - w - 50 - lx);
         g_textb_r(&F_MDB, rx - 20, cy + 7, b, sel ? C_ACCENT : C_TEXT2, 0); chev(rx - 4, cy, sel ? C_ACCENT : C_TEXT3); break; }
     case LR_LUT: { int k = lr_val[i], on = cfg.lut == k + 1;
         label_fit(lx, cy - 2, lut_name[k], on ? C_ACCENT : lc, rx - (on ? 80 : 20) - lx);
-        upper(b, lut_src(k), sizeof b); s_cat(b, feat_lut_base(k) ? "  ·  V-LOG" : "  ·  709"); g_textb(&F_XS, lx, cy + 22, b, C_TEXT3, 24);
+        upper(b, lut_src(k), sizeof b); s_cat_n(b, sizeof b, feat_lut_base(k) ? "  ·  V-LOG" : "  ·  709"); g_textb(&F_XS, lx, cy + 22, b, C_TEXT3, 24);
         if (on) { g_rrect(rx - 56, cy - 15, 56, 30, 15, C_ACCENT); g_textb_c(&F_XS, rx - 28, cy + 5, "ON", ui_gray(14), 24); } break; }
     }
 }
@@ -1095,7 +1099,7 @@ static void preview_lut(void)
                   : k == LR_MODE ? (lut_mode_item->help ? lut_mode_item->help : "") : "Tap to load it into the camera's 9x9x9 colour table, tap again to switch it off";
     int lines = (PV_Y + PV_H - 40 - (wy + 44)) / 21; if (lines > 0) ui_wrap(&F_SM, h, PV_X + 14, wy + 50, PV_W - 28, 21, C_TEXT2, 1, lines > 5 ? 5 : lines);
     if (lp_want != lp_idx) g_textb_c(&F_XS, cx, PV_Y + PV_H - 14, "READING THE CARD…", C_TEXT3, 32);
-    else { b[0] = 0; s_cat(b, tr("OPACITY ")); char t[8]; fmt_int(t, ui_lut_strength); s_cat(b, t); s_cat(b, "%"); g_textb_c(&F_XS, cx, PV_Y + PV_H - 14, lp_ok ? b : "LUT PREVIEW", C_TEXT3, 40); }
+    else { b[0] = 0; s_cat_n(b, sizeof b, tr("OPACITY ")); char t[8]; fmt_int(t, ui_lut_strength); s_cat_n(b, sizeof b, t); s_cat_n(b, sizeof b, "%"); g_textb_c(&F_XS, cx, PV_Y + PV_H - 14, lp_ok ? b : "LUT PREVIEW", C_TEXT3, 40); }
 }
 static void draw_lut(void)
 {
@@ -1105,7 +1109,7 @@ static void draw_lut(void)
     draw_list_rows(lrow, lut_scrub);
     int k = L.n ? lr_kind[L.sel] : 0;
     if (!touch_mode) { hint h[] = { { "^v", "Select", K_DOWN }, { "<>", k == LR_LUT ? "Pack" : "Change", K_RIGHT }, { "SET", k == LR_LUT && cfg.lut == lr_val[L.sel] + 1 ? "Off" : "Apply", K_MENU }, { "Fn2", "Back", K_FN2 }, { "DISP", "Peek", K_DISP } }; ui_hints(h, 5); }
-    if (tc.down && tc.mode == M_SCRUB) { char c[12]; fmt_int(c, ui_lut_strength); s_cat(c, "%"); ui_bubble(clampi(tc.x, 60, PV_X - 60), row_y(tc.id & 0xfff) + 4, c); }
+    if (tc.down && tc.mode == M_SCRUB) { char c[12]; fmt_int(c, ui_lut_strength); s_cat_n(c, sizeof c, "%"); ui_bubble(clampi(tc.x, 60, PV_X - 60), row_y(tc.id & 0xfff) + 4, c); }
 }
 /* ---------------------------------------------------------------- film shelf (fos_shelf.c) */
 static const char *film_desc(int f) { if (f <= 0) return "No film: the camera's own Photo Style"; const filmspec *s = can_spec(f); return s->desc[0] ? s->desc : look_get(f)->desc; }
@@ -1181,7 +1185,8 @@ static void draw_loading(void)
     if (ta > 0) { int a = ta * 255 >> 12, f = cfg.look; char b[64];
         g_textb_c(&F_XS, 360, BRAND_Y + 8, "FILM LOADED", ALPHA(C_ACCENT, a), 64);
         g_textb_c(&F_XL, 360, NAME_Y + 8 - (4096 - ta) * 12 / 4096, "Loaded", ALPHA(C_TEXT, a), 0);
-        b[0] = 0; s_cat(b, film_name(f)); s_cat(b, "  ·  "); s_cat(b, look_get(f)->name);
+        b[0] = 0; s_cat_n(b, sizeof b, film_name(f));
+        if (f > 0 && f <= look_count()) { s_cat_n(b, sizeof b, "  ·  "); s_cat_n(b, sizeof b, look_get(f)->name); }
         g_textb_cfit(&F_SM, 360, DESC_Y + 8, b, ALPHA(C_TEXT2, a), 0, 680); }
 }
 static void draw_shelf(void)
@@ -1232,7 +1237,7 @@ static void draw_detail(void)
     detail_curve(CARD_X + 24, CARD_Y + 296, CARD_W - 48, 64);
     upper(b, film_brand(f), sizeof b); g_textb(&F_XS, x, 92, b, C_ACCENT, 64);
     g_textb_fit(&F_LG, x, 128, film_name(f), C_TEXT, 0, 360);
-    b[0] = 0; s_cat(b, s->process); s_cat(b, tr("  ·  ISO ")); fmt_int(t, s->iso); s_cat(b, t); s_cat(b, "  ·  "); s_cat(b, f > n_looks ? "Card" : s->kind);
+    b[0] = 0; s_cat_n(b, sizeof b, s->process); s_cat_n(b, sizeof b, tr("  ·  ISO ")); fmt_int(t, s->iso); s_cat_n(b, sizeof b, t); s_cat_n(b, sizeof b, "  ·  "); s_cat_n(b, sizeof b, f > n_looks ? "Card" : s->kind);
     g_textb_fit(&F_SM, x, 154, b, C_TEXT2, 0, 360);
     ui_wrap(&F_SM, film_desc(f), x, 178, 360, 20, C_TEXT3, 0, 2);
     g_textb(&F_XS, x, 228, "CHARACTER", C_TEXT3, 48); g_fill(x, 236, 340, 1, C_LINE);
@@ -1249,8 +1254,8 @@ static void draw_detail(void)
       ui_button(x, 354, 170, 56, loaded ? "Unload" : (f ? "Load film" : "Use camera"), 1, kf && !dt_focus, pid == HT(T_DTBTN, 0));
       ui_button(x + 186, 354, 170, 56, "Fine-tune", 0, kf && dt_focus, pid == HT(T_DTBTN, 1));
       ui_hit(x - 6, 340, 182, 84, HT(T_DTBTN, 0), 0); ui_hit(x + 186 - 6, 340, SCR_W - (x + 180), 84, HT(T_DTBTN, 1), 0); }
-    b[0] = 0; if (f > 0 && lutf) { s_cat(b, "3D LUT \""); s_cat(b, feat_film_var_name(f, dt_var(f))); s_cat(b, "\""); if (feat_film_nvar(f)) { s_cat(b, "  ·  "); fmt_int(t, feat_film_nvar(f)); s_cat(b, t); s_cat(b, tr(" variants in Fine-tune")); } }
-    else if (f > 0) { s_cat(b, "NOVA look \""); s_cat(b, look_get(f)->name); s_cat(b, "\"  ·  ‹ › previous / next film"); } else s_cat(b, tr("No film: whatever Photo Style the camera is set to"));
+    b[0] = 0; if (f > 0 && lutf) { s_cat_n(b, sizeof b, "3D LUT \""); s_cat_n(b, sizeof b, feat_film_var_name(f, dt_var(f))); s_cat_n(b, sizeof b, "\""); if (feat_film_nvar(f)) { s_cat_n(b, sizeof b, "  ·  "); fmt_int(t, feat_film_nvar(f)); s_cat_n(b, sizeof b, t); s_cat_n(b, sizeof b, tr(" variants in Fine-tune")); } }
+    else if (f > 0) { s_cat_n(b, sizeof b, "NOVA look \""); s_cat_n(b, sizeof b, look_get(f)->name); s_cat_n(b, sizeof b, "\"  ·  ‹ › previous / next film"); } else s_cat_n(b, sizeof b, tr("No film: whatever Photo Style the camera is set to"));
     g_textb_fit(&F_SM, x, HINTS_Y - 12, b, C_TEXT3, 0, SCR_W - x - 20);
     if (!touch_mode) { hint h[] = { { "<>", "Film", K_RIGHT }, { "^v", "Button", K_DOWN }, { "SET", dt_focus ? "Fine-tune" : loaded ? "Unload" : "Load", K_MENU }, { "Fn2", "Back", K_FN2 } }; ui_hints(h, 4); }
 }
@@ -1267,10 +1272,10 @@ static void draw_app(void)
 static void draw_peek(void)
 {
     int y = SCR_H - 92, x0 = 16, w = SCR_W - 32, h = 80, s = stk[sp].scr, pid = pressed_id(); char lab[64], val[64]; lab[0] = val[0] = 0;
-    if (s == SC_SHELF) { int f = sh_n ? sh_list[sh_target] : 0; s_cat(lab, film_brand(f)); s_cat(val, film_name(f)); }
-    else if (s == SC_LUT) { int k = L.n && lr_kind[L.sel] == LR_LUT ? lr_val[L.sel] : -1; s_cat(lab, "LIVE LUT"); s_cat(val, k >= 0 ? lut_name[k] : "Off"); }
-    else if (s == SC_PAGE && L.n) { upper(lab, vr[L.sel].it->label, sizeof lab); value_text(vr[L.sel].it, val); }
-    else { s_cat(lab, "NOVA"); s_cat(val, cfg.look ? film_name(cfg.look) : "Camera style"); }
+    if (s == SC_SHELF) { int f = sh_n ? sh_list[sh_target] : 0; s_cat_n(lab, sizeof lab, film_brand(f)); s_cat_n(val, sizeof val, film_name(f)); }
+    else if (s == SC_LUT) { int k = L.n && lr_kind[L.sel] == LR_LUT ? lr_val[L.sel] : -1; s_cat_n(lab, sizeof lab, "LIVE LUT"); s_cat_n(val, sizeof val, k >= 0 ? lut_name[k] : "Off"); }
+    else if (s == SC_PAGE && L.n) { upper(lab, vr[L.sel].it->label, sizeof lab); value_text(vr[L.sel].it, val, (int)sizeof val); }
+    else { s_cat_n(lab, sizeof lab, "NOVA"); s_cat_n(val, sizeof val, cfg.look ? film_name(cfg.look) : "Camera style"); }
     int steps = s == SC_SHELF || s == SC_LUT || s == SC_PAGE;
     ui_hit(0, 0, SCR_W, SCR_H, HT(T_PEEK, 2), HK_MODAL | HK_NOPRESS);
     g_rrect(x0, y, w, h, 22, ALPHA(ui_gray(48), 236)); g_rrect(x0 + 1, y + 1, w - 2, h - 2, 21, ui_gray(20));
@@ -1327,20 +1332,20 @@ static void draw_sheets(void)
                 if (k < n - 1) g_fill(88, yy + OPT_H, SCR_W - 120, 1, C_SEP); }
             g_noclip();
             ui_scrollbar(SCR_W - 20, top + 6, vis - 12, sc, vis, n * OPT_H, sh_fling != 0 || (tc.down && tc.mode == M_SHEET));
-            if (n > 5) { char b[16], t[8]; b[0] = 0; fmt_int(t, pick_sel + 1); s_cat(b, t); s_cat(b, " / "); fmt_int(t, n); s_cat(b, t); g_textb_r(&F_SM, SCR_W - 190, y + 50, b, C_TEXT3, 0); }
+            if (n > 5) { char b[16], t[8]; b[0] = 0; fmt_int(t, pick_sel + 1); s_cat_n(b, sizeof b, t); s_cat_n(b, sizeof b, " / "); fmt_int(t, n); s_cat_n(b, sizeof b, t); g_textb_r(&F_SM, SCR_W - 190, y + 50, b, C_TEXT3, 0); }
         }
         if (pend) { int by = y + h - 84; g_fill(24, by - 6, SCR_W - 48, 1, C_SEP);
             ui_button(24, by + 8, 320, 60, "Cancel", 0, 0, pid == HT(T_CANCEL, 0)); ui_hit(16, by, 336, 84, HT(T_CANCEL, 0), 0);
             ui_button(SCR_W - 344, by + 8, 320, 60, "Apply", 1, kf, pid == HT(T_OK, 0)); ui_hit(SCR_W - 352, by, 336, 84, HT(T_OK, 0), 0); }
     } else if (confirm) {
-        char t[64]; t[0] = 0; s_cat(t, tr(confirm->label)); s_cat(t, "?");
+        char t[64]; t[0] = 0; s_cat_n(t, sizeof t, tr(confirm->label)); s_cat_n(t, sizeof t, "?");
         sheet_frame(y, h, t, 0);
         ui_wrap(&F_MD, confirm->help ? confirm->help : "This cannot be undone.", 32, y + 86, SCR_W - 64, 26, C_TEXT2, 0, 2);
         int by = y + h - 92;
         ui_button(24, by + 12, 320, 64, "Cancel", 0, kf && !conf_focus, pid == HT(T_CANCEL, 0)); ui_hit(16, by, 336, 92, HT(T_CANCEL, 0), 0);
         ui_button(SCR_W - 344, by + 12, 320, 64, "Yes, go ahead", 1, kf && conf_focus, pid == HT(T_OK, 0)); ui_hit(SCR_W - 352, by, 336, 92, HT(T_OK, 0), 0);
     } else if (adj) {
-        const item *it = adj; char b[40], r[40], t[12]; value_text(it, b);
+        const item *it = adj; char b[40], r[40], t[12]; value_text(it, b, (int)sizeof b);
         sheet_frame(y, h, it->label, 1);
         g_textb_c(&F_XL, 360, y + 128, b, C_ACCENT, 0);
         int cy = y + 178, v = it->val ? *it->val : 0, rr = it->max - it->min > 0 ? it->max - it->min : 1, k = clampi(rr < 500000 ? (v - it->min) * 4096 / rr : (v - it->min) / (rr >> 12), 0, 4096);
@@ -1349,8 +1354,8 @@ static void draw_sheets(void)
         ui_stepbtn(SCR_W - 76, cy, 1, pid == HT(T_PLUS, 0), v < it->max); ui_hit(SCR_W - 144, cy - 50, 136, 100, HT(T_PLUS, 0), HK_REPEAT);
         ui_slider_big(ADJ_TRACK_X, ADJ_TRACK_W, cy, k, zero, ticks <= 20 ? ticks : 0, tc.down && tc.mode == M_SLIDER);
         ui_hit(ADJ_TRACK_X - 12, cy - 44, ADJ_TRACK_W + 24, 88, HT(T_SLIDE, 0), HK_SLIDER | HK_NOPRESS);
-        r[0] = 0; fmt_int(t, it->min); s_cat(r, t); if (it->unit) s_cat(r, it->unit); g_textb(&F_SM, ADJ_TRACK_X, cy + 46, r, C_TEXT3, 0);
-        r[0] = 0; fmt_int(t, it->max); s_cat(r, t); if (it->unit) s_cat(r, it->unit); g_textb_r(&F_SM, ADJ_TRACK_X + ADJ_TRACK_W, cy + 46, r, C_TEXT3, 0);
+        r[0] = 0; fmt_int(t, it->min); s_cat_n(r, sizeof r, t); if (it->unit) s_cat_n(r, sizeof r, it->unit); g_textb(&F_SM, ADJ_TRACK_X, cy + 46, r, C_TEXT3, 0);
+        r[0] = 0; fmt_int(t, it->max); s_cat_n(r, sizeof r, t); if (it->unit) s_cat_n(r, sizeof r, it->unit); g_textb_r(&F_SM, ADJ_TRACK_X + ADJ_TRACK_W, cy + 46, r, C_TEXT3, 0);
         if (!touch_mode) g_textb_c(&F_XS, 360, cy + 46, "<  >  STEP   ·   SET  DONE", C_TEXT3, 24);
     }
 }

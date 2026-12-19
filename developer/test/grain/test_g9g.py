@@ -204,4 +204,6 @@ def photos():
         Image.fromarray(img).save(MOD + '/out/grain_compare.png'); print('   saved out/grain_compare.png (columns: original | G9 reference | streaming | diff x32 around grey)')
 
 G9G_MAXW = 4800
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    main()
+    sys.exit(0 if res and all(res) else 1)

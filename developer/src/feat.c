@@ -113,30 +113,30 @@ static void companion_lut(void);
 #include "vlogluts.h"
 static int lut_vbase(void);               /* 1 = the active Live LUT has the V-Log L base (Real Time LUT model) */
 #define LOOK_STYLES 7                                    /* Standard .. Portrait (Custom resolves to one of them) */
-static void family_edit_all(int nfam, void (*fn)(u32 base, void *ctx), void *ctx) { for (int f = 0; f < nfam; f++) fn(FW_FAMILY_TABLE + (u32)f * FW_FAMILY_SIZE, ctx); }
-static void fam_from_look(u32 base, void *ctx)
+static void family_edit_all(int nfam, void (*fn)(int f, u32 base, void *ctx), void *ctx) { for (int f = 0; f < nfam; f++) fn(f, FW_FAMILY_TABLE + (u32)f * FW_FAMILY_SIZE, ctx); }
+static void fam_from_look(int f, u32 base, void *ctx)
 {
-    const look *L = (const look *)ctx; int idx = cfg.look;
-    if (L->family_src >= 0 && L->family_src < PS_FAMILIES) { const u8 *src = pstyle_rom_family(L->family_src); for (int i = 0; i < FW_FAMILY_SIZE; i++) p_poke8(base + i, src[i]); }
+    (void)base; const look *L = (const look *)ctx; int idx = cfg.look;
+    if (L->family_src >= 0 && L->family_src < PS_FAMILIES) pstyle_family_copy_rom(f, L->family_src);
     else if (idx > n_looks) { const u8 *src = pstyle_rom_family(0); int s = user_sat[idx - 1 - n_looks];
-        for (int i = 0; i < FW_FAMILY_SIZE; i++) p_poke8(base + i, src[i]);
+        pstyle_family_copy_rom(f, 0);
         if (s < 0) s = 0; else if (s > 300) s = 300;
-        for (int i = 0; i < 8; i++) { u32 a2 = base + 0x10 + 2 * i; int v = (src[0x10 + 2 * i] | src[0x11 + 2 * i] << 8) * s / 100; if (v < 0) v = 0; else if (v > 255) v = 255; p_poke16(a2, (u16)v); } }
-    else if (L->has_fam) { const u8 *src = pstyle_rom_family(0); for (int i = 0; i < FW_FAMILY_SIZE; i++) p_poke8(base + i, src[i]);
-        for (int i = 0; i < 16; i++) p_poke8(base + 0x10 + i, L->fam[i]); for (int i = 0; i < 128; i++) p_poke8(base + 0x40 + i, L->fam[16 + i]); }
+        for (int i = 0; i < 8; i++) { int v = (src[0x10 + 2 * i] | src[0x11 + 2 * i] << 8) * s / 100; if (v < 0) v = 0; else if (v > 255) v = 255; pstyle_family_set16(f, 0x10u + 2u * (u32)i, (u16)v); } }
+    else if (L->has_fam) { pstyle_family_copy_rom(f, 0);
+        for (int i = 0; i < 16; i++) pstyle_family_set8(f, 0x10u + (u32)i, L->fam[i]); for (int i = 0; i < 128; i++) pstyle_family_set8(f, 0x40u + (u32)i, L->fam[16 + i]); }
 }
-static void fam_sat(u32 base, void *ctx)
+static void fam_sat(int f, u32 base, void *ctx)
 {
-    (void)ctx; for (int i = 0; i < 8; i++) { u32 a2 = base + 0x10 + 2 * i; int v = p_peek16(a2) * (100 + cfg.look_sat) / 100; if (v > 255) v = 255; p_poke16(a2, (u16)v); }
+    (void)ctx; for (int i = 0; i < 8; i++) { int v = p_peek16(base + 0x10u + 2u * (u32)i) * (100 + cfg.look_sat) / 100; if (v > 255) v = 255; pstyle_family_set16(f, 0x10u + 2u * (u32)i, (u16)v); }
 }
-static void fam_mixer(u32 base, void *ctx)
+static void fam_mixer(int f, u32 base, void *ctx)
 {
     static const signed char BAND[16] = {5, 6, 7, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 5};   /* sector -> band */
     const int *ms = &cfg.cm_s0, *mh = &cfg.cm_h0; (void)ctx;
     for (int i = 0; i < 16; i++) { int b = BAND[i];
         for (int k = 0; k < 2; k++) {
-            for (int t = 0; t < 2; t++) { u32 a2 = base + (t ? 0x60 : 0x40) + 2 * i + k; int v = p_peek8(a2) * (100 + ms[b]) / 100; if (v > 255) v = 255; if (v < 0) v = 0; p_poke8(a2, (u8)v); }
-            for (int t = 0; t < 2; t++) { u32 a2 = base + (t ? 0xa0 : 0x80) + 2 * i + k; int v = (signed char)p_peek8(a2) + mh[b]; if (v > 127) v = 127; if (v < -128) v = -128; p_poke8(a2, (u8)v); }
+            for (int t = 0; t < 2; t++) { u32 off = (t ? 0x60u : 0x40u) + 2u * (u32)i + (u32)k; int v = p_peek8(base + off) * (100 + ms[b]) / 100; if (v > 255) v = 255; if (v < 0) v = 0; pstyle_family_set8(f, off, (u8)v); }
+            for (int t = 0; t < 2; t++) { u32 off = (t ? 0xa0u : 0x80u) + 2u * (u32)i + (u32)k; int v = (signed char)p_peek8(base + off) + mh[b]; if (v > 127) v = 127; if (v < -128) v = -128; pstyle_family_set8(f, off, (u8)v); }
         } }
 }
 static void grain_apply(void); static int film_load(int lk, int var);
@@ -407,7 +407,7 @@ static void gate_apply(void)
     static char msg[80];
     int cur = og_state(); if (cur == (cfg.open_gate ? 1 : 0)) return;
     int r = og_set(cfg.open_gate ? 1 : 0);
-    if (r < 0) { msg[0] = 0; char *q = s_cat(msg, tr("Open gate: ")); s_cat(q, ERR[-r <= 11 && ERR[-r][0] ? -r : 1]); cfg.open_gate = cur; set_status(msg); return; }
+    if (r < 0) { msg[0] = 0; s_cat_n(msg, sizeof msg, tr("Open gate: ")); s_cat_n(msg, sizeof msg, ERR[-r <= 11 && ERR[-r][0] ? -r : 1]); cfg.open_gate = cur; set_status(msg); return; }
     extern int og_is24c(void);
     set_status(!cfg.open_gate ? "Open gate off" : og_is24c() ? "Open gate 4:3 24.00p on: re-enter movie mode" : "Open gate 4:3 23.98p on: re-enter movie mode");
 }
@@ -522,6 +522,7 @@ void feat_apply_sscan(void)
     int r = sscan_set((u32)cfg.sscan_hz);
     if (r == -2) { cfg.sscan = 0; set_status("Synchro Scan works in Creative Video mode (M or S): switch the mode dial first"); return; }
     if (r == -3) { cfg.sscan = 0; set_status("Synchro Scan: set the Creative Video exposure mode to S or M"); return; }
+    if (r == -4) { cfg.sscan = 0; set_status("Synchro Scan: firmware hook bytes differ, not applied"); return; }
     if (r < 0) { cfg.sscan = 0; set_status("Synchro Scan: frequency out of range"); return; }
     set_status("Synchro Scan on (Creative Video)");
 }
@@ -545,11 +546,11 @@ void feat_webcam_toggle(void)
 }
 const char *feat_webcam_text(void)
 {
-    static char b[48]; char *p = b; b[0] = 0; int st = ucam_state();
-    if (st == UCAM_ST_RUN) { p = s_cat(p, tr("Running  ")); p += fmt_int(p, (int)ucam_frames()); s_cat(p, tr(" frames")); }
-    else if (st == UCAM_ST_STOPPING) s_cat(p, tr("Stopping"));
-    else if (ucam_last_err()) { p = s_cat(p, tr("Off  (error ")); p += fmt_int(p, ucam_last_err()); s_cat(p, ")"); }
-    else s_cat(p, tr("Off"));
+    static char b[48]; char n[12]; b[0] = 0; int st = ucam_state();
+    if (st == UCAM_ST_RUN) { s_cat_n(b, sizeof b, tr("Running  ")); fmt_int(n, (int)ucam_frames()); s_cat_n(b, sizeof b, n); s_cat_n(b, sizeof b, tr(" frames")); }
+    else if (st == UCAM_ST_STOPPING) s_cat_n(b, sizeof b, tr("Stopping"));
+    else if (ucam_last_err()) { s_cat_n(b, sizeof b, tr("Off  (error ")); fmt_int(n, ucam_last_err()); s_cat_n(b, sizeof b, n); s_cat_n(b, sizeof b, ")"); }
+    else s_cat_n(b, sizeof b, tr("Off"));
     return b;
 }
 int feat_webcam_running(void) { return ucam_state() != UCAM_ST_OFF; }
@@ -1053,20 +1054,25 @@ int feat_boot_chip(int *kind, int *alpha)                  /* 0 = nothing; kind 
 }
 /* chip text: start-up message, then messages while the menu is closed, then the active look */
 int feat_sscan_text(char *b);
-int feat_chip_text(char *b)
+int feat_chip_text(char *b, int cap)
 {
+    if (!b || cap <= 0) return 0;
     u32 now = p_ticks(); b[0] = 0;
     { int k, a; if (feat_boot_chip(&k, &a)) {
-        if (k == 5) { s_cat(b, tr("NOVA")); b[4] = (char)('0' + bc_steps); b[5] = (char)('a' + a); b[6] = 0; return 5; }   /* hidden chars: redraw per step / frame */
-        s_cat(b, tr("NOVA ready"));                        /* the HUD chip slot is 176 px wide: no room for a hint */
+        if (k == 5) {                                      /* hidden chars: control bytes 4..6, redraw per step / frame */
+            if (cap < 8) return 0;
+            b[0] = 'N'; b[1] = 'O'; b[2] = 'V'; b[3] = 'A'; b[4] = (char)('0' + bc_steps); b[5] = (char)('a' + a); b[6] = 0;
+            return 5;
+        }
+        s_cat_n(b, cap, tr("NOVA ready"));                  /* the HUD chip slot is 176 px wide: no room for a hint */
         return 6 | (a << 8); } }
-    if (note_until && (int)(now - note_until) < 0) { s_cat(b, note_txt); return 3; }
+    if (note_until && (int)(now - note_until) < 0) { s_cat_n(b, cap, note_txt); return 3; }
     note_until = 0;
-    if (cfg.hud && cfg.sscan) { feat_sscan_text(b); if (cfg.look) { s_cat(b, "  ·  "); s_cat(b, look_get(cfg.look)->name); } return 1; }   /* Synchro Scan first: the camera shows the standard Tv */
+    if (cfg.hud && cfg.sscan) { if (cap < 16) return 0; feat_sscan_text(b); if (cfg.look) { s_cat_n(b, cap, "  ·  "); s_cat_n(b, cap, look_get(cfg.look)->name); } return 1; }   /* Synchro Scan first: the camera shows the standard Tv */
     if (cfg.hud && (cfg.look || (cfg.lut > 0 && cfg.lut <= n_luts) || tone_active() || cfg.rec_limit_off)) {
-        s_cat(b, cfg.look ? look_get(cfg.look)->name : (tone_active() ? "Tone" : "")); if (cfg.look && tone_active()) s_cat(b, tr(" +tone"));
-        if (cfg.lut > 0 && cfg.lut <= n_luts) { if (b[0]) s_cat(b, "  ·  "); s_cat(b, tr("LUT ")); s_cat(b, lut_name[cfg.lut - 1]); }
-        if (cfg.rec_limit_off) s_cat(b, b[0] ? "  ·  no limit" : "No limit");
+        s_cat_n(b, cap, cfg.look ? look_get(cfg.look)->name : (tone_active() ? "Tone" : "")); if (cfg.look && tone_active()) s_cat_n(b, cap, tr(" +tone"));
+        if (cfg.lut > 0 && cfg.lut <= n_luts) { if (b[0]) s_cat_n(b, cap, "  ·  "); s_cat_n(b, cap, tr("LUT ")); s_cat_n(b, cap, lut_name[cfg.lut - 1]); }
+        if (cfg.rec_limit_off) s_cat_n(b, cap, b[0] ? "  ·  no limit" : "No limit");
         return 1;
     }
     return 0;
@@ -1409,8 +1415,8 @@ void feat_tick(u32 now, int open)
           br_rec_was = rec; }
         { u32 tf = p_ticks(); int fx = c24_fix_poll(open); step_max(5, tf);                      /* [video-fix 7] make our 24.00p file playable in camera */
           if (fx) { extern char c24_fix_path[], c24_fixed[]; const char *pp = fx > 0 ? c24_fixed : c24_fix_path; static char m[80]; m[0] = 0;
-                    char *q = s_cat(m, fx > 0 ? "24.00p file marked playable: " : "24.00p playback mark FAILED: ");
-                    s_cat(q, pp + (pp[0] ? 8 : 0)); set_status(m); menu_toast(feat_status(), 4000); } }
+                    s_cat_n(m, sizeof m, fx > 0 ? "24.00p file marked playable: " : "24.00p playback mark FAILED: ");
+                    s_cat_n(m, sizeof m, pp + (pp[0] ? 8 : 0)); set_status(m); menu_toast(feat_status(), 4000); } }
         { extern int og_fh_poll(void); if (og_fh_poll()) { cfg.open_gate = 0; set_status("Open gate off: 4K Photo selected (shares the sensor window)"); menu_toast(feat_status(), 2500); } }
         sscan_poll(); ecm_poll(); }
 }

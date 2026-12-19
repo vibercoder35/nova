@@ -30,3 +30,4 @@ for name, txt in CUBES.items():
         good = d.max() <= 1 and (d > 0).mean() < 0.02
         print('%s %-11s lift=%d: %4d of 2187 bytes differ, max %d LSB' % ('PASS' if good else 'FAIL', name, lift, (d > 0).sum(), d.max())); ok &= good
 print('ALL PASS' if ok else 'SOME FAILED')
+sys.exit(0 if ok else 1)

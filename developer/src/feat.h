@@ -39,7 +39,7 @@ void feat_apply_look(void);          /* installs tone record(s) and colour for c
 void feat_apply_rec_limit(void);
 void feat_tick(u32 now_ms, int menu_open);         /* periodic work */
 /* HUD elements (ovl.c places them; each draws into its own sprite, local coordinates) */
-int  feat_chip_text(char *b);         /* 0 = nothing to show, 1 look status, 2 start-up message, 3 note */
+int  feat_chip_text(char *b, int cap); /* 0 = nothing to show, 1 look status, 2 start-up message, 3 note */
 void feat_draw_chip(int w, int h, const char *text, int kind);
 u32  feat_guide_colour(void); int feat_guide_lines(int x0, int y0, int x1, int y1, int *a, int *b);
 void feat_note(const char *msg, u32 ms);      /* a message while the menu is closed (shown in the chip) */

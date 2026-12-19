@@ -73,6 +73,27 @@ GX3_TAB = bytes(min(63, max(0, v + (6 if i % 3 == 2 else 0))) for i, v in enumer
 files['a:\\LUT01.GX3'] = b'GX3L\x01\x00CARDTEST\0\0' + GX3_TAB
 DIR = [('WARM.CUB', 0x20), ('OLD', 0x10), ('NEG.CUB', 0x20)]      # \LUTS: two .CUB files and a sub-directory
 fsmode = ['two']; fobj = {}; log = []
+FINDRET = 0x300b0000; FINDBUF = 0x300b1000; FIND = {}
+def _find_entries(pat):
+    p = pat.replace('/', '\\')
+    if '\\LUTS\\' not in p.upper(): return []
+    base = p.rsplit('\\', 1)[-1].upper(); out = []
+    for name, attr in DIR:
+        if base in ('*', '*.*'): hit = True
+        elif base.startswith('*.'): hit = name.upper().endswith(base[1:])
+        else: hit = name.upper() == base
+        if hit: out.append((name, attr))
+    return out
+def _find_start_cb():
+    name, attr = FIND['entries'][FIND['idx']]
+    e = bytearray(0x80); nb = name.encode(); e[:len(nb)] = nb; e[0x58] = attr
+    mu.mem_write(FINDBUF, bytes(e))
+    mu.reg_write(UC_ARM_REG_R0, FINDBUF); mu.reg_write(UC_ARM_REG_R1, FIND['user'])
+    mu.reg_write(UC_ARM_REG_LR, FINDRET | 1); mu.reg_write(UC_ARM_REG_PC, FIND['cb'] & ~1)
+def _find_ret():
+    FIND['ret'] = R(UC_ARM_REG_R0); FIND['idx'] += 1
+    if FIND['ret'] != 0 and FIND['idx'] < len(FIND['entries']): return _find_start_cb()
+    mu.reg_write(UC_ARM_REG_LR, FIND['lr']); ret(0)
 def ret(v=0): mu.reg_write(UC_ARM_REG_R0, v & 0xffffffff); mu.reg_write(UC_ARM_REG_PC, R(UC_ARM_REG_LR))
 def h_open():
     p = cstr(R(UC_ARM_REG_R1)); mode = R(UC_ARM_REG_R2)
@@ -90,18 +111,35 @@ fs_calls = []
 def h_getvol(): w32(R(UC_ARM_REG_R1), 0x30090000); fs_calls.append('vol'); ret(0)
 def h_find():                                     # fs_find(vol, spec, &h, array, &found, limit, &h2): fs-directory.md §2
     spec, ph, arr, sp = R(UC_ARM_REG_R1), R(UC_ARM_REG_R2), R(UC_ARM_REG_R3), R(UC_ARM_REG_SP)
-    pfound, ph2 = u32(sp), u32(sp + 8); fs_calls.append('find ' + cstr(u32(spec)))
+    pat = cstr(u32(spec)); pfound, ph2 = u32(sp), u32(sp + 8); fs_calls.append('find ' + pat)
     w32(ph, 7); w32(ph2, 9)
-    if fsmode[0] == 'none': w32(pfound, 0); return ret(0xa508)
-    mx = u16(spec + 6); n = min(mx, len(DIR))
+    mode = fsmode[0]
+    if mode in ('none', 'cam_array_nomatch'): w32(pfound, 0); return ret(0xa508)
+    cb, user, mx = u32(spec + 12), spec + 16, u16(spec + 6)
+    entries = _find_entries(pat)
+    if mode == 'cam_callback_nomatch' and cb: w32(pfound, 0); return ret(0xa508)
+    if cb and arr == 0:                            # callback mode: call cb(entry, &spec->user) for each match
+        if not entries: w32(pfound, 0); return ret(0xa508)
+        w32(pfound, len(entries))
+        FIND.clear(); FIND.update(cb=cb, user=user, entries=entries, idx=0, lr=R(UC_ARM_REG_LR), ret=0)
+        return _find_start_cb()
+    n = min(mx, len(entries))                      # array mode: write min(max, matches) entries
     for i in range(n):
-        e = bytearray(0x80); nm = DIR[i][0].encode(); e[:len(nm)] = nm; e[0x58] = DIR[i][1]; mu.mem_write(arr + i * 0x80, bytes(e))
-    w32(pfound, n); ret(0)
+        name, attr = entries[i]
+        e = bytearray(0x80); nm = name.encode(); e[:len(nm)] = nm; e[0x58] = attr; mu.mem_write(arr + i * 0x80, bytes(e))
+    w32(pfound, n); ret(0 if n else 0xa508)
 def h_findclose(): fs_calls.append('close %d %d' % (R(UC_ARM_REG_R0), R(UC_ARM_REG_R1))); ret(0)
 seeks = []
 def h_seek():                                      # s64 fs_seek(f, unused, s64 off (r2:r3), whence on the stack)
-    f = fobj[R(UC_ARM_REG_R0)]; off = R(UC_ARM_REG_R2) | (R(UC_ARM_REG_R3) << 32); wh = u32(R(UC_ARM_REG_SP)); seeks.append((f[0], off, wh))
-    if wh == 0 and off <= len(files[f[0]]): f[1] = off; mu.reg_write(UC_ARM_REG_R1, 0); return ret(off)
+    f = fobj[R(UC_ARM_REG_R0)]; raw = R(UC_ARM_REG_R2) | (R(UC_ARM_REG_R3) << 32)
+    off = raw - (1 << 64) if raw >= 1 << 63 else raw; wh = u32(R(UC_ARM_REG_SP)); seeks.append((f[0], off, wh))
+    size = len(files[f[0]])
+    if wh == 0: pos = off
+    elif wh == 1: pos = f[1] + off
+    elif wh == 2: pos = size + off
+    else: pos = None
+    if pos is not None and 0 <= pos <= size:
+        f[1] = pos; mu.reg_write(UC_ARM_REG_R1, (pos >> 32) & 0xffffffff); return ret(pos & 0xffffffff)
     mu.reg_write(UC_ARM_REG_R1, 0xffffffff); ret(0x8000000d)
 # firmware variable pool 3 (build 2 lease of the canister label slots): ref_mpl / pget_mpl / rel_mpl
 POOL3 = {'free': 0x47d50, 'base': 0x02e2c000, 'out': {}, 'log': []}
@@ -171,7 +209,7 @@ def h_bufidx(): ret(1 if u16(SURF + 0xe) == 0 else 0)
 HOOKS = {0x31ccc: lambda: ret(0), 0x31d60: lambda: ret(0), 0x31777c: h_open, 0x317888: h_read, 0x3178c6: h_write, 0x31787a: lambda: ret(0),
          0x325e8: lambda: ret(ticks[0]), 0x2e53c: h_dly, 0x2cc70: h_acre, 0x43413c: lambda: ret(0), 0x434250: lambda: ret(0), 0x434028: lambda: ret(0),
          0x164f82: h_scan, 0x2b903e: lambda: ret(0xfffffffe), 0x369ff6: h_ec, 0x2676d8: lambda: (log.append('lens drive step'), ret(0)),
-         0x315d90: lambda: (log.append('zebra'), ret(0)), 0x2baf3a: h_getvol, 0x2baaea: h_find, 0x2bac64: h_findclose,
+         0x315d90: lambda: (log.append('zebra'), ret(0)), 0x2baf3a: h_getvol, 0x2baaea: h_find, 0x2bac64: h_findclose, FINDRET: _find_ret,
          0x98cc56: h_swap, 0x963f1c: h_bufidx, 0x98b31e: lambda: ret(1), 0x96402c: lambda: ret(0), 0xd01d0: lambda: ret(0), 0xd0516: lambda: ret(0),
          0xd027a: lambda: ret(0), 0x29744: lambda: ret(0), 0x3700f6: lambda: ret(touch_new[0]),
          0x317902: h_seek, 0x2da8a6: h_remove, 0x243c2e: lambda: (LED.append((R(UC_ARM_REG_R0), R(UC_ARM_REG_R1), ticks[0])), ret(0)), 0x33c68: h_ref_mpl, 0x2ea1c: h_pget_mpl, 0x2f244: h_rel_mpl}
@@ -1065,3 +1103,4 @@ if __name__ == '__main__':
     print('stats', hstats(), 'disp', dstats())
     print('%d passed, %d failed' % tuple(npass))
     print('ALL PASS' if ok else 'SOME FAILED')
+    sys.exit(0 if ok else 1)

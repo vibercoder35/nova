@@ -364,5 +364,6 @@ if IMPL == 'new':
     a = T('t_disp_stats'); w = struct.unpack('<%dI' % 51, mu.mem_read(a, 51 * 4))
     print('disp_stats of the last trial: owns %d releases %d timeouts %d dead %d calls %s suppressed %s real %s vis masked %d violations %d' % (w[5], w[6], w[7], w[8], w[12:19], w[19:26], w[26:33], w[35], w[46]))
 if AGG: print('disp counters summed over all trials:', AGG)
-print('RESULT', 'PASS' if fails == 0 and AGG.get('violations', 0) == 0 else 'FAIL')
-sys.exit(0 if fails == 0 else 1)
+ok = fails == 0 and AGG.get('violations', 0) == 0
+print('RESULT', 'PASS' if ok else 'FAIL')
+sys.exit(0 if ok else 1)

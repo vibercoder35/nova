@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import time
 from pathlib import Path
@@ -89,6 +90,7 @@ class Flow:
         self.loader_repair = False         # the camera's SD loader test has not passed yet: repair the card, test again
         self.result_line = ""
         self.pending_key_problem = None
+        self._official_paths: dict[str, Path] = {}
 
     # ------------------------------------------------------------ prompt helpers (automatic in dry-run)
     def _pause(self, msg: str) -> str:
@@ -144,7 +146,7 @@ class Flow:
         if self.progress is not None:
             try:
                 self.progress.save(self.serial, step, done=done)
-            except OSError:
+            except (OSError, TypeError, ValueError):
                 pass
 
     # ------------------------------------------------------------ check
@@ -255,7 +257,8 @@ class Flow:
                     bad = True
             if bad:
                 self.build_missing(prof, name)
-            verify_package(self.t, prof, name)
+            if not self.dry_run or not bad:      # dry-run does not create the rebuilt package file
+                verify_package(self.t, prof, name)
         cardmod.test_payload(prof)
         problems = []
         try:
@@ -276,11 +279,12 @@ class Flow:
                 return                          # already there and valid: nothing to do
             except InstallerError as e:
                 self.ui.say(f"The existing firmware file {out.name} failed its check ({e}); building it again.")
-                try:
-                    out.unlink()
-                except OSError as err:
-                    raise InstallerError(f"The damaged firmware file {out.name} cannot be removed ({err}). Fix: "
-                                         "delete it by hand, then run the installer again.", EXIT_WRITE) from None
+                if not self.dry_run:
+                    try:
+                        out.unlink()
+                    except OSError as err:
+                        raise InstallerError(f"The damaged firmware file {out.name} cannot be removed ({err}). Fix: "
+                                             "delete it by hand, then run the installer again.", EXIT_WRITE) from None
         missing = rebuild_prerequisites()
         if missing:
             raise InstallerError(f"The project firmware file {out.name} for firmware {prof['label']} is missing from "
@@ -298,26 +302,35 @@ class Flow:
                                  EXIT_VERIFY)
 
     def _official_file(self, prof: dict) -> Optional[str]:
-        """Where Panasonic's official firmware file is: found by itself in the usual places, otherwise the user is
-        asked for it (a file chooser in the graphical installer). Returns the path to pass on, or None = default."""
+        """Where Panasonic's official firmware file is. The resolved path is cached per firmware so a file chosen
+        once is reused for every package; a corrupt automatically found file also lets the user choose another."""
         from .package import find_official, official_missing_text
+        key = prof.get("id") or prof.get("label") or ""
+        cached = self._official_paths.get(key)
+        if cached is not None and cached.is_file():
+            return str(cached)
+        first = None
         try:
-            find_official(prof)
-            return None
+            found = find_official(prof)
         except InstallerError as e:
-            if e.code != EXIT_START or self.dry_run or not hasattr(self.ui, "ask_file"):
+            if e.code not in (EXIT_START, EXIT_VERIFY) or self.dry_run or not hasattr(self.ui, "ask_file"):
                 raise
             first = e
+        else:
+            self._official_paths[key] = Path(found)
+            return str(found)
         for _ in range(4):
             given = self.ui.ask_file(official_missing_text(prof), prof["card_name"],
                                      prof["official_package"].get("download_site", ""))
             if not given:
                 raise first
             try:
-                find_official(prof, given)
-                return given
+                found = find_official(prof, given)
             except InstallerError as e:
                 self.ui.warn(str(e))
+            else:
+                self._official_paths[key] = Path(found)
+                return str(found)
         raise first
 
     def run_wizard(self) -> int:
@@ -393,7 +406,8 @@ class Flow:
                     bad = True
             if bad:
                 self.build_missing(prof, name)
-            verify_package(self.t, prof, name)
+            if not self.dry_run or not bad:      # dry-run does not create the rebuilt package file
+                verify_package(self.t, prof, name)
 
         self._step("prepare the card to remove NOVA", phase=1)
         self.prepare_card(prof, "restore")
@@ -430,7 +444,7 @@ class Flow:
             self.ui.say("Press the PLAYBACK button on the camera. It should ask whether to update the firmware.")
             asked = self._yes("Does the camera ask whether to update the firmware?", True)
         if not asked:
-            self.ui.say("Switch the camera off; nothing was changed. Start again.")
+            self.ui.say("Switch the camera off; the camera was not changed. The SD card was prepared; start again.")
             return self._stop(EXIT_VERIFY, "the camera did not offer the update")
         if self._modern():
             r = self.ui.screen(
@@ -539,12 +553,16 @@ class Flow:
         if todo or self.loader_repair:
             if not self._modern():
                 self.ui.say("Switch the camera off. Take the battery out, wait 10 seconds, put it back. "
-                            + ("Put the card back in the camera. " if card_out else "Leave the card in. ")
+                            + ("Eject the SD card safely from the computer, then put it back in the camera. "
+                               if card_out and not self.card_ejected else
+                               "Put the card back in the camera. " if card_out else "Leave the card in. ")
                             + "Switch the camera on.")
             d = self._connect_and_check("cold-start check", screen=dict(
                 key="final", icon="power", headline="One last restart",
                 text="This checks that everything is in place after a cold start.",
                 actions=["Switch the camera off."]
+                + (["Eject the SD card safely from the computer first."]
+                   if card_out and not self.card_ejected else [])
                 + (["Put the SD card back in the camera."] if card_out else [])
                 + ["Take the battery out, wait 10 seconds, and put it back.",
                    "Leave the SD card in the camera." if not card_out else "Check that the card is all the way in.",
@@ -719,7 +737,11 @@ class Flow:
                     "It takes a few minutes. Keep the file private.")
         if not self.dry_run:
             try:
-                bdir.mkdir(parents=True, exist_ok=True)
+                bdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    os.chmod(bdir, 0o700)
+                except OSError:
+                    pass
             except OSError as e:
                 raise InstallerError(f"The safety copy folder {bdir} cannot be created ({e}). Nothing was changed on "
                                      "the camera. Fix: check that the folder is writable, then run the installer "
@@ -815,7 +837,7 @@ class Flow:
                 for i, c in enumerate(cards, 1):
                     self.ui.say(f"  {i}. {c}")
                 ans = self.ui.ask_text("Several cards found. Type the number of the camera's card:")
-                if ans.isdigit() and 1 <= int(ans) <= len(cards):
+                if ans.isascii() and ans.isdigit() and 1 <= int(ans) <= len(cards):
                     return cards[int(ans) - 1]
                 continue
             missing = True
@@ -832,7 +854,7 @@ class Flow:
         recognise it, so that a disk other than the camera's card can never be picked by mistake. None = nothing
         suitable to offer."""
         while True:
-            infos = cardmod.candidate_cards(lambda: cards)
+            infos = cardmod.candidate_cards(lambda: cards, removable_check=cardmod.linux_volume_removable)
             if not infos:
                 return None
             r = self.ui.select(key="card-pick", icon="card", headline="Which one is your camera's SD card?",
@@ -885,7 +907,7 @@ class Flow:
         tool = prof["ram_key"]["tool"]
         root = paths.repo_root()
         script_ok = (root / "decrypted_v12" / "program.plaintext.bin").is_file() and (root / "dumps").is_dir()
-        if tool == "script" and (script_ok or self.dry_run):
+        if tool == "script" and script_ok:
             return self.runner.run("pubkey", ["--apply", "--key", str(root / self.t.key_path)])
         if self.dry_run:
             self.ui.say("  [dry-run] would write the project key into the camera's RAM (built-in, same method as "
@@ -938,8 +960,8 @@ class Flow:
                         "firmware. Do NOT answer on the camera yet.")
             asked = self._yes("Does the camera ask whether to update the firmware?", True)
         if not asked:
-            self.ui.say("Switch the camera off; nothing was changed. The card may not have been copied correctly: "
-                        "start the installer again.")
+            self.ui.say("Switch the camera off; the camera was not changed. The SD card was prepared; start the "
+                        "installer again.")
             return self._stop(EXIT_VERIFY, "the camera did not offer the update")
 
         if self._modern():
@@ -1047,9 +1069,13 @@ class Flow:
             self.result_line = f"NOT INSTALLED: the camera has {STATE_TEXT.get(d.state, d.state)}."
             return EXIT_VERIFY
         st = self.last_facts.loader_status if self.last_facts else None
-        extra = "" if d.loader_ok else (f" (loader: opened={st[0] == 0}, tries={st[3]})" if st else "")
         region = {True: " The camera has no regional video restrictions.",
                   False: " The camera still has its regional video restrictions (see REGION-UNLOCK.md).",
                   None: ""}[d.unrestricted]
-        self.result_line = "DONE: the project firmware is installed" + extra + "." + region
+        if not d.loader_ok:
+            loader = f" (loader: opened={st[0] == 0}, tries={st[3]})" if st else ""
+            self.result_line = ("NOT DONE: the project firmware is installed, but the SD loader test did not pass"
+                                + loader + "." + region)
+            return EXIT_VERIFY
+        self.result_line = "DONE: the project firmware is installed." + region
         return EXIT_OK

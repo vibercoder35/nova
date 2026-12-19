@@ -82,7 +82,7 @@ PBS_ASSETS = {
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
 )
 LIBUSB_VERSION = "1.0.26.4"          # the version pinned (with hashes) in installer/libusb-pins.txt
 
@@ -130,9 +130,20 @@ def sha256(path: Path) -> str:
 
 
 def validate_version(version: str) -> str:
-    if not isinstance(version, str) or not SEMVER_RE.match(version):
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
         raise SystemExit(f"version {version!r} is not a semantic version (e.g. 1.0.0 or 1.0.0-rc.1)")
     return version
+
+
+def read_engine_version(init_file: Path) -> str:
+    try:
+        text = Path(init_file).read_text(encoding="utf-8")
+    except OSError as e:
+        raise SystemExit(f"cannot read __version__ from {init_file}: {e}") from None
+    m = re.search(r'^__version__ = "([^"]+)"\s*$', text, re.M)
+    if not m:
+        raise SystemExit(f"cannot read __version__ from {init_file}")
+    return validate_version(m.group(1))
 
 
 def merge_checksums(sums: Path, made: list[Path], match_prefix: str | None = None) -> dict:
@@ -228,34 +239,42 @@ def validate_nova_bundle(nova: Path, expected_version: str | None = None) -> Non
             raise SystemExit(f"{side.name} does not match {nova.name}; refusing to bundle a mismatched release")
 
 
-def libusb_wrapper_licence(tag: str) -> bytes:
-    """The Apache 2.0 licence of the libusb-package wheel the library is taken from (hash-checked in libusb_library)."""
+def _pinned_libusb_wheel(tag: str) -> tuple[Path, str]:
+    """Fetch one libusb-package wheel and verify its PyPI and local pinned hashes."""
+    pinned = set(re.findall(r"sha256:([0-9a-f]{64})", (INSTALLER / "libusb-pins.txt").read_text()))
     meta = getjson(f"https://pypi.org/pypi/libusb-package/{LIBUSB_VERSION}/json")
-    f = next(x for x in meta["urls"] if x["filename"].endswith(".whl") and tag in x["filename"])
-    with zipfile.ZipFile(fetch(f["url"], CACHE / f["filename"])) as z:
-        name = next(n for n in z.namelist() if n.endswith("licenses/LICENSE"))
+    f = next((x for x in meta.get("urls", []) if x.get("filename", "").endswith(".whl") and tag in x["filename"]), None)
+    if f is None:
+        raise SystemExit(f"no libusb-package {LIBUSB_VERSION} wheel for {tag}")
+    path = fetch(f["url"], CACHE / f["filename"])
+    digest = sha256(path)
+    expected = (f.get("digests") or {}).get("sha256")
+    if not expected or digest != expected or digest not in pinned:
+        path.unlink(missing_ok=True)
+        raise SystemExit(f"libusb wheel {f['filename']} is not one of the pinned, hash-checked files")
+    return path, f["filename"]
+
+
+def libusb_wrapper_licence(tag: str) -> bytes:
+    """The Apache 2.0 licence of the libusb-package wheel the library is taken from (hash-checked)."""
+    path, filename = _pinned_libusb_wheel(tag)
+    with zipfile.ZipFile(path) as z:
+        name = next((n for n in z.namelist() if n.endswith("licenses/LICENSE")), None)
+        if name is None:
+            raise SystemExit(f"{filename} has no licenses/LICENSE")
         return z.read(name)
 
 
 def libusb_library(tag: str, member: str) -> tuple[bytes, str]:
     """The libusb-1.0 shared library from the hash-checked libusb-package wheel for this platform."""
-    pinned = set(re.findall(r"sha256:([0-9a-f]{64})", (INSTALLER / "libusb-pins.txt").read_text()))
-    meta = getjson(f"https://pypi.org/pypi/libusb-package/{LIBUSB_VERSION}/json")
-    f = next((x for x in meta["urls"] if x["filename"].endswith(".whl") and tag in x["filename"]), None)
-    if f is None:
-        raise SystemExit(f"no libusb-package {LIBUSB_VERSION} wheel for {tag}")
-    path = fetch(f["url"], CACHE / f["filename"])
-    digest = sha256(path)
-    if digest != f["digests"]["sha256"] or digest not in pinned:
-        path.unlink(missing_ok=True)
-        raise SystemExit(f"libusb wheel {f['filename']} is not one of the pinned, hash-checked files")
+    path, filename = _pinned_libusb_wheel(tag)
     ext = member.split("libusb-1.0")[1]                       # ".dll", ".dylib" or ".so"
     with zipfile.ZipFile(path) as z:
         names = [n for n in z.namelist() if Path(n).name.startswith("libusb-1.0") and Path(n).name.endswith(ext)
                  or (ext == ".so" and ".so" in Path(n).name and Path(n).name.startswith("libusb-1.0"))]
         if not names:
-            raise SystemExit(f"{f['filename']} has no libusb-1.0{ext}")
-        log("libusb", f["filename"], "->", names[0], "(hash verified)")
+            raise SystemExit(f"{filename} has no libusb-1.0{ext}")
+        log("libusb", filename, "->", names[0], "(hash verified)")
         return z.read(names[0]), Path(names[0]).name
 
 
@@ -270,6 +289,25 @@ def drop(root: Path, patterns) -> None:
 def copy_tree_clean(src: Path, dst: Path, ignore=("__pycache__", "*.pyc", "logs", "backups", "state", "tests",
                                                    "run_script.pyc", ".venv", "*.orig")):
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*ignore))
+
+
+def clean_pycache(root: Path) -> None:
+    for p in root.rglob("__pycache__"):
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+    for p in root.rglob("*.pyc"):
+        p.unlink(missing_ok=True)
+
+
+def engine_python(key: str, eng: Path) -> Path:
+    return eng / "python" / ("python.exe" if key.startswith("win") else "bin/python3")
+
+
+def copy_docs(dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, src in DOC_SOURCES.items():
+        if src.is_file():
+            shutil.copy2(src, dest / name)
 
 
 def build_engine(key: str, stage: Path, ver: str | None = None) -> Path:
@@ -318,10 +356,7 @@ def build_engine(key: str, stage: Path, ver: str | None = None) -> Path:
     nova_card = HERE / "nova_card.py"                              # the card tool the installer imports
     shutil.copy2(nova_card, eng / "nova_card.py")
 
-    (eng / "docs").mkdir()
-    for name, src in DOC_SOURCES.items():
-        if src.is_file():
-            shutil.copy2(src, eng / "docs" / name)
+    copy_docs(eng / "docs")
     for name, src in LICENSES.items():
         if not src.is_file():
             raise SystemExit(f"licence file missing: {src}")
@@ -349,24 +384,30 @@ def check_engine(key: str, eng: Path) -> None:
         raise SystemExit(f"engine for {key} is missing: {', '.join(missing)}")
     if not any((eng / "libusb").glob("libusb-1.0*")):
         raise SystemExit(f"engine for {key} has no libusb")
-    py = eng / "python" / ("python.exe" if key.startswith("win") else "bin/python3")
-    if key == "linux-x64" and py.exists():          # the only target this machine can run
+    py = engine_python(key, eng)
+    if not py.is_file() or py.stat().st_size == 0:
+        raise SystemExit(f"engine for {key} is missing its bundled Python interpreter ({py.relative_to(eng)})")
+    if key == "linux-x64":          # the only target this machine can run
+        env = {"PATH": "/usr/bin", "PYTHONDONTWRITEBYTECODE": "1"}
         r = subprocess.run([str(py), "-W", "ignore", "-c",
                             "from gx80inst import card, flow, package, camera, engine; card._nova_card(); print('imports ok')"],
-                           cwd=str(eng), capture_output=True, text=True, env={"PATH": "/usr/bin"})
+                           cwd=str(eng), capture_output=True, text=True, env=env)
         if r.returncode != 0 or "imports ok" not in r.stdout:
             raise SystemExit(f"the engine for {key} fails its import check:\n{r.stderr[-600:]}")
         log("engine import check ok")
+        clean_pycache(eng)
 
 
-def dotnet_publish(rid: str, out: Path) -> None:
+def dotnet_publish(rid: str, out: Path, ver: str | None = None) -> None:
     dotnet = shutil.which("dotnet") or str(Path.home() / ".dotnet" / "dotnet")
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1",
                DOTNET_ROOT=str(Path(dotnet).parent))
     log("dotnet publish", rid)
-    subprocess.run([dotnet, "publish", str(APP / "Gx80Installer.csproj"), "-c", "Release", "-r", rid,
-                    "--self-contained", "true", "-p:PublishTrimmed=false", "-p:DebugType=none",
-                    "-o", str(out)], check=True, env=env)
+    cmd = [dotnet, "publish", str(APP / "Gx80Installer.csproj"), "-c", "Release", "-r", rid,
+           "--self-contained", "true", "-p:PublishTrimmed=false", "-p:DebugType=none", "-o", str(out)]
+    if ver is not None:
+        cmd += [f"-p:Version={ver}", f"-p:InformationalVersion={ver}"]
+    subprocess.run(cmd, check=True, env=env)
 
 
 # ------------------------------------------------------------------------------------------------ packaging
@@ -436,7 +477,8 @@ def mode_for(path: Path, rel: str) -> int:
     return 0o755 if executable else 0o644
 
 
-def write_zip(root: Path, dest: Path, top: str | None = None) -> None:
+def write_zip(root: Path, dest: Path, top: str | None = None, mode_fn=None) -> None:
+    mode = mode_fn or mode_for
     files = sorted(p for p in root.rglob("*") if p.is_file() or p.is_symlink())
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for p in files:
@@ -450,13 +492,14 @@ def write_zip(root: Path, dest: Path, top: str | None = None) -> None:
                 continue
             zi = zipfile.ZipInfo.from_file(p, arc)
             zi.create_system = 3
-            zi.external_attr = (stat.S_IFREG | mode_for(p, rel)) << 16
+            zi.external_attr = (stat.S_IFREG | mode(p, rel)) << 16
             zi.compress_type = zipfile.ZIP_DEFLATED
             with open(p, "rb") as f:
                 z.writestr(zi, f.read(), zipfile.ZIP_DEFLATED, 9)
 
 
-def write_targz(root: Path, dest: Path, top: str) -> None:
+def write_targz(root: Path, dest: Path, top: str, mode_fn=None) -> None:
+    mode = mode_fn or mode_for
     with tarfile.open(dest, "w:gz", compresslevel=9) as t:
         for p in sorted(root.rglob("*")):
             rel = p.relative_to(root).as_posix()
@@ -464,7 +507,7 @@ def write_targz(root: Path, dest: Path, top: str) -> None:
             ti.uid = ti.gid = 0
             ti.uname = ti.gname = ""
             if p.is_file():
-                ti.mode = mode_for(p, rel)
+                ti.mode = mode(p, rel)
                 with open(p, "rb") as f:
                     t.addfile(ti, f)
             else:
@@ -484,7 +527,7 @@ def package(key: str, ver: str) -> Path:
         app = stage / "NOVA Installer.app"
         macos = app / "Contents" / "MacOS"
         res = app / "Contents" / "Resources"
-        dotnet_publish(rid, macos)
+        dotnet_publish(rid, macos, ver)
         res.mkdir(parents=True, exist_ok=True)
         shutil.copy2(APP / "assets" / "icon.icns", res / "icon.icns")
         (app / "Contents" / "Info.plist").write_text(INFO_PLIST.format(ver=ver))
@@ -495,6 +538,7 @@ def package(key: str, ver: str) -> Path:
         for name, src in LICENSES.items():
             shutil.copy2(src, stage / name)
             shutil.copy2(src, res / name)
+        copy_docs(stage / "docs")
         fix = stage / "Fix-macOS.command"
         fix.write_text(FIX_MACOS)
         fix.chmod(0o755)
@@ -502,7 +546,7 @@ def package(key: str, ver: str) -> Path:
         write_zip(stage, dest)
     else:
         top = stage / "NOVA-Installer"
-        dotnet_publish(rid, top)
+        dotnet_publish(rid, top, ver)
         eng = build_engine(key, stage / "_engine", ver)
         shutil.move(str(eng), str(top / "engine"))
         shutil.rmtree(stage / "_engine")
@@ -510,10 +554,7 @@ def package(key: str, ver: str) -> Path:
         (top / "README.txt").write_text(text)
         for name, src in LICENSES.items():
             shutil.copy2(src, top / name)
-        (top / "docs").mkdir(exist_ok=True)
-        for name, src in DOC_SOURCES.items():
-            if src.is_file():
-                shutil.copy2(src, top / "docs" / name)
+        copy_docs(top / "docs")
         if key == "win-x64":
             dest = OUT / f"NOVA-Installer-{ver}-{label}.zip"
             write_zip(top, dest, "NOVA-Installer")
@@ -530,13 +571,14 @@ def main() -> int:
     ap.add_argument("--version", default=None, help="default: the one in gx80inst/__init__.py")
     ap.add_argument("--keep-stage", action="store_true", help="keep dist/.build (unpacked apps, for testing)")
     a = ap.parse_args()
+    source_ver = read_engine_version(INSTALLER / "gx80inst" / "__init__.py")
     if a.version:
         ver = validate_version(a.version)
+        if ver != source_ver:
+            raise SystemExit(f"--version {ver} does not match the engine version {source_ver} in "
+                             f"gx80inst/__init__.py; update the engine version first")
     else:
-        m = re.search(r'__version__ = "([^"]+)"', (INSTALLER / "gx80inst" / "__init__.py").read_text())
-        if not m:
-            raise SystemExit("cannot read __version__ from gx80inst/__init__.py")
-        ver = validate_version(m.group(1))
+        ver = source_ver
     keys = [k.strip() for k in a.only.split(",")] if a.only else list(TARGETS)
     bad = [k for k in keys if k not in TARGETS]
     if bad:

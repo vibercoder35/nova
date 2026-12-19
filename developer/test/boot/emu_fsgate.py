@@ -22,6 +22,9 @@ STR = 0x30210000; E.mu.mem_write(STR, b'a:\\NOVA.RUN\0')
 def rd_file(): return E.s32(call(SYM['p_file_read'], STR, 0x30220000, 16, stack=0x30060000))
 r0 = rd_file(); w8(REC, 1); secs(0.5); r1 = rd_file(); w8(REC, 0); secs(0.5); r2 = rd_file(); secs(2.2); r3 = rd_file()
 check('F1: file read %d before, %d while recording, %d 0.5 s after the end, %d 2.7 s after' % (r0, r1, r2, r3), r0 > 0 and r1 == -1 and r2 == -1 and r3 > 0)
+PATH = 0x30218000; E.mu.mem_write(PATH, b'a:\\NOVA.RUN\0')
+fo = E.s32(call(SYM['p_fopen'], PATH, stack=0x30060000)); fsz = E.s32(call(SYM['p_fsize'], stack=0x30060000)); call(SYM['p_fclose'], stack=0x30060000)
+check('F1: p_fsize uses fs_seek whence=2 and returns the file length (%d, %d)' % (fo, fsz), fo == 0 and fsz == len(files['a:\\NOVA.RUN']))
 # F2/F3: the fixer, with 4K 24.00p "on" and no matching file on the card (every open fails, as on the camera)
 w32(SYM['c24_state'], 3); dbg = SYM['c24_fix_dbg']
 MP4 = []
@@ -53,12 +56,16 @@ secs(1); dbg = [E.s32(u32(SYM['cube_dbg'] + 4 * i)) for i in range(8)]
 lab1 = E.cstr(u32(SYM['lut_index'] + 0x34)) if 'lut_index' in SYM else '?'
 check('C1 (b21): the Live LUT list starts with the "Custom" section of card LUTs (first group "%s")' % lab1, lab1 == 'Custom')
 dbg = [E.s32(u32(SYM['cube_dbg'] + 4 * i)) for i in range(16)]
-check('C1: card LUTs rescanned after the card came back: n_cubes %d, cube_dbg %s (b23: attempts 1-2 callback mode not modelled here, attempt 3 array mode used)' % (u32(SYM['n_cubes']), dbg),
-      u32(SYM['n_cubes']) >= 2 and dbg[14] >= 2 and dbg[3] == 0 and dbg[13] == 3 and dbg[9] == 1)
+check('C1: card LUTs rescanned after the card came back: n_cubes %d, cube_dbg %s (b23: callback mode attempt 1 used)' % (u32(SYM['n_cubes']), dbg),
+      u32(SYM['n_cubes']) >= 2 and dbg[14] >= 2 and dbg[1] == 0 and dbg[5] == 2 and dbg[12] >= 2 and dbg[13] == 1 and dbg[9] == 1)
 E.fsmode[0] = 'cam_array_nomatch'; call(SYM['cube_list'], 0x30230000, 32, 0x30240000, 32 * 0x80, stack=0x30060000)
 dbg = [E.s32(u32(SYM['cube_dbg'] + 4 * i)) for i in range(16)]
 check('C1 (b23): as on the camera (every form answers 0xa508): all four attempts recorded %s, root probe rc %#x, no names, no crash' % ([hex(x & 0xffff) for x in dbg[1:5]], dbg[10] & 0xffff),
       all((x & 0xffff) == 0xa508 for x in dbg[1:5]) and dbg[12] == 0 and dbg[13] == 0)
+E.fsmode[0] = 'cam_callback_nomatch'; rcc = E.s32(call(SYM['cube_list'], 0x30230000, 32, 0x30240000, 32 * 0x80, stack=0x30060000))
+dbg = [E.s32(u32(SYM['cube_dbg'] + 4 * i)) for i in range(16)]
+check('C1 (b23): callback failure falls back to array mode attempt 3 (%d names, attempts %s, rc3 %d)' % (rcc, [hex(x & 0xffff) for x in dbg[1:5]], dbg[3]),
+      rcc == 2 and (dbg[1] & 0xffff) == 0xa508 and (dbg[2] & 0xffff) == 0xa508 and dbg[3] == 0 and dbg[7] == 2 and dbg[13] == 3)
 E.fsmode[0] = 'two'
 # C3 (b24): card LUTs: default base camera style (Rec.709 LUTs), 9x9x9 tables built once in the background, preview from
 # the cache without opening the file, cache identical to a direct conversion

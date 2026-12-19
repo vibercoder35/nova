@@ -19,6 +19,8 @@ public partial class HelpWindow : Window
         var panel = this.FindControl<StackPanel>("Actions")!;
         foreach (var a in actions)
         {
+            if (a.Kind != "copy" && !(a.Kind == "url" && MainViewModel.IsHttpUrl(a.Value))) continue;
+            if (string.IsNullOrWhiteSpace(a.Label)) continue;
             var b = new Button { Content = a.Label };
             b.Classes.Add("secondary");
             var act = a;
@@ -35,7 +37,7 @@ public partial class HelpWindow : Window
                             b.Content = "Copied";
                         }
                     }
-                    else if (act.Kind == "url")
+                    else if (act.Kind == "url" && MainViewModel.IsHttpUrl(act.Value))
                     {
                         Process.Start(new ProcessStartInfo(act.Value) { UseShellExecute = true });
                     }

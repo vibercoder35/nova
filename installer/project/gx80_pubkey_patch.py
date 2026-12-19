@@ -46,7 +46,11 @@ def main() -> int:
     ap.add_argument("--key", default=str(HERE / "keys/gx80_custom_p256.json"))
     args = ap.parse_args()
 
-    image = PROGRAM_V12.read_bytes()
+    try:
+        image = PROGRAM_V12.read_bytes()
+    except OSError as e:
+        print(f"error: cannot read the v1.2 program image {PROGRAM_V12}: {e}", file=sys.stderr)
+        return 2
     ref = image[BLOCK - SERVICE - BASE: BLOCK - SERVICE - BASE + 1024]
     official = ref[OFF:OFF + 64]
     key_path = Path(args.key)

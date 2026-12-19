@@ -97,8 +97,8 @@ class Lock:
         return info if isinstance(info, dict) else {}
 
     def acquire(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         except OSError as e:
             raise InstallerError(f"Could not create the lock file {self.path}: {e}", EXIT_START) from None
@@ -170,11 +170,21 @@ class Progress:
     def __init__(self):
         self.path = state_dir() / "progress.json"
 
+    @staticmethod
+    def _valid_record(value) -> bool:
+        return (isinstance(value, dict) and isinstance(value.get("step"), str)
+                and isinstance(value.get("time"), str) and isinstance(value.get("done"), bool))
+
     def load(self) -> dict:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k, v in data.items()
+                if isinstance(k, str) and (k == "_last" or isinstance(v, dict))
+                and self._valid_record(v)}
 
     def last(self, serial: Optional[str] = None) -> Optional[dict]:
         d = self.load()

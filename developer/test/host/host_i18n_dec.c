@@ -9,6 +9,7 @@ int p_fopen(const char *p) { (void)p; g_pos = 0; return g_data ? 0 : -1; }
 int p_fread(void *d, u32 n) { (void)d; (void)n; return 0; }
 int p_fseek(u32 off) { (void)off; return -1; }
 void p_fclose(void) {}
+u32 p_ticks(void) { return 0; }
 config cfg;
 int nm_language(void) { return 1; }
 void feat_note(const char *m, u32 ms) { (void)m; (void)ms; }

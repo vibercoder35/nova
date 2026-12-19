@@ -50,9 +50,14 @@ int main(void)
     sscan_off();
     CHECK(ss_patched == 0 && memcmp(m_hook, HOOK_ORIG, 4) == 0 && ss_hz == 0, "sscan_off restores the original hook bytes");
     reset_sites();
+    CHECK(sscan_set(5000) == 0 && ss_patched == 1 && hook_is_ours(), "setup for changed-hook test");
+    memcpy(m_hook, "\xAA\xBB\xCC\xDD", 4);           /* another writer replaced our hook */
+    CHECK(sscan_set(6000) == -4 && ss_patched == 0 && ss_hz == 0 && memcmp(m_hook, "\xAA\xBB\xCC\xDD", 4) == 0,
+          "sscan_set refuses a hook changed after install and clears state");
+    reset_sites();
     memcpy(m_hook, "\xAA\xBB\xCC\xDD", 4);           /* hook was already foreign before sscan_set */
-    CHECK(sscan_set(5000) == 0 && ss_patched == 0 && memcmp(m_hook, "\xAA\xBB\xCC\xDD", 4) == 0,
-          "sscan_set does not take ownership of a foreign hook");
+    CHECK(sscan_set(5000) == -4 && ss_patched == 0 && ss_hz == 0 && memcmp(m_hook, "\xAA\xBB\xCC\xDD", 4) == 0,
+          "sscan_set refuses a foreign hook instead of reporting success");
     if (!fails) printf("PASS sscan\n");
     return fails ? 1 : 0;
 }

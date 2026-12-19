@@ -11,6 +11,7 @@ from typing import Optional
 from . import EXIT_OK, EXIT_REFUSED, EXIT_VERIFY, InstallerError
 
 HEX64 = set("0123456789abcdef")
+HEX = set("0123456789abcdefABCDEF")
 
 
 def h(v) -> int:
@@ -23,6 +24,10 @@ def sha(b: bytes) -> str:
 
 def _is_sha(s) -> bool:
     return isinstance(s, str) and len(s) == 64 and set(s) <= HEX64
+
+
+def _is_hex(s, length: int) -> bool:
+    return isinstance(s, str) and len(s) == length and set(s) <= HEX
 
 
 class Targets:
@@ -44,8 +49,8 @@ class Targets:
         err = []
         if d.get("format") != 1:
             err.append("format must be 1")
-        if not _is_sha(d.get("project_key", {}).get("public_key_le", "")[:64]) or \
-                len(d.get("project_key", {}).get("public_key_le", "")) != 128:
+        pk = d.get("project_key")
+        if not isinstance(pk, dict) or not _is_hex(pk.get("public_key_le"), 128):
             err.append("project_key.public_key_le must be 128 hex chars")
         seen = set()
         for fw in d.get("firmware", []):

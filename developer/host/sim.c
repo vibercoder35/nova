@@ -8,8 +8,10 @@
  * S9 menu (pass eveS9UI): E1/E0 option on/off, V1/V0 guide line, i / e Italian / English camera language, Zt,s,r,f jump
  * (tab, sub-tab, row, focus 0 tabs 1 sub-tabs 2 list), Y<key> add a My Menu key, N end the firmware screen of a hand-over,
  * r1/r0 recording, G<item>,<page>,<state> force a native row state, W write NOVA.CFG (printed).
- * Build: cc -O2 -w -DCUBE_HOST -o host/sim host/sim.c host/nm_mock.c src/s9menu.c src/gfx.c src/menu.c src/pages.c src/feat.c
- *        src/looks.c src/assets.c src/lut3d.c src/cube.c src/opengate.c src/ui.c src/can.c src/filmdb.c */
+ * Build (from developer/): use the list in host/sim_sources.py, e.g.
+ * cc -O2 -w -DCUBE_HOST -o host/sim host/sim.c host/nm_mock.c src/gfx.c src/menu.c src/pages.c src/feat.c
+ *    src/looks.c src/assets.c src/lut3d.c src/cube.c src/opengate.c src/ui.c src/can.c src/filmdb.c src/lutc.c
+ *    src/g9menu.c src/s9menu.c src/i18n.c */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,13 +70,22 @@ void *p_scratch(u32 *len) { static u32 b[0x10000]; *len = sizeof b; return b; }
 /* pstyle.c contains ARM code: the simulator only needs the calls to exist */
 static const unsigned char rom_fam0[0x13e];
 int pstyle_refresh(void) { return 0; } void pstyle_restore_all_rows(void) {} void pstyle_restore_all_families(void) {}
+void pstyle_family_set8(int f, u32 off, u8 v) { (void)f; (void)off; (void)v; }
+void pstyle_family_set16(int f, u32 off, u16 v) { (void)f; (void)off; (void)v; }
+void pstyle_family_copy_rom(int f, int src_f) { (void)f; (void)src_f; }
 int pstyle_rows_of_style(int s, int *r, int m) { (void)s; (void)r; (void)m; return 0; } void pstyle_row_ptrs(int r, u32 o[4]) { (void)r; o[0] = o[1] = o[2] = o[3] = 0; }
 /* build 2 modules with firmware-only bodies */
 int grain_set(int st, int sz) { (void)st; (void)sz; return 0; } void grain_off(void) {} u32 grain_state(void) { return 0; }
 int g9g_hook_set(int lv) { (void)lv; return 0; } void g9g_hook_off(void) {}   /* G9G */
 int mg_lmonod_install(void) { return 0; } void mg_lmonod_remove(void) {} void mg_grain_edit(u8 *img, u32 t, int s) { (void)img; (void)t; (void)s; }
 static int c24s; int c24_set(int m) { c24s = m; return 0; } int c24_state_get(void) { return c24s; } void c24_poll(void) {} int c24_reason_get(void) { return 0; }
-int c24_fix_poll(void) { return 0; } char c24_fixed[40], c24_fix_path[40]; int c24_full; int c24_fw_raw(int on, int e) { (void)on; (void)e; return 0; }
+int c24_fix_poll(int open) { (void)open; return 0; } char c24_fixed[40], c24_fix_path[40]; int c24_full, c24_fix_extra; int c24_fw_raw(int on, int e) { (void)on; (void)e; return 0; }
+int g9cs_current_crc(int with_slots, u32 *crc) { (void)with_slots; if (crc) *crc = 0; return 0; }
+u32 g9cs_file_crc(int slot) { (void)slot; return 0; }
+int g9cs_restore(int slot, int with_slots) { (void)slot; (void)with_slots; return 0; }
+int g9cs_scratch_busy(void) { return 0; }
+int nova_fs_ok(void) { return 1; }
+volatile u32 nova_card_events;
 int sscan_set(u32 hz) { (void)hz; return 0; } void sscan_off(void) {} void sscan_poll(void) {} void ecm_set(int a, int b) { (void)a; (void)b; } void ecm_poll(void) {}
 static int ucs; int ucam_init(void) { return 0; } int ucam_start_mjpeg(int a, u32 b) { (void)a; (void)b; ucs = 1; return 0; } int ucam_stop(void) { ucs = 0; return 0; }
 int ucam_state(void) { return ucs; } u32 ucam_frames(void) { return ucs ? 1234 : 0; } int ucam_last_err(void) { return 0; } void ucam_poll(void) {} int ucam_hud_on, ucam_ui_on;
@@ -126,7 +137,7 @@ static hud_stats sim_hs; int hud_installed(void) { return 1; }
 const hud_stats *hud_get_stats(void) { sim_hs.presents++; return &sim_hs; }
 static void hud_preview(void)
 {
-    char t[80]; int k = feat_chip_text(t);
+    char t[80]; int k = feat_chip_text(t, (int)sizeof t);
     int bx = ((k & 0xff) == 5 || (k & 0xff) == 6) ? 272 : 208, by = bx == 272 ? 48 : 120;   /* b19: start-up chip at top centre */
     if (k) { g_target(spr, 0, 0, 176, 28, 176); feat_draw_chip(176, 28, t, k); blit(bx, by, 176, 28); }   /* the camera's chip slot: 176 x 28 */
     int a, b, kind = feat_guide_lines(40, 0, 680, 480, &a, &b); u32 c = feat_guide_colour();

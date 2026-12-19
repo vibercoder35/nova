@@ -229,10 +229,6 @@ class TestLibusbLookup(unittest.TestCase):
         self.assertIn("service-mode", usb_hint("expected exactly one 04da:2370 device, found 0"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestNovaReleaseVersion(unittest.TestCase):
     def make_zip(self, name="NOVA-x.zip", **kw):
         return nova_release_zip(fresh("novazip") / name, **kw)
@@ -448,7 +444,7 @@ class TestSettleCard(unittest.TestCase):
                     return self.R(f'SOURCE="/dev/sdz1" TARGET="{post}" FSTYPE="{fstype}"')
                 return self.R(f'SOURCE="/dev/sdz1" TARGET="{target or card}" FSTYPE="{fstype}"')
             if cmd[0] == "lsblk":
-                return self.R("sdz")
+                return self.R("1 usb" if "RM,TRAN" in cmd else "sdz")
             if cmd[:2] == ["udisksctl", "unmount"]:
                 return self.R("", unmount_rc)
             if cmd[:2] == ["udisksctl", "mount"]:
@@ -689,3 +685,7 @@ class TestLoaderTestCard(unittest.TestCase):
         saved = list((card / "GX80HOLD").rglob("GX80LDR.BIN"))
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0].read_bytes(), b"existing loader file")
+
+
+if __name__ == "__main__":
+    unittest.main()

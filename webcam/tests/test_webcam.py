@@ -567,9 +567,9 @@ class TestTvHudOrderAndSignature(unittest.TestCase):
 
 
 class TestReadOsdBounds(unittest.TestCase):
-    def source(self, x, y, w, hh):
+    def source(self, x, y, w, hh, addr=0x05000000):
         hdr = types.SimpleNamespace(
-            osd_flags=2, osd_addr=0x05000000,
+            osd_flags=2, osd_addr=addr,
             osd_pic_xy=struct.unpack('<I', struct.pack('<hh', x, y))[0],
             osd_pic_wh=(hh << 16) | w)
         src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
@@ -601,6 +601,58 @@ class TestReadOsdBounds(unittest.TestCase):
         out = src._read_osd()
         self.assertEqual(out.shape, (480, 720, 4))
         self.assertEqual(reads, [(0x05000000, 5120 * 480)])
+
+    def test_read_past_the_osd_region_is_rejected_without_a_read(self):
+        src, reads = self.source(x=0, y=0, w=720, hh=480, addr=0x05FFF000)
+        self.assertIsNone(src._read_osd())
+        self.assertEqual(reads, [])
+
+    def test_read_ending_exactly_at_the_region_end_is_allowed(self):
+        addr = 0x06000000 - 5120 * 480
+        src, reads = self.source(x=0, y=0, w=720, hh=480, addr=addr)
+        out = src._read_osd()
+        self.assertEqual(out.shape, (480, 720, 4))
+        self.assertEqual(reads, [(addr, 5120 * 480)])
+
+
+class TestYuyvConversions(unittest.TestCase):
+    def test_even_dimensions_produce_full_yuyv_frames(self):
+        import numpy as np
+        fr = next(gx80cam.TestSource(64, 48, 1000))
+        out = gx80cam.jpeg_to_yuyv(fr.data, 64, 48)
+        self.assertEqual(len(out), 64 * 48 * 2)
+        nv = gx80cam.nv16_to_yuyv(bytes(range(16)), 4, 2, 4)
+        self.assertEqual(len(nv), 4 * 2 * 2)
+        y = np.zeros((4, 4), np.uint8)
+        self.assertEqual(len(gx80cam.ycc444_to_yuyv(y, y, y, False)), 4 * 4 * 2)
+
+    def test_odd_widths_and_bad_nv16_inputs_are_rejected(self):
+        import numpy as np
+        fr = next(gx80cam.TestSource(64, 48, 1000))
+        with self.assertRaises(ValueError):
+            gx80cam.jpeg_to_yuyv(fr.data, 33, 16)
+        y = np.zeros((2, 3), np.uint8)
+        with self.assertRaises(ValueError):
+            gx80cam.ycc444_to_yuyv(y, y, y, False)
+        with self.assertRaises(ValueError):
+            gx80cam.nv16_to_yuyv(bytes(16), 3, 2, 4)
+        with self.assertRaises(ValueError):
+            gx80cam.nv16_to_yuyv(bytes(16), 4, 2, 2)          # stride smaller than width
+        with self.assertRaises(ValueError):
+            gx80cam.nv16_to_yuyv(bytes(8), 4, 2, 4)           # frame too short
+        with self.assertRaises(ValueError):
+            gx80cam.yuyv_to_jpeg(bytes(12), 3, 2)             # odd width
+        with self.assertRaises(ValueError):
+            gx80cam.yuyv_to_jpeg(bytes(8), 4, 2)              # frame too short
+
+    def test_small_test_source_width_does_not_divide_by_zero(self):
+        fr = next(gx80cam.TestSource(60, 40, 1000))
+        self.assertEqual((fr.w, fr.h), (60, 40))
+
+    def test_cli_accepts_small_even_test_width(self):
+        rc = gx80cam.main(['--source', 'test', '--width', '60', '--height', '40',
+                           '--sink', 'null', '--frames', '1'])
+        self.assertEqual(rc, 0)
 
 
 class TestHttpHardening(unittest.TestCase):

@@ -31,6 +31,7 @@ static void put_i386_inc(void *at, volatile u32 *counter, int inc)
 static void zero_bytes(volatile void *p, u32 n) { volatile u8 *b = (volatile u8 *)p; for (u32 i = 0; i < n; i++) b[i] = 0; }
 static void copy_bytes(u8 *d, const u8 *s, u32 n) { for (u32 i = 0; i < n; i++) d[i] = s[i]; }
 static int same_bytes(const u8 *a, const u8 *b, u32 n) { for (u32 i = 0; i < n; i++) if (a[i] != b[i]) return 0; return 1; }
+static int same_str(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 
 int main(void)
 {
@@ -50,10 +51,13 @@ int main(void)
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     void *dcache_page = mmap((void *)0x434000u, 0x1000u, PROT_READ | PROT_WRITE | PROT_EXEC,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *keypage = mmap((void *)0x165000u, 0x1000u, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     CHECK(irq_page != MAP_FAILED && jpage != MAP_FAILED && target != MAP_FAILED &&
-          ippage != MAP_FAILED && touchpage != MAP_FAILED && dcache_page != MAP_FAILED, "fw host mappings");
+          ippage != MAP_FAILED && touchpage != MAP_FAILED && dcache_page != MAP_FAILED && keypage != MAP_FAILED,
+          "fw host mappings");
     if (irq_page == MAP_FAILED || jpage == MAP_FAILED || target == MAP_FAILED ||
-        ippage == MAP_FAILED || touchpage == MAP_FAILED || dcache_page == MAP_FAILED) return 1;
+        ippage == MAP_FAILED || touchpage == MAP_FAILED || dcache_page == MAP_FAILED || keypage == MAP_FAILED) return 1;
     put_i386_inc((void *)0x31cccu, &irq_locks, 1);
     put_i386_inc((void *)0x31d60u, &irq_restores, 1);
     { unsigned char *dc = (unsigned char *)dcache_page + 0x13c;   /* dcache_clean() at 0x43413c */
@@ -96,6 +100,65 @@ int main(void)
     nj_note(0x200100u, b, 4, 1);
     CHECK(j->n == NJ_CAP && j->overflow == 1, "journal rejects a code patch when completely full");
     nj_on = 0;
+
+    /* mixed-width pokes over the same word share one journal entry and replay restores the original bytes */
+    for (u32 i = 0; i < 16; i++) ((volatile u8 *)target)[i] = (u8)(0x80u + i);
+    static const u8 word_orig[4] = {0x80, 0x81, 0x82, 0x83};
+    zero_bytes(j, 0x7000); j->magic = NJ_MAGIC; j->inv = ~NJ_MAGIC; j->n = 0; j->overflow = 0;
+    nj_on = 1;
+    for (u32 i = 0; i < 64; i++) {
+        p_poke8(0x200000u, (u8)(0x11u + i));
+        p_poke16(0x200000u, (u16)(0x2200u + i));
+        p_poke32(0x200000u, 0x44330000u + i);
+        p_poke8(0x200001u, (u8)(0x55u + i));
+    }
+    nj_on = 0;
+    CHECK(j->n == 1 && j->overflow == 0, "journal mixed-width pokes reuse one word entry");
+    CHECK(j->e[0].addr == 0x200000u && j->e[0].len == 4 && same_bytes(j->e[0].orig, word_orig, 4) &&
+          same_bytes(j->e[0].mine, (const u8 *)target, 4), "journal keeps the original bytes and latest NOVA bytes");
+    CHECK(uh_replay((volatile nj_hdr *)NJ_AT, NJ_CAP) == 1 && same_bytes((const u8 *)target, word_orig, 4) && j->magic == 0,
+          "journal replay restores the mixed-width word exactly");
+
+    /* adjacent data words coalesce into 8-byte entries; rewrites inside them update only NOVA's bytes */
+    for (u32 i = 0; i < 16; i++) ((volatile u8 *)target)[i] = (u8)(0x90u + i);
+    zero_bytes(j, 0x7000); j->magic = NJ_MAGIC; j->inv = ~NJ_MAGIC; j->n = 0; j->overflow = 0;
+    nj_on = 1;
+    for (u32 i = 0; i < 200; i++) {
+        p_poke32(0x200000u, 0x11110000u + i);
+        p_poke32(0x200004u, 0x22220000u + i);
+        p_poke32(0x200008u, 0x33330000u + i);
+    }
+    nj_on = 0;
+    CHECK(j->n == 2 && j->overflow == 0, "adjacent journal words coalesce and stay bounded");
+    CHECK(j->e[0].addr == 0x200000u && j->e[0].len == 8 && j->e[1].addr == 0x200008u && j->e[1].len == 4 &&
+          j->e[0].orig[0] == 0x90u && j->e[0].orig[4] == 0x94u && j->e[0].orig[7] == 0x97u &&
+          j->e[1].orig[0] == 0x98u, "coalesced entries keep original bytes");
+    CHECK(uh_replay((volatile nj_hdr *)NJ_AT, NJ_CAP) == 2 && ((const u8 *)target)[0] == 0x90u &&
+          ((const u8 *)target)[4] == 0x94u && ((const u8 *)target)[8] == 0x98u && ((const u8 *)target)[11] == 0x9bu &&
+          j->magic == 0, "journal replay restores coalesced adjacent words exactly");
+
+    /* sequential byte writes across 320 bytes use at most one 8-byte entry per 8 bytes */
+    for (u32 i = 0; i < 336; i++) ((volatile u8 *)target)[i] = (u8)(0x40u + i);
+    zero_bytes(j, 0x7000); j->magic = NJ_MAGIC; j->inv = ~NJ_MAGIC; j->n = 0; j->overflow = 0;
+    nj_on = 1;
+    for (u32 i = 0; i < 320; i++) p_poke8(0x200010u + i, (u8)(0x80u + i));
+    for (u32 i = 0; i < 320; i += 16) p_poke8(0x200010u + i, (u8)(0x30u + i));
+    nj_on = 0;
+    CHECK(j->n == 40 && j->overflow == 0, "sequential byte table writes use 8-byte journal entries");
+    CHECK(uh_replay((volatile nj_hdr *)NJ_AT, NJ_CAP) == 40 && (((const u8 *)target)[0x10] == (u8)(0x40u + 0x10u)) &&
+          (((const u8 *)target)[0x10 + 319] == (u8)(0x40u + 0x10u + 319u)), "sequential byte table replay restores all bytes");
+
+    /* clock formatting helper: HH:MM, empty for an invalid RTC value */
+    { char cb[8]; fmt_clock(cb, 9, 5); CHECK(same_str(cb, "09:05"), "clock formats 09:05");
+      fmt_clock(cb, 23, 59); CHECK(same_str(cb, "23:59"), "clock formats 23:59");
+      fmt_clock(cb, 24, 0); CHECK(cb[0] == 0, "clock rejects an invalid hour");
+      fmt_clock(cb, 12, 60); CHECK(cb[0] == 0, "clock rejects an invalid minute"); }
+
+    /* key hook site is checked with halfword reads at its 2-aligned address */
+    ((volatile u16 *)0x1651dau)[0] = 0xf7ffu; ((volatile u16 *)0x1651dau)[1] = 0xfed2u;
+    CHECK(key_hook_site_ok() == 1, "key hook site check accepts the original halfwords");
+    ((volatile u16 *)0x1651dau)[1] = 0x1234u;
+    CHECK(key_hook_site_ok() == 0, "key hook site check rejects a changed upper halfword");
 
     /* legacy patch hooks restore only when the site still holds NOVA's generated branch */
     static const u8 IP_ORIG[4] = {0x10, 0xf0, 0xef, 0xfb};

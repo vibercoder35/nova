@@ -106,6 +106,6 @@ void g9_afscope_remove(void)
 {
     cfg.enable = 0;
     if (opened || mag_saved >= 0) {
-        if (p_ui_call((u32)&remove_job, 0, 0, 0, 0) < 0) { opened = 0; }  /* no UI hook: leave the firmware state alone */
+        (void)p_ui_call((u32)&remove_job, 0, 0, 0, 0);   /* if the UI hook is unavailable, keep the state so a later remove can retry */
     }
 }

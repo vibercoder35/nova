@@ -4,13 +4,13 @@ tmp/eveS9UI/shots/ and side-by-side comparisons with the S9 references (compare_
     python3 host/s9shots.py [name-filter]"""
 import subprocess, os, sys
 from PIL import Image, ImageDraw, ImageFont
+from sim_sources import SIM_SOURCES
 HERE = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.join(HERE, '..'); ROOT = os.path.join(MOD, '..')
 # build 3: shots in mod/out/b3_shots, scratch in tmp/build3, references from the S9 pass (tmp/eveS9UI/refs)
 SHOTS = os.path.join(MOD, 'out', 'b3_shots'); PPM = os.path.join(MOD, 'out', 'sim', 's9ppm'); REFS = os.path.join(ROOT, 'tmp', 'eveS9UI', 'refs')
 os.makedirs(SHOTS, exist_ok=True); os.makedirs(PPM, exist_ok=True)
-SRC = 'host/sim.c host/nm_mock.c src/s9menu.c src/gfx.c src/menu.c src/pages.c src/feat.c src/looks.c src/assets.c src/lut3d.c src/cube.c src/opengate.c src/ui.c src/can.c src/filmdb.c src/lutc.c src/g9menu.c'
 env = dict(os.environ)
-subprocess.run('cc -O2 -w -DCUBE_HOST -o host/sim ' + SRC, shell=True, cwd=MOD, check=True, env=env)
+subprocess.run([os.environ.get('CC', 'cc'), '-O2', '-w', '-DCUBE_HOST', '-o', 'host/sim'] + SIM_SOURCES, cwd=MOD, check=True, env=env)
 O = 'E1 H O '          # S9 option on, leave the M-Film menu the simulator opens at start, open (= MENU)
 G0 = 'V0 '             # guide line off: exact S9 pitch, used for the comparisons
 # tab indices: 0 Photo, 1 Video, 2 Custom, 3 Setup, 4 NOVA, 5 My Menu, 6 Playback
