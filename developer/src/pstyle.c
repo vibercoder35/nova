@@ -272,7 +272,7 @@ static void powned_clear(int row, int slot)
 }
 int pstyle_install_curve(int row, const u8 rec[42], int which)
 {
-    if (row < 0 || row >= PS_DESC_ROWS || !(which & 15)) return -1;
+    if (row < 0 || row >= PS_DESC_ROWS || !rec || !(which & 15)) return -1;
     u32 b = PS_DESC_TABLE + 0x18 * row;
     if (p_peek32(b) != (u32)row || p_peek32(b) != rom_desc[row * 6]) return -2;
     int i = cflip[row] ^= 1; u8 *d = cbuf[row][i];

@@ -72,12 +72,12 @@ public sealed class MainViewModel : Observable
     {
         if (!CanDismiss) return;
         ProblemTitle = ""; ProblemText = "";
-        Status = DismissedStatus(_running, _starting);
+        Status = DismissedStatus(_running, _starting, _stopping);
         if (!_running && !_starting && _engine.Running) _engine.RequestEnv();
     }
 
-    internal static string DismissedStatus(bool running, bool starting) =>
-        running ? "Live. Choose the webcam in your video app." : starting ? "Starting…" : "Stopped";
+    internal static string DismissedStatus(bool running, bool starting, bool stopping = false) =>
+        stopping ? "Stopping…" : running ? "Live. Choose the webcam in your video app." : starting ? "Starting…" : "Stopped";
 
     private volatile bool _closing;
     private int _shutDown;

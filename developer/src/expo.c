@@ -257,12 +257,12 @@ static int fix_fhd(void)
     moov = ft; if (box_at(moov, &msz, t) || t[0] != 'm' || t[1] != 'o' || t[2] != 'o' || t[3] != 'v') goto out;
     M_end = moov + msz;
     for (u32 tr = moov + 8; tr + 8 <= M_end; ) {                 /* each trak */
-        u32 tsz; if (box_at(tr, &tsz, t) || tsz < 8) break;
+        u32 tsz; if (box_at(tr, &tsz, t) || tsz < 8 || tsz > M_end - tr) break;
         if (t[0] == 't' && t[1] == 'r' && t[2] == 'a' && t[3] == 'k') {
             u32 lv[3] = {0, 0, 0}, lvsz[3] = {0, 0, 0}, p = tr + 8, e = tr + tsz; int depth = 0;
             static const char *const NAME[3] = { "mdia", "minf", "stbl" };
             while (depth < 3 && p + 8 <= e) {                      /* trak -> mdia -> minf -> stbl */
-                u32 bs; if (box_at(p, &bs, t) || bs < 8) break;
+                u32 bs; if (box_at(p, &bs, t) || bs < 8 || bs > e - p) break;
                 if (t[0] == (u8)NAME[depth][0] && t[1] == (u8)NAME[depth][1] && t[2] == (u8)NAME[depth][2] && t[3] == (u8)NAME[depth][3]) { lv[depth] = p; lvsz[depth] = bs; e = p + bs; p += 8; depth++; }
                 else p += bs;
             }
@@ -271,7 +271,7 @@ static int fix_fhd(void)
                 while (q + 8 <= se + 64) {
                     u32 bs; if (box_at(q, &bs, t)) break;
                     if (is_type(t) && bs >= 8) { if (t[0] == 'f' && t[1] == 'r' && t[2] == 'e' && t[3] == 'e') last_free = q; else last_free = 0;
-                        if (q + bs == se) break; q += bs; continue; }
+                        if (q + bs == se || bs > se + 64 - q) break; q += bs; continue; }
                     /* not a box: the defect only if it directly follows a 'free' box; find the next real box */
                     if (!last_free || q > se) { rc = 0; goto next; }
                     u32 n = 0;
@@ -280,7 +280,7 @@ static int fix_fhd(void)
                     if (!n) { rc = 0; goto next; }
                     /* the children must now end exactly at the declared stbl end + n, and moov at M_end + n */
                     u32 r = q + n, bsz;
-                    while (r < se + n) { if (box_at(r, &bsz, t) || !is_type(t) || bsz < 8) break; r += bsz; }
+                    while (r < se + n) { if (box_at(r, &bsz, t) || !is_type(t) || bsz < 8 || bsz > se + n - r) break; r += bsz; }
                     if (r != se + n) { rc = 0; goto next; }
                     { u8 t3[4]; u32 b3; if (box_at(M_end + n, &b3, t3) || !is_type(t3)) { rc = 0; goto next; } }
                     /* b33: the muxer's own box sizes AND the offset table in the PANA box (absolute offsets of the

@@ -77,14 +77,20 @@ def rebuild(firmware: bytes, patches: dict, progress=None) -> bytes:
     SHA-256 in the directory (record+0x1C, 32 bytes), re-encrypt, recompute the outer body CRC32 at 0x40.
     """
     entries = records(firmware)
+    known = {entry["name"] for entry in entries}
+    unknown = sorted(name for name in patches if name not in known)
+    if unknown:
+        raise ValueError("Patch for unknown component(s): " + ", ".join(unknown))
     rebuilt = bytearray(firmware)
     for index, entry in enumerate(entries):
         name, size = entry["name"], entry["bytes"]
-        if not size or name not in patches:
+        if name not in patches:
             # Unchanged component: its ciphertext and its directory SHA-256 are already the correct ones (a
             # decrypt->re-encrypt round-trip is an identity, so re-processing it would reproduce the same bytes).
             # The rebuild-selftest confirms the whole package is bit-identical to the published candidate.
             continue
+        if not size:
+            raise ValueError(f"Patch for empty component {name}")
         raw = firmware[entry["file_offset"]:entry["file_offset"] + size]
         comp_patches = patches[name]
         if entry["flags"] == 3:

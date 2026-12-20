@@ -22,7 +22,7 @@ def state_dir() -> Path:
 
 
 def _alive(pid: int) -> bool:
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
         return False
     if os.name == "nt":
         import ctypes
@@ -50,6 +50,8 @@ def _alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except (OverflowError, OSError):
+        return False
     return True
 
 
@@ -129,10 +131,14 @@ class Lock:
             # can only come from an older installer without the OS lock: respect it.
             info = self._read_info(fd)
             if info.get("host") == socket.gethostname():
-                try:
-                    pid = int(info.get("pid", 0))
-                except (TypeError, ValueError):
+                raw_pid = info.get("pid", 0)
+                if isinstance(raw_pid, (bool, float)):
                     pid = 0
+                else:
+                    try:
+                        pid = int(raw_pid)
+                    except (TypeError, ValueError):
+                        pid = 0
                 if pid > 0 and _alive(pid):
                     raise busy
             meta = json.dumps({"pid": os.getpid(), "host": socket.gethostname(),

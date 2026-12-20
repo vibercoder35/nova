@@ -52,8 +52,9 @@ def main() -> int:
     if args.value is not None and not args.allow_any and not (FIXED_LO <= args.address < FIXED_HI):
         print(f"refusing write outside fixed bank {FIXED_LO:#x}..{FIXED_HI:#x}", file=sys.stderr)
         return 2
-    usb = LibUSB()
+    usb = None
     try:
+        usb = LibUSB()
         usb.open(0x04DA, 0x2370)
         before = read_word(usb, args.address)
         print(f"read  {args.address:#010x} = {before:#06x}")
@@ -63,8 +64,12 @@ def main() -> int:
         after = read_word(usb, args.address)
         print(f"write {args.address:#010x} = {args.value:#06x}; readback {after:#06x}")
         return 0 if after == (args.value & 0xffff) else 1
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     finally:
-        usb.close()
+        if usb is not None:
+            usb.close()
 
 if __name__ == "__main__":
     raise SystemExit(main())

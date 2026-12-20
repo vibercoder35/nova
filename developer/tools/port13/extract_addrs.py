@@ -161,14 +161,22 @@ def find_encodings(rows, text_by_file, R):
             vals = [int(t.rstrip('uU'), 0) for t in toks]
             if not (1 <= len(vals) <= 64) or not all(0 <= x <= 0xff for x in vals) and not all(0 <= x <= 0xffffffff for x in vals): continue
             line = text.count('\n', 0, m.start()) + 1
-            # candidate addresses: same line first, then any patch/ref address in the file named like the array
-            cands = [a for a in addrs if a['line'] == line] or addrs
             if all(x <= 0xff for x in vals):
-                blob = bytes(vals)
-                same_line = any(a['line'] == line for a in cands)
+                blob = bytes(vals); same_line = [a for a in addrs if a['line'] == line]
+                if same_line:
+                    cands = same_line if len(blob) >= 2 else []
+                elif len(blob) >= 4:
+                    # No address on the array's line: accept an address only when it is the ONLY one in the file whose
+                    # bytes start with the array. Never guess between equal prefixes: an unrelated array (a patch value
+                    # such as {0,0,0,0}) must not be rewritten as firmware bytes at a coincidentally matching site.
+                    uniq = {}
+                    for a in addrs:
+                        if a['value'] not in uniq and R.bytes12(a['value'], len(blob)) == blob: uniq[a['value']] = a
+                    cands = list(uniq.values()) if len(uniq) == 1 else []
+                else:
+                    cands = []
                 for a in cands:
-                    b12 = R.bytes12(a['value'], len(blob))
-                    if b12 == blob and len(blob) >= (2 if same_line else 4):
+                    if R.bytes12(a['value'], len(blob)) == blob:
                         enc.append(dict(file=f, line=line, col=m.start(1) - code.rfind('\n', 0, m.start(1)) - 1, start=m.start(1), end=m.end(1),
                                         text=' '.join(body.split()), value=blob.hex(), site=a['value'], width='bytes', kind='enc'))
                         break

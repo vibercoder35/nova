@@ -1,4 +1,4 @@
-/* host test: g9menu.c fn_apply must report AF-scope init/apply failure instead of claiming NOVA Fn is active. */
+/* host test: g9menu.c fn_apply must report AF-scope init/apply failure instead of claiming NOVA Fn is active; A/B button swap. */
 #include <stdio.h>
 #include <string.h>
 #include "g9ports.h"
@@ -72,6 +72,15 @@ int main(void)
     cfg.g9_af_hold = 1; cfg.g9_fna_btn = 1;
     int r5 = fn_apply();
     if (r5 != 0 || g9_fn_hold_mask != K_FN1) { printf("FAIL g9menufn fn1 hold r=%d mask=%u status=%s\n", r5, (unsigned)g9_fn_hold_mask, g9p_status()); return 1; }
+
+    /* A and B may swap their buttons in one step: release both slots before taking them again */
+    memset(&cfg, 0, sizeof cfg); fn_slot[0] = fn_slot[1] = -1; fn_on_any = 0;
+    cfg.g9_fna_btn = 1; cfg.g9_fna_fn = 2; cfg.g9_fnb_btn = 2; cfg.g9_fnb_fn = 2;
+    int r6 = fn_apply();
+    if (r6 != 0 || fn_slot[0] != 0 || fn_slot[1] != 1) { printf("FAIL g9menufn swap1 r=%d slots=%d,%d status=%s\n", r6, fn_slot[0], fn_slot[1], g9p_status()); return 1; }
+    cfg.g9_fna_btn = 2; cfg.g9_fnb_btn = 1;
+    int r7 = fn_apply();
+    if (r7 != 0 || fn_slot[0] != 1 || fn_slot[1] != 0) { printf("FAIL g9menufn swap2 r=%d slots=%d,%d status=%s\n", r7, fn_slot[0], fn_slot[1], g9p_status()); return 1; }
 
     /* Fn night mode toggles the module state without the menu flags: menu glue must follow g9_night_active() */
     memset(&cfg, 0, sizeof cfg); fn_slot[0] = fn_slot[1] = -1; fn_on_any = 0; night_on = 0; night_active_stub = 1; night_poll_calls = 0;

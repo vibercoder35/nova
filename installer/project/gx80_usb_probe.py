@@ -244,16 +244,22 @@ class LibUSB:
         return word_reply(self.exchange(word_request(index, area), 8, 16, delay))
 
     def close(self):
-        if self.handle:
-            if self.claimed:
+        handle, devices, ctx, claimed = self.handle, self.devices, self.ctx, self.claimed
+        # Clear first, so that a second close (for example from two error paths) does nothing.
+        self.handle = C.c_void_p()
+        self.devices = C.POINTER(C.c_void_p)()
+        self.ctx = C.c_void_p()
+        self.claimed = False
+        if handle:
+            if claimed:
                 self.fn("libusb_release_interface", C.c_int,
-                        [C.c_void_p, C.c_int])(self.handle, 0)
-            self.fn("libusb_close", None, [C.c_void_p])(self.handle)
-        if self.devices:
+                        [C.c_void_p, C.c_int])(handle, 0)
+            self.fn("libusb_close", None, [C.c_void_p])(handle)
+        if devices:
             self.fn("libusb_free_device_list", None,
-                    [C.POINTER(C.c_void_p), C.c_int])(self.devices, 1)
-        if self.ctx:
-            self.fn("libusb_exit", None, [C.c_void_p])(self.ctx)
+                    [C.POINTER(C.c_void_p), C.c_int])(devices, 1)
+        if ctx:
+            self.fn("libusb_exit", None, [C.c_void_p])(ctx)
 
 
 def main() -> int:
@@ -272,8 +278,9 @@ def main() -> int:
                     help="read one word from AREA at INDEX (read-only)")
     args = ap.parse_args()
 
-    usb = LibUSB()
+    usb = None
     try:
+        usb = LibUSB()
         usb.open(args.vid, args.pid)
         print(f"device          : {args.vid:04x}:{args.pid:04x}")
         print(f"manufacturer    : {usb.string(1)}")
@@ -321,7 +328,8 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
-        usb.close()
+        if usb is not None:
+            usb.close()
 
 
 if __name__ == "__main__":

@@ -84,7 +84,7 @@ enum { UCAM_SZ_640 = 0, UCAM_SZ_320 = 1, UCAM_SZ_1280 = 2, UCAM_SZ_1920 = 3, UCA
                                     restored) and afterwards puts the TV back into real-output mode (set_mode 0), so
                                     the capture (clip 1) follows the genuine HDMI picture layer. Reversible on stop.  */
 /* hdr.caps bits (0 in builds before v2: the host must not ask those for HD sizes) */
-#define UCAM_CAP_HD      1u      /* size codes 2 (1280x720) and 3 (1920x1080) accepted                            */
+#define UCAM_CAP_HD      1u      /* HD size path (b25: size code 3, 1920x1080, with UCAM_F2_VFMT | UCAM_F2_LAYERJPEG)     */
 #define UCAM_CAP_DIAG    2u      /* hdr 0x60..0x7b carry the source diagnostics below                              */
 #define UCAM_CAP_V6      16u     /* v6: UCAM_F2_LAYERJPEG                                                           */
 #define UCAM_CAP_SLOT0   32u     /* b38: hdr 0x160 = the TV OSD's +0x10 buffer (the only one the PC may read)       */

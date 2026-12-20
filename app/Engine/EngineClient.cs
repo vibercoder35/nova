@@ -121,7 +121,10 @@ public class EngineClient : IDisposable
     }
 
     /// <summary>Splits a command line into arguments. Single and double quotes keep spaces inside one argument
-    /// (for example a Python path under a folder whose name has spaces).</summary>
+    /// (for example a Python path under a folder whose name has spaces). Inside double quotes, backslashes are
+    /// literal except before a quote (two backslashes + quote become one backslash and end the quote; one
+    /// backslash + quote becomes a literal quote); backslashes directly before the last closing quote stay
+    /// literal, so a path ending in a backslash works. Unclosed quotes are rejected.</summary>
     internal static List<string> SplitCommandLine(string command)
     {
         var parts = new List<string>();
@@ -171,6 +174,7 @@ public class EngineClient : IDisposable
             else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '\'' || command[i + 1] == '"')) { cur.Append(command[++i]); token = true; }
             else { cur.Append(c); token = true; }
         }
+        if (single || dbl) throw new ArgumentException("The command line has an unclosed quote.", nameof(command));
         if (token) parts.Add(cur.ToString());
         return parts;
     }

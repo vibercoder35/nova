@@ -55,8 +55,9 @@ def looks_like_text(s):
     if re.fullmatch(r'[a-z0-9_]+', s): return False                                # identifiers, cfg keys
     if ' ' not in s and re.search(r'\.(BIN|CFG|CUB|GX3|GXL|JPG|MP4|BMP|RUN|NEW)\b', s): return False   # file names
     if s.startswith(('s9.', 'lutbase', '%', '  ')): return False
+    if s.startswith(('#', '@', '=')): return False                                # language-file syntax: comment, @meta, = translation
     if re.search(r'\.word|\b(ldr|movs|bx|dsb)\b|b\.w|^\w+:\n|^\d+: ', s): return False   # inline assembly
-    if s in ('starting\n', 'ready\n', 'skipped\n', '0123456789ABCDEF'): return False      # NOVA.RUN markers, hex digits
+    if s in ('starting\n', 'ready\n', 'skipped\n', 'end\n', '0123456789ABCDEF'): return False      # NOVA.RUN / NOVA.CFG markers, hex digits
     return True
 KEEP_TOKENS = {'OFF', 'ON', 'Off', 'On', 'starting', 'shadows', 'highlights', 'LED'}
 def fnv(b):

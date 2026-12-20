@@ -299,7 +299,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
     finally:
         try:
             tmp.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
@@ -344,6 +344,9 @@ def main(argv=None) -> int:
         zpath, digest, manifest = make_release(a.build_dirs, a.version, a.out, a.api_level, a.build_date,
                                                a.include_luts, a.extra)
     except ReleaseError as e:
+        print(f"make_release: ERROR: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
         print(f"make_release: ERROR: {e}", file=sys.stderr)
         return 1
     print(f"NOVA {manifest['version']}  build {manifest['build_date']}  loader API level "

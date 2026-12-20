@@ -659,6 +659,8 @@ class E2Transport:
         return data
 
     def read(self, addr, n):
+        if n <= 0:
+            return b''
         out = bytearray()
         a0 = addr & ~511
         end = (addr + n + 511) & ~511
@@ -877,7 +879,7 @@ class Ring:
             seq, ln, addr, _ = h.slots[h.latest]
             slot_limit = min(h.slot_size, UCAM_MAX_SLOT_SIZE)   # the firmware never publishes more than slot_size
             if (seq == 0 or seq != h.seq or ln == 0 or ln > slot_limit or addr == 0 or addr % 512
-                    or addr >= 0x10000000):
+                    or addr >= 0x10000000 or addr + ln > 0x10000000):   # payload must fit group A
                 idle = time.time() - t_new
                 if tick is not None and idle > 0.25:
                     tick()
@@ -1128,18 +1130,17 @@ class UsbSource(Source):
             return None
         size, now = st * hh, time.time()
         job = getattr(self, '_tv_job', None)
-        if job is None and now - getattr(self, '_tv_t_sample', 0.0) < 0.5:
-            return None
+        if job is None:                                   # idle: sample check every 0.5 s
+            if now - getattr(self, '_tv_t_sample', 0.0) < 0.5:
+                return None
+            self._tv_t_sample = now                       # also throttles when the buffer is not known yet
         s0 = self._tv_slot0(h, size) if job is None else job[0]
         if not s0:
             self._hud_log('the TV OSD +0x10 buffer is not known (card without CAP_SLOT0 on another firmware?): HUD off')
             return 'off'
         cands = [s0]
         job = getattr(self, '_tv_job', None)
-        if job is None:                                   # idle: sample check every 0.5 s
-            if now - getattr(self, '_tv_t_sample', 0.0) < 0.5:
-                return None
-            self._tv_t_sample = now
+        if job is None:
             for base in cands:
                 rows = [r for r in self.HUD_SAMPLE_ROWS if r < hh]
                 smp = b''.join(self.tr.read(base + r * st, w * 4) for r in rows)
@@ -2269,7 +2270,8 @@ def probe_save(tr, label, regions=None):
     rg = probe_read(tr, regions)
     path = _dump_path('ucam_probe_%s.json' % label)
     for n, (a, b) in rg.items():                     # raw copies too (big regions are diffed as .bin)
-        open(path[:-5] + '_%s_%08x.bin' % (n, a), 'wb').write(b)
+        with open(path[:-5] + '_%s_%08x.bin' % (n, a), 'wb') as fo:
+            fo.write(b)
     with open(path, 'w') as f:
         json.dump({'label': label, 'time': time.time(),
                    'regions': {n: ['%#x' % a, b.hex()] for n, (a, b) in rg.items() if len(b) <= 0x10000}}, f, indent=1)
@@ -2279,7 +2281,8 @@ def probe_save(tr, label, regions=None):
 
 def probe_diff(pa, pb):
     import json
-    A, B = json.load(open(pa))['regions'], json.load(open(pb))['regions']
+    with open(pa) as fa, open(pb) as fb:
+        A, B = json.load(fa)['regions'], json.load(fb)['regions']
     for n in A:
         a0 = int(A[n][0], 16)
         x, y = bytes.fromhex(A[n][1]), bytes.fromhex(B[n][1])
@@ -2331,7 +2334,8 @@ def capwin_scan(args, dwell=2.0):
                 d = jpeg_dims(j)
                 jw = '%dx%d' % d if d else '?'
                 out = _dump_path('ucam_capwin_%d.jpg' % i)
-                open(out, 'wb').write(j)
+                with open(out, 'wb') as fo:
+                    fo.write(j)
             line = '%-22s rc %d: completions ok %3d fail %3d, encoded %3d %s (last capture %dx%d)' % (
                 name, rc, ok, fail, prod, jw, h1.lst_wh & 0xffff, h1.lst_wh >> 16)
             log(line)
@@ -2590,7 +2594,8 @@ def main(argv=None):
                         cur = [a, st, a + blk]
                 lines.append('%08x..%08x %s' % (cur[0], cur[2], cur[1]))
                 path = _dump_path('r1scan_%s.txt' % args.r1scan)
-                open(path, 'w').write('\n'.join(lines) + '\n')
+                with open(path, 'w') as fo:
+                    fo.write('\n'.join(lines) + '\n')
                 log('R1 scan saved to %s:\n%s' % (path, '\n'.join(l for l in lines if 'zero' not in l)))
             finally:
                 u.close()
@@ -2645,7 +2650,7 @@ def main(argv=None):
         try:
             signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
             signal.alarm(int(args.seconds) + 25)    # + time for the HD start (attach, first frame)
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, OverflowError):
             pass
     try:
         src = make_source(args)
@@ -2681,6 +2686,7 @@ def main(argv=None):
             probe_regions = parse_regions(args.regions)
         except Exception as e:
             log('ERROR:', e)
+            _close_quietly(sink)
             _close_quietly(src)
             return 2
         src = _ProbeAt(src, args.probe, args.probe_at, probe_regions)

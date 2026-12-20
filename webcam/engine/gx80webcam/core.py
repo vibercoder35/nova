@@ -32,8 +32,17 @@ def default_resolution() -> str:
 
 
 def parse_res(res: str) -> tuple[int, int]:
-    w, h = res.lower().split("x")
-    return int(w), int(h)
+    """'WxH' -> (w, h) for the test source and v4l2-sized sinks. Raises ValueError with a readable message for a
+    malformed size or one that is not a positive even width and height (gx80cam's own limits). An invalid size used
+    to reach argparse as SystemExit(2), whose error text was just "2"."""
+    try:
+        w, h = res.lower().split("x")
+        w, h = int(w), int(h)
+    except (AttributeError, ValueError):
+        raise ValueError("resolution must be WxH (got %r)" % (res,)) from None
+    if w <= 0 or h <= 0 or w & 1 or h & 1:
+        raise ValueError("resolution must have a positive even width and height (got %r)" % (res,))
+    return w, h
 
 
 def engine_args(res: str, test: bool = False, fps: float = 30, hud: bool = True):
@@ -85,10 +94,13 @@ def make_interruptible(src, stop: threading.Event) -> None:
     if ring is None:
         return
     orig = ring.hdr
+    ring_stop = getattr(ring, "stop", None)
     state = {"armed": True}
 
     def hdr():
-        if state["armed"] and stop.is_set():
+        # Do not interrupt once the ring's own stop flag is set: close() sets it and then reads the final header
+        # for its diagnostic, while the reader loop ends through that flag anyway.
+        if state["armed"] and stop.is_set() and not (ring_stop is not None and ring_stop.is_set()):
             state["armed"] = False
             raise Interrupted()
         return orig()
@@ -320,7 +332,7 @@ class OutputPump:
                         if k < self.FRAME_ERROR_LIMIT:
                             continue
                         self._drop(o, "%s failed on %d frames in a row: %s" % (o.label or o.name, k, e))
-                    except Exception as e:
+                    except (Exception, SystemExit) as e:   # SystemExit: e.g. a picture helper's missing-library exit
                         self._drop(o, "%s stopped: %s" % (o.label or o.name, e))
                 self.written += 1
         finally:

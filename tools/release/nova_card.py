@@ -66,6 +66,7 @@ SEMVER_RE = re.compile(
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
 )
 SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
+BUILD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 DOS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
                               "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"})
 
@@ -132,6 +133,8 @@ def check_member_path(path) -> str:
         raise NovaError(f"manifest: {path!r} is a reserved device name on Windows/FAT")
     if path != README_NAME and not NAME_83_RE.fullmatch(base):
         raise NovaError(f"manifest: {path!r} is not an 8.3 name the camera can read")
+    if len(parts) == 2 and not base.endswith(".CUB"):
+        raise NovaError(f"manifest: LUT files must use the .CUB extension, not {path!r}")
     if NOVA_CREATED_RE.fullmatch(base):
         raise NovaError(f"manifest: {path!r} is created by NOVA on the card and must not be in a release")
     return path
@@ -150,6 +153,14 @@ def validate_manifest(m) -> dict:
                         f"please get the latest nova_card.py", EXIT_USAGE)
     if not isinstance(m.get("version"), str) or not SEMVER_RE.fullmatch(m["version"]):
         raise NovaError("manifest: missing or invalid version")
+    if "build_date" in m:
+        bd = m["build_date"]
+        if not isinstance(bd, str) or not BUILD_DATE_RE.fullmatch(bd):
+            raise NovaError("manifest: invalid build_date")
+        try:
+            _dt.datetime.strptime(bd, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            raise NovaError("manifest: invalid build_date") from None
     if "firmware" in m:
         fw = m["firmware"]
         if isinstance(fw, list):
@@ -223,7 +234,7 @@ class Release:
                 errors = []
                 extra = sorted(set(names) - listed - {MANIFEST_NAME})
                 for n in extra:
-                    errors.append(f"{n}: in the archive but not in the manifest")
+                    errors.append(f"{n!r}: in the archive but not in the manifest")
                 self.data: dict[str, bytes] = {}
                 for f in self.manifest["files"]:
                     p = f["path"]

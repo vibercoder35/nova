@@ -143,9 +143,11 @@ class Targets:
                         err.append(f"{vid}: route {rname} has a non-string package name")
                     elif p not in packages:
                         err.append(f"{vid}: route {rname} names unknown package {p}")
-            if fw.get("default_route") not in routes:
-                err.append(f"{vid}: default_route missing")
-            if fw.get("restore_package") not in packages:
+            default_route = fw.get("default_route")
+            if not isinstance(default_route, str) or default_route not in routes:
+                err.append(f"{vid}: default_route missing or not a route name")
+            restore_package = fw.get("restore_package")
+            if not isinstance(restore_package, str) or restore_package not in packages:
                 err.append(f"{vid}: restore_package missing or unknown")
             blocks = fw.get("blocks")
             if not isinstance(blocks, dict):
@@ -245,8 +247,14 @@ class Targets:
             if not isinstance(op, dict) or not _is_sha(op.get("sha256")) \
                     or not (is_int(op.get("size")) and op["size"] > 0) \
                     or not isinstance(op.get("search"), list) or not isinstance(op.get("download"), str) \
-                    or not isinstance(op.get("download_site"), str) or not isinstance(op.get("name"), str):
+                    or not isinstance(op.get("download_site"), str) or not isinstance(op.get("name"), str) \
+                    or not op.get("name"):
                 err.append(f"{vid}: bad official_package block")
+            else:
+                if not all(isinstance(s, str) and s for s in op["search"]):
+                    err.append(f"{vid}: official_package.search entries must be non-empty strings")
+                if "zip_sha256" in op and not _is_sha(op["zip_sha256"]):
+                    err.append(f"{vid}: official_package.zip_sha256 is not a sha256")
             cr = fw.get("calibration_ram")
             if cr is not None and (not isinstance(cr, dict) or as_int(cr.get("addr")) is None
                                    or not (is_int(cr.get("len")) and cr["len"] > 0)):

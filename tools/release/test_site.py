@@ -214,7 +214,7 @@ class TestDocs(unittest.TestCase):
 
 
 class TestMarkdownDocs(unittest.TestCase):
-    DOC_FILES = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md")),
+    DOC_FILES = [REPO / "README.md", REPO / "installer" / "README.md", *sorted((REPO / "docs").glob("*.md")),
                  *sorted((REPO / "developer").glob("*.md")), *sorted((REPO / "tools" / "release").glob("*.md"))]
 
     @staticmethod

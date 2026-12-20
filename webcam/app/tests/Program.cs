@@ -103,6 +103,9 @@ internal static class Program
         Check(unc.Count == 3 && unc[0] == @"\\server\share\python.exe", "double-quoted UNC path keeps both leading backslashes");
         var trailing = EngineClient.SplitCommandLine("\"C:\\Program Files\\Python\\\\\" -W");
         Check(trailing.Count == 2 && trailing[0] == @"C:\Program Files\Python\", "double backslash before the closing quote keeps one backslash");
+        var trailingSingle = EngineClient.SplitCommandLine("\"C:\\Program Files\\Python\\\" -W");
+        Check(trailingSingle.Count == 2 && trailingSingle[0] == @"C:\Program Files\Python\",
+              "single trailing backslash before the closing quote stays literal");
         var unclosed = false;
         try { EngineClient.SplitCommandLine("\"C:\\Program Files\\Python -W ignore"); }
         catch (ArgumentException) { unclosed = true; }
@@ -111,6 +114,7 @@ internal static class Program
         Check(MainViewModel.DismissedStatus(true, false) == "Live. Choose the webcam in your video app.",
               "dismissing an error while live restores the live status");
         Check(MainViewModel.DismissedStatus(false, true) == "Starting…", "dismissing while starting keeps the start status");
+        Check(MainViewModel.DismissedStatus(true, false, true) == "Stopping…", "dismissing while stopping keeps the stopping status");
 
         // Bundled Python must not inherit PYTHONPATH / PYTHONHOME / PYTHONSTARTUP / other overrides.
         var envPsi = new ProcessStartInfo("python");

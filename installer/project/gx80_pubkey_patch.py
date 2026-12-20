@@ -55,6 +55,10 @@ def main() -> int:
     official = ref[OFF:OFF + 64]
     key_path = Path(args.key)
     custom = None
+    if args.apply and not key_path.is_file():
+        print(f"error: key file {key_path} not found; --apply needs an existing key and never creates one",
+              file=sys.stderr)
+        return 2
     if args.apply or key_path.exists():          # read-only modes must never create a new private key
         try:
             custom = pub_le(keyfile(key_path))
@@ -65,8 +69,9 @@ def main() -> int:
     log = {"time": time.strftime("%F %T"), "block": hex(BLOCK),
            "official_pub_sha256": hashlib.sha256(official).hexdigest(),
            "custom_pub_sha256": hashlib.sha256(custom).hexdigest() if custom is not None else None}
-    usb = LibUSB()
+    usb = None
     try:
+        usb = LibUSB()
         usb.open(0x04DA, 0x2370)
         before = read_block(usb, BLOCK)
         state = ("official" if before == ref else
@@ -106,11 +111,15 @@ def main() -> int:
             print("differing offsets:", [hex(d) for d in diff[:32]])
             return 1
         return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     finally:
-        try:
-            usb.close()
-        except OSError:
-            pass
+        if usb is not None:
+            try:
+                usb.close()
+            except OSError:
+                pass
         try:
             dumps = HERE / "dumps"
             dumps.mkdir(parents=True, exist_ok=True)

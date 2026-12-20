@@ -164,9 +164,11 @@ static int fn_apply(void)
     }
     u32 hold = 0;
     int af_used = 0;
+    int want[2];
+    for (int k = 0; k < 2; k++) want[k] = (*FN_FN_V[k] && *FN_BTN_V[k]) ? *FN_BTN_V[k] - 1 : -1;
+    for (int k = 0; k < 2; k++) if (fn_slot[k] != want[k]) slot_release(k);   /* release first: A and B may swap buttons */
     for (int k = 0; k < 2; k++) {
-        int want = (*FN_FN_V[k] && *FN_BTN_V[k]) ? *FN_BTN_V[k] - 1 : -1;
-        int e = slot_take(k, want);
+        int e = slot_take(k, want[k]);
         if (e < 0) { slot_release(k); r = e; }                  /* kept in cfg (so stepping on works); shown as not applied */
         else if (fn_slot[k] >= 0 && g9p_fn_id(*FN_FN_V[k]) == G9FN_AF_SCOPE) {
             int ok = 1;
@@ -276,7 +278,7 @@ static void act_cs_check(item *it)
     if (r == 0) st("File OK", 0); else st("File: ", err_text(r));
     menu_toast(status, 1800);
 }
-static void act_cs_delete(item *it) { (void)it; int r = g9cs_delete(cfg.g9_cs_slot); st(r == 0 ? "File cleared" : "Delete failed: ", r ? err_text(r) : 0); menu_toast(status, 1600); }
+static void act_cs_delete(item *it) { (void)it; int r = cs_ready(); if (r == 0) r = g9cs_delete(cfg.g9_cs_slot); st(r == 0 ? "File cleared" : "Delete failed: ", r ? err_text(r) : 0); menu_toast(status, 1600); }
 static const char *inf_status(item *it) { (void)it; return status[0] ? status : "-"; }
 static const char *inf_csfile(item *it) { (void)it; static char b[16]; cs_path(b); return b; }
 static item it_cs[] = {

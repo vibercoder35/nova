@@ -84,6 +84,7 @@ SEMVER_RE = re.compile(
     r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
 )
+SHA256_RE = re.compile(r"[0-9a-fA-F]{64}\Z")
 LIBUSB_VERSION = "1.0.26.4"          # the version pinned (with hashes) in installer/libusb-pins.txt
 
 TARGETS = {
@@ -161,7 +162,7 @@ def merge_checksums(sums: Path, made: list[Path], match_prefix: str | None = Non
     if sums.is_file():
         for line in sums.read_text(encoding="ascii", errors="replace").splitlines():
             parts = line.split(None, 1)
-            if len(parts) == 2 and len(parts[0]) == 64:
+            if len(parts) == 2 and SHA256_RE.fullmatch(parts[0]):
                 name = parts[1].strip()
                 if plain_name(name):
                     entries[name] = parts[0]
@@ -611,7 +612,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help="comma list of: " + ", ".join(TARGETS))
     ap.add_argument("--version", default=None, help="default: the one in gx80inst/__init__.py")
-    ap.add_argument("--keep-stage", action="store_true", help="keep dist/.build (unpacked apps, for testing)")
+    ap.add_argument("--keep-stage", action="store_true", help="keep .build (unpacked apps, for testing)")
     a = ap.parse_args()
     source_ver = read_engine_version(INSTALLER / "gx80inst" / "__init__.py")
     if a.version:

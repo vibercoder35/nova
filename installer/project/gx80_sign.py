@@ -36,7 +36,14 @@ def keyfile(path):
         d=int.from_bytes(os.urandom(48),'big')%(n-1)+1
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(json.dumps({"curve":"P-256","d":"%064x"%d})+"\n"); path.chmod(0o600)
-    return int(json.loads(path.read_text())["d"],16)
+        return d
+    raw=json.loads(path.read_text())["d"]
+    if not isinstance(raw,str):
+        raise ValueError("private key 'd' is not a hex string")
+    d=int(raw,16)
+    if not 0<d<n:
+        raise ValueError("private key 'd' is outside 1..n-1")
+    return d
 def pub_le(d):
     x,y=mul(d,(Gx,Gy)); return x.to_bytes(32,'little')+y.to_bytes(32,'little')
 def extent(fw):
@@ -84,7 +91,7 @@ def main():
         fw[0x220:0x260]=sig
         struct.pack_into('<I',fw,0x40,zlib.crc32(bytes(fw[0x200:]))&0xffffffff)
         a_.output.write_bytes(fw)
-    except (OSError,ValueError,KeyError,struct.error) as e:
+    except (OSError,ValueError,KeyError,TypeError,struct.error) as e:
         print(f'error: cannot sign {a_.firmware}: {e}', file=sys.stderr)
         return 2
     print(json.dumps({"output":str(a_.output),"sha256":hashlib.sha256(fw).hexdigest(),"public_key_le":pub.hex(),

@@ -83,6 +83,11 @@ def rewrite(src, dst, force=False, R=None):
             new = fmt(e['text'], v13)
             edits.setdefault(e['file'], []).append((e['start'], e['end'], new))
             log.append((e['file'], e['line'], e['text'], new, f"enc:{w}@{e['site']:#x}", 'v13 bytes', f"word at {rr['new']:#x}"))
+    for fn, es in edits.items():                              # disjoint byte ranges: an overlap would corrupt the source
+        es.sort(key=lambda x: x[0])
+        for (s0, e0, _), (s1, e1, _) in zip(es, es[1:]):
+            if s1 < e0:
+                print(f'mkv13: refusing overlapping rewrites in {fn}: {s0}..{e0} and {s1}..{e1}', file=sys.stderr); sys.exit(2)
     if errors:
         print('\n'.join('ERROR ' + x for x in errors), file=sys.stderr)
         if not force: print(f'{len(errors)} unresolved literal(s): refusing (use --force to list and continue)', file=sys.stderr); sys.exit(2)

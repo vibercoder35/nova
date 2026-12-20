@@ -195,7 +195,10 @@ class Flow:
         strings = facts.usb_strings if isinstance(facts.usb_strings, dict) else {}
         d = decide(self.t, facts)
         serial = self._serial_id(strings.get("serial"))
-        self.serial = serial if serial else self._fallback_serial(d.model)
+        if serial:
+            self.serial = serial
+        elif self.serial == "camera":          # no readable serial: one fresh folder per run, kept for this run
+            self.serial = self._fallback_serial(d.model)
         self.ui.log("facts: " + json.dumps({k: (v.hex() if isinstance(v, bytes) else v)
                                             for k, v in facts.__dict__.items()}, default=str))
         if not quiet:
@@ -805,7 +808,11 @@ class Flow:
             self.ui.say(f"Saved: {out}")
 
     def _find_card(self) -> Path:
-        if self.card is not None:
+        # Keep a fixed --card folder while it exists, unless the last card step ejected it. When it is gone or was
+        # ejected, the normal "put the card in the computer" step is needed again. An empty folder that was not
+        # ejected stays fixed, so prepare() shows its clear "card has not been prepared" message.
+        if self.card is not None and (self.dry_run or cardmod.has_dcim(self.card)
+                                      or (not self.card_ejected and self.card.is_dir())):
             return self.card
         if self.dry_run:
             return None

@@ -27,8 +27,9 @@ def main():
     g.add_argument("--check", action="store_true"); g.add_argument("--apply", action="store_true")
     g.add_argument("--revert", action="store_true"); g.add_argument("--read", nargs=2)
     a = ap.parse_args()
-    usb = LibUSB(); usb.open(0x04DA, 0x2370)
+    usb = None
     try:
+        usb = LibUSB(); usb.open(0x04DA, 0x2370)
         if a.read:
             addr, n = int(a.read[0], 0), int(a.read[1], 0)
             print(f"{addr:#010x}: {read(usb, addr, n).hex()}"); return 0
@@ -53,7 +54,11 @@ def main():
             print(f"{addr:#010x}: written, readback {'OK' if ok else 'MISMATCH'}")
             if not ok: return 1
         return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     finally:
-        usb.close()
+        if usb is not None:
+            usb.close()
 if __name__ == "__main__":
     raise SystemExit(main())

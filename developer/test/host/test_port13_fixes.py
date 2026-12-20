@@ -81,6 +81,40 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         mkv13.X.collect, mkv13.X.find_encodings, mkv13.X.shifting = old
     check('mkv13 refuses a shifting noaddr literal (UNDECIDED)', exited == 2 and 'UNDECIDED' in err.getvalue())
+    # overlapping rewrites must refuse instead of corrupting the copied source
+    txt = '0x123456 0x234567\n'
+    rows = [dict(file='src/x.c', line=1, start=0, end=8, text='0x123456', value=0x123456, kind='addr:ref', region='program_data', ctx=''),
+            dict(file='src/x.c', line=1, start=4, end=12, text='0x234567', value=0x234567, kind='addr:ref', region='program_data', ctx='')]
+    class _R:
+        def reloc(s, v): return dict(new=v + 4, conf='high', evidence='test')
+        def bytes12(s, a, n): return None
+    mkv13.X.collect = lambda m: (rows, {'src/x.c': txt}, [(os.path.join(m, 'src', 'x.c'), 'src/x.c')])
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            try: mkv13.rewrite(mod, os.path.join(td, 'dst_overlap'), R=_R()); exited = None
+            except SystemExit as e: exited = e.code
+    finally:
+        mkv13.X.collect, mkv13.X.find_encodings, mkv13.X.shifting = old
+    check('mkv13 refuses overlapping rewrites', exited == 2 and 'overlapping' in err.getvalue() and not os.path.exists(os.path.join(td, 'dst_overlap')))
+
+# ---------------------------------------------------------------- find_encodings: never guess between equal prefixes
+class _EncR:
+    def __init__(self, data): self.data = data
+    def bytes12(self, a, n): return self.data.get(a & ~1, b'')[:n]
+def _enc_case(text, addrs, data):
+    rows = []
+    for line, value in addrs:
+        s = text.index('0x%08x' % value)
+        rows.append(dict(file='src/t.c', line=line, col=0, start=s, end=s + 10, text='0x%08x' % value, value=value,
+                         region='program_data', kind='addr:patch', ctx=text.split('\n')[line - 1]))
+    return X.find_encodings(rows, {'src/t.c': text}, _EncR(data))
+t_amb = '#define A 0x00600000\n#define B 0x00600010\nstatic const u8 X[4] = {0,0,0,0};\n'
+e_amb = _enc_case(t_amb, [(1, 0x600000), (2, 0x600010)], {0x600000: b'\0\0\0\0', 0x600010: b'\0\0\0\0'})
+check('find_encodings does not bind an array to one of two equal firmware prefixes', e_amb == [])
+t_un = '#define A 0x00600000\n#define B 0x00600010\nstatic const u8 X[4] = {1,2,3,4};\n'
+e_un = _enc_case(t_un, [(1, 0x600000), (2, 0x600010)], {0x600000: bytes([1, 2, 3, 4]), 0x600010: bytes([9, 9, 9, 9])})
+check('find_encodings binds an array to the only matching site', len(e_un) == 1 and e_un[0]['site'] == 0x600000 and e_un[0]['value'] == '01020304')
 
 # ---------------------------------------------------------------- fwreloc
 if not have('numpy'):
@@ -117,6 +151,9 @@ else:
 # ---------------------------------------------------------------- string/comment parsers
 import mkstrings
 check('mkstrings handles C octal escapes', mkstrings.cunescape(r'Caf\303\251') == 'Caf\u00e9')
+S_mk = mkstrings.collect()
+check('mkstrings skips language-file syntax and NOVA.CFG markers',
+      not [s for s in S_mk if s[:1] in '#@=' or not s.strip()] and 'end\n' not in S_mk and not mkstrings.looks_like_text('# header') and not mkstrings.looks_like_text('end\n'))
 sc = mkstrings.strip_comments('const char *u = "http://x//y"; // real comment\n/* block */ next')
 check('mkstrings strips comments but keeps URL strings', '"http://x//y"' in sc and 'real comment' not in sc and 'block' not in sc and 'next' in sc)
 mksites_strip = load_func(os.path.join(DEV, 'tools', 'mksites.py'), 'strip')

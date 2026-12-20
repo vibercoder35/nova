@@ -43,8 +43,8 @@ int  cinelike_current_style(void);           /* mirror 0x1f600c8+0x161 */
 #define NV_FN_CODE 0x62          /* "no action" code in the firmware's executor (tbb 0x217ef0 -> 0x217f86, same as Off) */
 int  fn_hook_enable(void (*handler)(int code));  /* patch 0x217e3a entry -> nv_fn_tramp */
 void fn_hook_disable(void);
-/* store NV_FN_CODE in REC Fn slot 0..12 (U 0x400df+slot and mirror 0x1f6028f+slot); persists at power-off.
- * Physical Fn1..Fn4 and touch tabs Fn5..Fn9 = slots 0..8 (numbering L).  Only one slot at a time. */
+/* store NV_FN_CODE in the REC Fn slot's RAM working copy only (mirror 0x1f6028f+slot; the saved area U 0x400df+slot is
+ * not touched, so nothing persists at power-off). Slots 0..12 (physical Fn1..Fn4 and touch tabs Fn5..Fn9 = 0..8). */
 int  fn_assign(int slot);
 int  fn_extra_set(int (*h)(int code));   /* G9P: NOVA Fn A / B (codes 0x63 / 0x64), g9menu.c */
 void fn_unassign(void);          /* puts the saved function code back (if the slot still holds NV_FN_CODE) */

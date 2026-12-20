@@ -75,7 +75,7 @@ def zadig_help() -> str:
     return ("Windows needs the WinUSB driver for the camera's service connection (once per PC):\n"
             "  install Zadig (zadig.akeo.ie), switch the camera on with NOVA running and connect it,\n"
             "  Options > List All Devices, pick the device with ID 04DA 2370, choose WinUSB, Install Driver.\n"
-            "Only for that device. Details: 'Windows 10 / 11' in the NOVA Webcam guide (docs/WEBCAM.md).")
+            "Only for that device. Details: 'Windows 10 / 11' in the NOVA Webcam guide (docs/webcam.md).")
 
 
 def obs_help(platform: str | None = None, have_pyvirtualcam: bool = False, port: int = STREAM_PORT) -> str:
@@ -139,6 +139,10 @@ def explain(exc: BaseException, res: str = "", fallback_res: str | None = None, 
     low = msg.lower()
     if "refused start" in low:
         offer = fallback_res if fallback_res and res and res != fallback_res else None
+        if re.search(r"error -(?:1|2)\b", low):       # UCAM_E_STATE (-1) / UCAM_E_BUSY (-2) after the start retries
+            return Problem("refused", "The camera is busy",
+                           "The camera is still busy (%s).\nWait a moment, close the NOVA menu and the camera's Wi-Fi live "
+                           "view if it is on, then press Start again." % msg, offer)
         txt = ("The camera did not accept %s (%s).\n"
                "It needs the current NOVA release, plain live view in a recording mode (not playback or the menus) and no "
                "HDMI cable." % (res or "the stream", msg))

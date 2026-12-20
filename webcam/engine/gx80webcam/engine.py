@@ -252,7 +252,7 @@ def _preview_loop(target, wire, core_mod, interval=PREVIEW_MS):
             im.save(buf, "JPEG", quality=75)
             wire.try_send(t="frame", w=im.width, h=im.height,
                           jpg=base64.b64encode(buf.getvalue()).decode("ascii"))
-        except Exception:
+        except (Exception, SystemExit):      # gx80cam's missing-library helper raises SystemExit: keep the thread alive
             pass
 
 

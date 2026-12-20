@@ -149,6 +149,14 @@ internal static class Program
         var oddRun = EngineClient.SplitCommandLine("\"a\\\\\\\"b\" x");
         Check(oddRun.Count == 2 && oddRun[0] == "a\\\"b",
               "odd backslash run before an inner quote keeps half the backslashes and the quote");
+        var unclosed = false;
+        try { EngineClient.SplitCommandLine("\"C:\\Program Files\\Python -W ignore"); }
+        catch (ArgumentException) { unclosed = true; }
+        Check(unclosed, "SplitCommandLine rejects an unclosed double quote");
+        var unclosedSingle = false;
+        try { EngineClient.SplitCommandLine("'/tmp/path -W ignore"); }
+        catch (ArgumentException) { unclosedSingle = true; }
+        Check(unclosedSingle, "SplitCommandLine rejects an unclosed single quote");
 
         // A failing file picker must report the error and return no answer.
         var reported = "";

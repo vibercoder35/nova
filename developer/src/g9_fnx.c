@@ -56,7 +56,7 @@ int g9_fnx_apply(const g9_fnx_cfg *c)
 }
 void g9_fnx_remove(void)
 {
-    cfg.enable = 0; oplock = 0;
+    cfg.enable = 0; oplock = 0; hold_down = 0;
     if (pulse_mask) { pulse_scans = 0; pulse_mask = 0; p_key_inject(0); }
 }
 int g9_fnx_oplock(void) { return (int)oplock; }
