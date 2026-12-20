@@ -279,6 +279,7 @@ def run_engine(t, a, fn, help_screen) -> int:
     log_dir = Path(a.log_dir) if getattr(a, "log_dir", None) else paths.log_dir()
     ui = EngineUI(None if demo else default_log_path(log_dir, "engine"), out=wire)
     ui.send({"t": "hello", "version": __version__, "protocol": PROTOCOL})
+    log_failed_at_start = bool(getattr(ui, "log_error", None))
     if getattr(ui, "log_error", None):
         ui.send({"t": "say", "text": f"WARNING: the log file could not be opened ({ui.log_error}); continuing "
                                       "without a log file.", "level": "warn"})
@@ -309,6 +310,9 @@ def run_engine(t, a, fn, help_screen) -> int:
         ui.say(f"UNEXPECTED ERROR: {e!r}. Please send the log file.")
         code = EXIT_START
     ui._stop_progress.set()
+    if getattr(ui, "log_error", None) and not log_failed_at_start:
+        ui.send({"t": "say", "text": f"WARNING: the log file could not be written ({ui.log_error}); "
+                                      "the log is incomplete.", "level": "warn"})
     if code == EXIT_OK:
         result = ui.result or "DONE."
     else:                                            # the precise reason beats "see the messages above"

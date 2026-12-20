@@ -25,7 +25,7 @@ typedef struct {
 
 int  g9_afscope_init(void);                         /* 0 = v1.2 code signatures match, G9P_ERR_VERSION otherwise       */
 int  g9_afscope_apply(const g9_afscope_cfg *c);     /* store settings (no patch is installed by this feature)          */
-void g9_afscope_remove(void);                       /* close the view if we opened it (queued to the UI task), restore magnification */
+int  g9_afscope_remove(void);                       /* close the view if we opened it (queued to the UI task), restore magnification; 0 cleared, <0 queue failed and state kept for retry */
 int  g9_afscope_press(void);                        /* UI task. 1 = opened, 0 = closed (toggle), <0 refused (G9P_ERR_*) */
 int  g9_afscope_release(void);                      /* UI task. hold mode: closes the view we opened. 0 = nothing to do */
 int  g9_afscope_active(void);                       /* 1 = the view NOVA opened is still open (firmware state 0x1d78c68+3 != 0) */

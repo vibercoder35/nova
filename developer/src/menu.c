@@ -110,6 +110,8 @@ static int list_bot(void) { return touch_mode ? LIST_BOT_TOUCH : LIST_BOT_KEYS; 
 static int home_ft;                                  /* home: the key cursor is on the card's Fine-tune button */
 /* LUT preview */
 static int lp_idx = -2, lp_want = -1; static u32 lp_t; static u32 lp_patch[24], lp_orig[24], lp_wedge[11]; static int lp_ok;
+/* look library side preview of a non-active LUT film */
+static int lf_want = -1; static u32 lf_t;
 static const char *toast_pending;
 /* ---------------------------------------------------------------- helpers */
 static int selectable(const item *it) { return it && it->type != IT_HEADER; }
@@ -154,6 +156,7 @@ static void list_show(int i, int snap)
 static int list_ok(int i);
 static void list_move(int dir, int wrap)
 {
+    if (L.n <= 0) return;
     int s = L.sel, guard = 0;
     do { s += dir; if (s < 0 || s >= L.n) { if (!wrap) return; s = (s + L.n) % L.n; } } while (!list_ok(s) && ++guard < L.n);
     L.sel = s; list_show(s, 0); help_t0 = now;
@@ -448,7 +451,11 @@ static void activate(item *it, int from_touch_x)
     default: break;
     }
 }
-static void lut_set(int idx) { feat_lut_select(idx < 0 ? 0 : idx + 1); lp_idx = -2; menu_toast(cfg.lut ? lut_name[cfg.lut - 1] : "Live LUT off", 1200); }
+static void lut_set(int idx) {
+    feat_lut_select(idx < 0 ? 0 : idx + 1); lp_idx = -2;
+    if (idx >= 0 && !cfg.lut) menu_toast("Could not read that LUT (file missing or not a 3D .cube)", 1800);
+    else menu_toast(cfg.lut ? lut_name[cfg.lut - 1] : "Live LUT off", 1200);
+}
 static void lut_activate(int r, int dx)
 {
     switch (lr_kind[r]) {
@@ -642,6 +649,23 @@ static void lut_preview_tick(void)
     for (int i = 0; i < 11; i++) { int v = i * 255 / 10; lp_wedge[i] = lp_ok ? lut_rgb(lp_tab, PM(v), PM(v), PM(v), 100) : RGB(v, v, v); }
 #undef PM
 }
+/* look library side preview: a non-active LUT film's table is read 220 ms after the row settles, never in draw */
+static void look_preview_tick(void)
+{
+    int f = -1;
+    if (stk[sp].scr == SC_PAGE && L.sel >= 0 && L.sel < nvr) {
+        const vrow *v = &vr[L.sel];
+        int lk = pages_look_preview(v->pg, v->idx);
+        if (lk > 0 && lk != cfg.look && feat_film_is_lut(lk)) f = lk;
+    }
+    int want = f < 0 ? -1 : f * 8;
+    if (want != lf_want) { lf_want = want; lf_t = now; }
+    if (f < 0 || tc.drag) return;
+    int st = feat_film_preview_state(f, 0);
+    if (st == 1) return;
+    if (now - lf_t < (st < 0 ? 1000 : 220)) return;     /* failed read retried once a second */
+    if (!feat_film_preview_fill(f, 0)) lf_t = now;
+}
 /* ---------------------------------------------------------------- touch (touch pass, night 4)
  * Every screen registers its targets while it draws (ui_hit, first band of the frame), so what is on screen is exactly
  * what can be hit. Press: the target under the finger (or the nearest within TOUCH_SLOP) shows its pressed state.
@@ -823,7 +847,7 @@ void menu_tick(u32 now_ms)
         for (int d = 0; d <= 3 && sh_n; d++) { if (c + d < sh_n) can_want(sh_list[c + d]); if (d && c - d >= 0) can_want(sh_list[c - d]); }
     }
     if (s == SC_DETAIL) { spring_step(&dt_spin, 0, dt, 80, 70); can_want(dt_film); }
-    lut_preview_tick(); detail_preview_tick();
+    lut_preview_tick(); detail_preview_tick(); look_preview_tick();
 }
 int menu_animating(void)
 {
@@ -838,7 +862,7 @@ int menu_animating(void)
     if (s == SC_HOME || s == SC_PAGE || s == SC_LUT) m |= L.fling != 0;
     m |= sh_fling != 0 || (picker && pick_list && sh_scroll.x != sh_scroll_to << 16);
     m |= sheet.x != ((picker || confirm || adj) ? Q16(1) : 0) || iris_on() || (tr_on && now - tr_t0 < 260) || tc.down || now - help_t0 < 300 || ui_toast_active(now);
-    m |= lp_want != lp_idx;
+    m |= lp_want != lp_idx || (lf_want >= 0 && feat_film_preview_state(lf_want / 8, 0) == 0);
     return m;
 }
 /* ---------------------------------------------------------------- drawing: shared */

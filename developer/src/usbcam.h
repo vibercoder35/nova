@@ -150,7 +150,8 @@ typedef struct {
     u32 enc_wh, mode, host_alive;                     /* 0xf0; 0xf8 host keep-alive counter (written by the PC, v8)    */
     u32 osd_addr, osd_pic_xy, osd_pic_wh, osd_flags;  /* 0xfc v9 HUD: front OSD buffer (CPU, ARGB 1280x720, stride 5120;
                                                          the LCD shows its top-left 720x480), LCD picture rectangle,
-                                                         flags bit 0 = NOVA option "Webcam: camera HUD (experimental)", bit 1 = valid */
+                                                         flags bit 0 = NOVA option "Webcam: camera HUD (experimental)", bit 1 = LCD valid,
+                                                         bit 2 = TV valid (osd_diag, written by NOVA's task) */
     u32 exp;                                          /* 0x10c recording experiments (written by the PC before a start):
                                                          bit 0 encode during recording, bit 1 small buffers (no R1 use:
                                                          firmware JPEG buffer 0x15144500, budget 0xb000, 2-slot ring in it),

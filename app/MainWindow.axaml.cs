@@ -44,8 +44,14 @@ public partial class MainWindow : Window
         var drop = this.FindControl<Border>("DropZone");
         if (drop != null)
         {
+            drop.AddHandler(DragDrop.DragOverEvent, (_, e) =>
+            {
+                e.DragEffects = e.DataTransfer.TryGetFiles()?.Any() == true ? DragDropEffects.Copy : DragDropEffects.None;
+                e.Handled = true;
+            });
             drop.AddHandler(DragDrop.DropEvent, (_, e) =>
             {
+                e.Handled = true;
                 var f = e.DataTransfer.TryGetFiles()?.FirstOrDefault();
                 var path = f?.TryGetLocalPath();
                 if (!string.IsNullOrEmpty(path)) _vm.ChooseFileDropped(path);

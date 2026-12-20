@@ -38,12 +38,12 @@ def parse_res(res: str) -> tuple[int, int]:
 
 def engine_args(res: str, test: bool = False, fps: float = 30, hud: bool = True):
     """gx80cam options object for the given resolution (test=True: synthetic TestSource of that size).
-    hud=True: the camera HUD follows NOVA's experimental menu option (Off by default); False: never."""
+    hud=True: turn the experimental camera HUD on in the picture; False: off."""
     if test:
         w, h = parse_res(res)
         argv = ["--source", "test", "--width", str(w), "--height", str(h), "--fps", str(fps)]
     else:
-        argv = ["--source", "usb", "--start", "mjpeg", "--res", res, "--stop-on-exit", "--hud", "camera" if hud else "off"]
+        argv = ["--source", "usb", "--start", "mjpeg", "--res", res, "--stop-on-exit", "--hud", "on" if hud else "off"]
     return gx80cam.build_parser().parse_args(argv)
 
 
@@ -256,7 +256,7 @@ def open_outputs(plan: OutputPlan, w: int, h: int, fps: float = 30, factories=No
             outs.append(f[plan.primary]())
         except Exception as e:
             warns.append(primary_failure_text(plan.primary, e))
-    elif plan.why_no_primary:
+    elif plan.why_no_primary and plan.why_no_primary != "virtual camera switched off":
         warns.append("No virtual camera: " + plan.why_no_primary)
     if plan.http:
         try:
@@ -367,9 +367,10 @@ class Engine:
     """
 
     def __init__(self, res: str, test: bool = False, plan: OutputPlan | None = None, events=None,
-                 opener=None, factories=None, fps: float = 30, hud: bool = True):
+                 opener=None, factories=None, fps: float = 30, hud: bool = True, want_virtual: bool = True):
         self.res, self.test, self.fps, self.hud = res, test, fps, hud
-        self.plan = plan if plan is not None else plan_outputs()
+        self.want_virtual = want_virtual
+        self.plan = plan if plan is not None else plan_outputs(want_virtual=want_virtual)
         self.events = events if events is not None else queue.Queue()
         self.opener = opener or open_source
         self.factories = factories
@@ -390,6 +391,10 @@ class Engine:
         t = getattr(p, "t", None) if p is not None else None
         return bool(t is not None and t.is_alive())
 
+    def _src_pending(self) -> bool:
+        """True while a UsbSource is still finishing its deferred cleanup after the worker ended."""
+        return bool(self.src is not None and getattr(self.src, "close_pending", False))
+
     # -- control (any thread)
     def start(self):
         if self.running:
@@ -405,11 +410,11 @@ class Engine:
             self.thread.join(timeout)
             if self.thread.is_alive():
                 return False
-        return not self._pump_alive()
+        return not self._pump_alive() and not self._src_pending()
 
     @property
     def running(self) -> bool:
-        return (self.thread is not None and self.thread.is_alive()) or self._pump_alive()
+        return (self.thread is not None and self.thread.is_alive()) or self._pump_alive() or self._src_pending()
 
     def snapshot(self):
         with self.lock:
@@ -494,6 +499,10 @@ class Engine:
                 src.close()                    # stops the camera-side stream (--stop-on-exit)
             except Exception as e:
                 self._emit("warn", "Stopping the camera stream failed: %s" % e)
+            else:
+                if getattr(src, "close_pending", False):
+                    self._emit("warn", "The USB reader did not stop in time; the USB connection stays owned "
+                                      "until it closes, and a new start is blocked until then.")
             if pump is not None:
                 self.out_written = pump.written
                 try:

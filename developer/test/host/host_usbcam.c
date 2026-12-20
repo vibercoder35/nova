@@ -130,6 +130,25 @@ int main(void)
           "lay_post reports the posted-job count (not the buffer object)");
     lay_on = 0; g_tv = 0; g_enc_on = 0; g_layer_y = 0;
 
+    /* cross-task try-lock: a concurrent caller is skipped; the next caller posts and releases */
+    memset(&hdr_mem, 0, sizeof hdr_mem);
+    H->state = UCAM_ST_RUN; H->format = UCAM_FMT_MJPEG; H->exp = 0; lay_on = 1; lay_synced = 0; lay_base = 0;
+    lay_posted = 0; lay_tick = 0; lay_chg_tick = 0; lay_last_y = 0; memset(lay_desc, 0, sizeof lay_desc);
+    memset(rot_y, 0, sizeof rot_y); lay_busy = 0;
+    g_list_n = 0; g_rec = 0; rec_change_tick = 0; g_tick = 7000; g_enc_calls = 0; g_job_calls = 0;
+    g_enc_on = 1; g_enc_jobs = 0; g_enc_out = 0; g_tv = 0x12340000u; g_layer_y = 0x22220000u;
+    lay_post(0);                                   /* record the layout first */
+    g_tick = 7100; g_layer_y = 0x22221000u;
+    lay_busy = 1;                                  /* other task is inside lay_post */
+    lay_post(0);
+    CHECK(g_job_calls == 0 && lay_posted == 0 && H->st_posted == 0,
+          "lay_post skips while the other task holds the post lock");
+    lay_busy = 0;
+    lay_post(0);
+    CHECK(g_job_calls == 1 && lay_posted == 1 && H->st_posted == 1 && lay_busy == 0,
+          "lay_post posts after the lock is free and releases it");
+    lay_on = 0; g_tv = 0; g_enc_on = 0; g_layer_y = 0; lay_busy = 0;
+
     /* heal_step defers every encoder/TV/HPD action while recording or while the arena is lost */
     att_on = 1; tvc_on = 1; heal_stage = 2; heal_t = 2500; heal_enc_off = 0; g_tick = 2500; g_list_n = 0;
     rec_change_tick = 0; g_rec = 1; g_enc_calls = 0; g_cond_set_calls = 0;

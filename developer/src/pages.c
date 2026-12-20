@@ -37,6 +37,8 @@ static int wrap(const char *s, int x, int y, int w, u32 c)
     return lines;
 }
 static int preview_look = -1;            /* look shown in the side panel; -1 = the active one */
+static int curve_ys[240], curve_yl[240];
+int pages_test_curve(int i, int which) { return i >= 0 && i < 240 ? (which ? curve_yl[i] : curve_ys[i]) : 0; }   /* side panel curve height at x index i (after a page draw) */
 static void curve_panel(const page *p, int sel, int x, int y, int w, int h)
 {
     (void)p; (void)sel; (void)h; int lk = preview_look >= 0 ? preview_look : cfg.look;
@@ -46,18 +48,18 @@ static void curve_panel(const page *p, int sel, int x, int y, int w, int h)
     g_rrect(gx, gy, gw, gh, 8, RGB(20,20,24));
     for (int i = 1; i < 4; i++) { g_fill(gx + gw * i / 4, gy + 4, 1, gh - 8, T.line); g_fill(gx + 4, gy + gh * i / 4, gw - 8, 1, T.line); }
     /* x axis in stops: 10 stops below sensor clip across the width; y linear output */
-    static int ys[240], yl[240]; int W = gw - 8, H = gh - 10;
+    int W = gw - 8, H = gh - 10;
     static u32 ckey; u32 key = 0x811c9dc5u ^ (u32)lk ^ ((u32)gx << 10) ^ ((u32)gy << 20);       /* the curve is recomputed only when something it depends on changed, not for every band of every frame */
-    { const u8 *q = (const u8 *)&cfg; for (unsigned i = 0; i < sizeof cfg; i++) key = (key ^ q[i]) * 0x01000193u; key ^= (u32)tone_active() << 1; key |= 1; }
+    { const u8 *q = (const u8 *)&cfg; for (unsigned i = 0; i < sizeof cfg; i++) key = (key ^ q[i]) * 0x01000193u; key ^= (u32)tone_active() << 1; key ^= feat_film_preview_ver() * 0x01000193u; key |= 1; }
     if (key != ckey) { ckey = key;
     static const u16 P2[17] = {65535,62757,60097,57550,55109,52773,50535,48393,46341,44376,42495,40693,38968,37316,35734,34219,32768};   /* 2^(-k/16) * 65536 */
     for (int i = 0; i < W; i++) {
         u32 st = (u32)(10 * 256) * (u32)(W - 1 - i) / (u32)(W - 1), si = st >> 8, fr = st & 255, k = fr >> 4, f = fr & 15;
         u32 m = (P2[k] * (16 - f) + P2[k + 1] * f) >> 4;                 /* 2^(-frac) in 0.16 */
         u32 xin = (u32)(((unsigned long long)(16384u >> si) * m) >> 16);
-        ys[i] = (gy + gh - 5) * 16 - look_curve_y(-1, (int)xin) * H / 1024; yl[i] = (gy + gh - 5) * 16 - look_curve_y(lk, (int)xin) * H / 1024;
+        curve_ys[i] = (gy + gh - 5) * 16 - look_curve_y(-1, (int)xin) * H / 1024; curve_yl[i] = (gy + gh - 5) * 16 - look_curve_y(lk, (int)xin) * H / 1024;
     } }
-    for (int pass = 0; pass < 2; pass++) { const int *v = pass ? yl : ys; u32 col = pass ? T.accent : T.dim; int th = pass ? 22 : 12;   /* half thickness in 1/16 px */
+    for (int pass = 0; pass < 2; pass++) { const int *v = pass ? curve_yl : curve_ys; u32 col = pass ? T.accent : T.dim; int th = pass ? 22 : 12;   /* half thickness in 1/16 px */
         for (int i = 0; i < W; i++) { int a = v[i > 0 ? i - 1 : 0], b2 = v[i], lo = a < b2 ? a : b2, hi = a < b2 ? b2 : a;
             for (int py = (lo - th) / 16 - 1; py <= (hi + th) / 16 + 1; py++) { int c16 = py * 16 + 8, d = c16 < lo ? lo - c16 : (c16 > hi ? c16 - hi : 0), cov = (th + 8 - d) * 255 / 16;
                 if (cov <= 0) continue; if (cov > 255) cov = 255; g_plot(gx + 4 + i, py, (col & 0xffffff) | ((u32)cov << 24)); } } }
@@ -67,7 +69,8 @@ static void curve_panel(const page *p, int sel, int x, int y, int w, int h)
         const look *L = look_get(lk); char b[40]; b[0] = 0;
         yy += 19 * wrap(L->desc, x + 16, yy, w - 32, T.dim) + 8;
         g_text(&F_SMALL, x + 16, yy, L->group < N_LOOK_GROUPS ? look_groups[L->group] : "My looks", T.text);
-        b[0] = 0; s_cat(b, "Mix "); fmt_int(b + 4, cfg.look_strength); s_cat(b, "%"); g_text_r(&F_SMALL, x + w - 16, yy, b, T.text);
+        int mix = lk != cfg.look && feat_film_is_lut(lk) ? 100 : cfg.look_strength;
+        b[0] = 0; s_cat(b, "Mix "); fmt_int(b + 4, mix); s_cat(b, "%"); g_text_r(&F_SMALL, x + w - 16, yy, b, T.text);
     } else wrap("The camera's own curve for the selected Photo Style.", x + 16, yy, w - 32, T.dim);
 }
 /* ---- browsers: looks and Live LUTs grouped by category; item.min carries the index ---- */
@@ -78,6 +81,7 @@ static const char *inf_lut_on(item *it) { return cfg.lut == it->min ? "Active" :
 static void pick_look(item *it) { cfg.look = cfg.look == it->min ? 0 : it->min; feat_apply_look(); menu_toast(cfg.look ? look_get(cfg.look)->name : "Look off", 1200); }
 static void pick_lut(item *it) { feat_lut_select(cfg.lut == it->min ? 0 : it->min); menu_toast(cfg.lut ? lut_name[cfg.lut - 1] : (it->min ? "Could not load LUT" : "LUT off"), 1200); }
 static void look_side(const page *p, int sel, int x, int y, int w, int h) { preview_look = p->items[sel].min; curve_panel(p, sel, x, y, w, h); preview_look = -1; }
+int pages_look_preview(const page *p, int sel) { return p && p->side == look_side && sel >= 0 && sel < p->n ? p->items[sel].min : -1; }
 static const char *inf_cur_look(item *it) { (void)it; return cfg.look ? look_get(cfg.look)->name : "Off"; }
 static const char *inf_cur_lut(item *it) { (void)it; return (cfg.lut > 0 && cfg.lut <= n_luts) ? lut_name[cfg.lut - 1] : (n_luts ? "Off" : "No NOVALUTS.BIN"); }
 static page pg_lut_browser = {"Live LUT library", IC_LAYERS, lut_index, 1, 0};

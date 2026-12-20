@@ -66,6 +66,7 @@
           <TextBlock Text="{Binding Outputs}" IsVisible="{Binding HasOutputs}" Classes="muted" FontSize="12.5" TextWrapping="Wrap" />
         </StackPanel>
         <StackPanel Grid.Column="2" Spacing="6" VerticalAlignment="Center">
+          <CheckBox Content="Virtual camera" IsChecked="{Binding UseVirtual}" IsEnabled="{Binding Idle}" FontSize="13" />
           <CheckBox Content="Camera HUD (experimental)" IsChecked="{Binding UseHud}" IsEnabled="{Binding Idle}" FontSize="13" />
           <CheckBox Content="Test picture (no camera)" IsChecked="{Binding UseTest}" IsEnabled="{Binding Idle}" FontSize="13" />
         </StackPanel>

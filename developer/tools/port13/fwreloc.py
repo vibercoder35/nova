@@ -26,6 +26,7 @@ import numpy as np
 ROOT = os.path.abspath(os.environ.get('GX80_ROOT', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..')))   # firmware workspace (bring your own, see developer/DEVELOPERS.md)
 D12 = ROOT + '/decrypted_v12/'; D13 = ROOT + '/decrypted_v13/'
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cache', 'fwreloc.pkl')
+CACHE_VERSION = 2      # bump when the model format or relocation rules change
 BASE = 0x20000; CODE_END = 0x437000; K = 12
 PB = {'postboot1': 0x920000, 'postboot2': 0xd20000, 'postboot5': 0x1360000}
 NOVA_OWN = [(0x7dd2dc, 0x920000), (0x3cac8, 0x40000)]   # v1.2 program image ends at 0x7dd2c7 (v1.3: 0x7dd3d7!)
@@ -72,9 +73,10 @@ def arm_movwt(b, o):
 def t32_mov16(b, o):          # Thumb-2 movw/movt: returns (is_movt, rd, imm16)
     if o < 0 or o + 4 > len(b): return None
     h1 = u16(b, o); h2 = u16(b, o + 2)
-    if (h1 & 0xfb70) == 0xf240 or (h1 & 0xfb70) == 0xf2c0:
+    op = h1 & 0xfbf0           # 11110 i 10x100 imm4; the bit at 0x80 selects movt
+    if op in (0xf240, 0xf2c0) and (h2 & 0x8000) == 0:   # h2 = 0 imm3 Rd imm8 (b.w/bl have bit 15 set)
         imm = ((h1 & 0xf) << 12) | (((h1 >> 10) & 1) << 11) | (((h2 >> 12) & 7) << 8) | (h2 & 0xff)
-        return ((h1 & 0xfb70) == 0xf2c0, (h2 >> 8) & 0xf, imm)
+        return (op == 0xf2c0, (h2 >> 8) & 0xf, imm)
     return None
 
 def thumb_movwt(b, o):
@@ -87,16 +89,42 @@ def thumb_movwt(b, o):
 
 class Reloc:
     def __init__(self, rebuild=False):
+        self._load_images()
+        sig = self._cache_signature()
+        self.cache_version = CACHE_VERSION; self.cache_sig = sig
         if not rebuild and os.path.exists(CACHE):
-            self.__dict__.update(pickle.load(open(CACHE, 'rb'))); self._load_images(); return
-        self._load_images(); self._build()
+            try:
+                with open(CACHE, 'rb') as f: cached = pickle.load(f)
+            except Exception:
+                cached = None
+            if isinstance(cached, dict) and cached.get('cache_version') == CACHE_VERSION and cached.get('cache_sig') == sig:
+                self.__dict__.update(cached); return
+        self._build()
         os.makedirs(os.path.dirname(CACHE), exist_ok=True)
         keep = {k: v for k, v in self.__dict__.items() if not k.startswith('img')}
-        pickle.dump(keep, open(CACHE, 'wb'))
+        tmp = CACHE + '.%d.tmp' % os.getpid()
+        try:
+            with open(tmp, 'wb') as f: pickle.dump(keep, f)
+            os.replace(tmp, CACHE)
+        finally:
+            if os.path.exists(tmp):
+                try: os.remove(tmp)
+                except OSError: pass
 
     def _load_images(self):
         self.img12 = open(D12 + 'program.plaintext.bin', 'rb').read(); self.img13 = open(D13 + 'program.plaintext.bin', 'rb').read()
         self.imgpb = {base: (open(D12 + n + '.plaintext.bin', 'rb').read(), open(D13 + n + '.plaintext.bin', 'rb').read()) for n, base in PB.items()}
+
+    def _cache_signature(self):
+        """Hash every input image so a changed firmware or tool version rebuilds a stale cache."""
+        h = hashlib.sha256()
+        for path in (D12 + 'program.plaintext.bin', D13 + 'program.plaintext.bin',
+                     D12 + 'postboot1.plaintext.bin', D13 + 'postboot1.plaintext.bin',
+                     D12 + 'postboot2.plaintext.bin', D13 + 'postboot2.plaintext.bin',
+                     D12 + 'postboot5.plaintext.bin', D13 + 'postboot5.plaintext.bin'):
+            with open(path, 'rb') as f:
+                for chunk in iter(lambda: f.read(1 << 20), b''): h.update(chunk)
+        return h.hexdigest()
 
     # ------------------------------------------------------------------------------------------------ model build
     def _anchors(self, b12, b13):
@@ -357,7 +385,7 @@ class Reloc:
     def bytes13(self, a, n): return self._bytes(a, n, 1)
     def _bytes(self, a, n, v):
         a0 = a & ~1
-        if BASE <= a0 < 0x920000 and not (0x40000 <= a0 < 0x56000 and False): b = (self.img12, self.img13)[v]; return b[a0 - BASE:a0 - BASE + n]
+        if BASE <= a0 < 0x920000 and not (0x40000 <= a0 < 0x56000): b = (self.img12, self.img13)[v]; return b[a0 - BASE:a0 - BASE + n]
         for base, imgs in self.imgpb.items():
             if base <= a0 < base + len(imgs[0]): return imgs[v][a0 - base:a0 - base + n]
         return None

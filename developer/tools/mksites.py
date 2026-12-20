@@ -27,7 +27,24 @@ CALL = re.compile(r'\b(?:%s)\s*\(\s*(?:\(u32\))?\s*([A-Za-z_][A-Za-z_0-9]*(?:\[[
 DEF = re.compile(r'#define\s+([A-Za-z_][A-Za-z_0-9]*)\s+\(?\s*(0x[0-9a-fA-F]+)u?\s*\)?')
 ROW = re.compile(r'\{\s*(0x[0-9a-fA-F]{6,8})u?\s*,')
 def persistent(a): return 0x20000 <= a < 0x7d0000 or 0x920000 <= a < 0x1d00000
-def strip(t): return re.sub(r'//[^\n]*', '', re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), t, flags=re.S))
+def strip(t):
+    """Blank C comments (same length, newlines kept) without touching string/char literals such as "http://..."."""
+    out = list(t); i = 0; n = len(t)
+    def blank(a, b):
+        for k in range(a, b):
+            if out[k] != '\n': out[k] = ' '
+    while i < n:
+        c = t[i]
+        if t.startswith('/*', i):
+            j = t.find('*/', i + 2); j = n if j < 0 else j + 2; blank(i, j); i = j; continue
+        if t.startswith('//', i):
+            j = t.find('\n', i); j = n if j < 0 else j; blank(i, j); i = j; continue
+        if c in ('"', "'"):
+            j = i + 1
+            while j < n and t[j] != c and t[j] != '\n': j += 2 if t[j] == '\\' else 1
+            i = j + 1; continue
+        i += 1
+    return ''.join(out)
 texts = {fn: strip(open(os.path.join(SRC, fn), errors='replace').read()) for fn in sorted(os.listdir(SRC))
          if fn.endswith(('.c', '.h', '.inc')) and fn not in ('fwid.h', 'fwdisp.c', 'unhook.h', 'unhook_tab.inc')}
 defs = {}

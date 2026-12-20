@@ -200,6 +200,17 @@ static int apply_blob(const char *path)
 #define F32_2M16  0x37800000u
 typedef u32 (*fw_create_t)(u32, u32, u32, u32, u32, u32, u32);
 typedef void (*fw_append_t)(u32, u32, const u8 *, const void *);
+#ifdef T2_HOST
+static u32 t2_host_vg_create(u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6)
+{ (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 1u; }
+static void t2_host_vg_append(u32 path, u32 ns, const u8 *seg, const void *co)
+{ (void)path; (void)ns; (void)seg; (void)co; }
+#define T2_VG_CREATE t2_host_vg_create
+#define T2_VG_APPEND t2_host_vg_append
+#else
+#define T2_VG_CREATE ((fw_create_t)FW_VG_CREATE)
+#define T2_VG_APPEND ((fw_append_t)FW_VG_APPEND)
+#endif
 
 static const u8 *g_dcw;
 static volatile int g_font_state;
@@ -268,6 +279,24 @@ static int ours(const u8 *attr, const u16 *codes, u32 n)
     for (u32 i = 0; i < n; i++) if (!glyph(st, codes[i])) return 0;
     return 1;
 }
+/* floor(x * scale / 100) without 32-bit overflow (T2_TEXT_SCALE is a shrink percentage, normally <= 100).
+ * x = sum(glyph widths) * attr[0] fits u32 for the 200-code cap and a u16 glyph width. */
+static u32 scale_percent(u32 x, u32 scale)
+{
+    if (scale <= 100u) {
+        u32 q = x / 100u, r = x % 100u;
+        return q * scale + (r * scale) / 100u;
+    }
+    u32 whole = scale / 100u, rem = scale % 100u;
+    if (whole && x > 0xffffffffu / whole) return 0xffffffffu;
+    return x * whole + (x / 100u) * rem + ((x % 100u) * rem) / 100u;
+}
+static i32 sat_add_i32(i32 a, i32 b)
+{
+    if (b > 0 && a > 0x7fffffff - b) return 0x7fffffff;
+    if (b < 0 && a < (-0x7fffffff - 1) - b) return (i32)(-0x7fffffff - 1);
+    return a + b;
+}
 int t2_dcw_measure(const u8 *attr, const u16 *codes, u32 len, i32 *w, i32 *h)
 {
     u32 sum = 0;
@@ -275,7 +304,8 @@ int t2_dcw_measure(const u8 *attr, const u16 *codes, u32 len, i32 *w, i32 *h)
     if (!ours(attr, codes, len)) return orig_measure(attr, codes, len, w, h);
     u32 st = attr[3] ? 1 : 0;
     for (u32 i = 0; i < len; i++) sum += r16a(glyph(st, codes[i]));
-    *w = (i32)((sum * attr[0] * T2_TEXT_SCALE / 100 + 500) / 1000);
+    u32 prod = sum * (u32)attr[0];                 /* <= 200 * 65535 * 255: fits u32 */
+    *w = (i32)((scale_percent(prod, (u32)T2_TEXT_SCALE) + 500u) / 1000u);
     *h = attr[1];
     return 0;
 }
@@ -288,7 +318,7 @@ u32 t2_dcw_path(const u8 *attr, const u16 *codes, u32 *yoff, u32 *vscale)
     i32 kx = (i32)(((u32)attr[0] << 16) * T2_TEXT_SCALE / 100000), ky = (i32)(((u32)attr[1] << 16) * T2_TEXT_SCALE / 100000), pen = 0;
     /* baseline (em units of the requested box): stock 826 at 100 %; 476 + 350 * scale keeps the cap centre fixed */
     i32 base = (i32)((476 + 350 * T2_TEXT_SCALE / 100) * (((u32)attr[1] << 16) / 1000));
-    u32 path = ((fw_create_t)FW_VG_CREATE)(0, VG_PATH_DATATYPE_S_32, F32_2M16, 0, 0, 0, 0xfff);
+    u32 path = T2_VG_CREATE(0, VG_PATH_DATATYPE_S_32, F32_2M16, 0, 0, 0, 0xfff);
     if (!path) return 0;
     for (u32 i = 0; i < n; i++) {
         const u8 *g = glyph(st, codes[i]);
@@ -297,12 +327,14 @@ u32 t2_dcw_path(const u8 *attr, const u16 *codes, u32 *yoff, u32 *vscale)
         if (ns && nc <= MAXC && ns <= sizeof g_seg) {
             for (u32 k = 0; k < nc; k += 2) {
                 i32 x = *(const i16 *)(cp + 2 * k), y = *(const i16 *)(cp + 2 * k + 2);
-                g_co[k] = pen + x * kx; g_co[k + 1] = base - y * ky;
+                g_co[k] = sat_add_i32(pen, x * kx); g_co[k + 1] = sat_add_i32(base, -(y * ky));
             }
             for (u32 k = 0; k < ns; k++) g_seg[k] = sg[k];
-            ((fw_append_t)FW_VG_APPEND)(path, ns, g_seg, g_co);
+            T2_VG_APPEND(path, ns, g_seg, g_co);
         }
-        pen += (i32)r16a(g) * kx;
+        u32 adv = (u32)r16a(g) * (u32)kx;          /* <= 65535 * kx: fits u32 */
+        if (adv > 0x7fffffffu - (u32)pen) pen = 0x7fffffff;
+        else pen = sat_add_i32(pen, (i32)adv);
     }
     if (yoff) *yoff = 0;
     if (vscale) *vscale = F32_ONE;

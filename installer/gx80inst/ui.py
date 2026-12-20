@@ -34,16 +34,28 @@ class UI:
 
     # ------------------------------------------------------------------ log
     def log(self, msg: str) -> None:
-        if self._log:
-            ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not self._log:
+            return
+        ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
             for line in str(msg).splitlines() or [""]:
                 self._log.write(f"{ts} {line}\n")
             self._log.flush()
+        except OSError as e:
+            self.log_error = self.log_error or str(e)
+            log, self._log = self._log, None
+            try:
+                log.close()
+            except OSError:
+                pass
 
     def close(self) -> None:
         if self._log:
-            self._log.close()
-            self._log = None
+            log, self._log = self._log, None
+            try:
+                log.close()
+            except OSError as e:
+                self.log_error = self.log_error or str(e)
 
     # ------------------------------------------------------------------ output
     def say(self, msg: str = "") -> None:

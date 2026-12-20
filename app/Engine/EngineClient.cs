@@ -137,10 +137,30 @@ public class EngineClient : IDisposable
             }
             else if (dbl)
             {
-                if (c == '"') dbl = false;
-                else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '"' || command[i + 1] == '\\')) cur.Append(command[++i]);
-                else cur.Append(c);
-                token = true;
+                if (c == '"') { dbl = false; token = true; }
+                else if (c == '\\')
+                {
+                    var n = 0;
+                    while (i + n < command.Length && command[i + n] == '\\') n++;
+                    if (i + n < command.Length && command[i + n] == '"')
+                    {
+                        if ((n % 2 == 1) && command.IndexOf('"', i + n + 1) < 0)
+                        {
+                            // A single trailing backslash before the closing quote stays a literal backslash.
+                            cur.Append('\\', n);
+                            i += n - 1;
+                        }
+                        else
+                        {
+                            cur.Append('\\', n / 2);
+                            if (n % 2 == 1) { cur.Append('"'); i += n; }   // an odd run escapes the inner quote
+                            else i += n - 1;                                // an even run closes the quoted argument
+                        }
+                    }
+                    else { cur.Append('\\', n); i += n - 1; }
+                    token = true;
+                }
+                else { cur.Append(c); token = true; }
             }
             else if (c == '\'') { single = true; token = true; }
             else if (c == '"') { dbl = true; token = true; }

@@ -53,16 +53,38 @@ int main(void)
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     void *keypage = mmap((void *)(0x1651dau & ~0xfffu), 0x1000u, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *s2page = mmap((void *)0x1f5d000u, 0x2000u, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *cardpage = mmap((void *)0x1d78000u, 0x1000u, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *tickspage = mmap((void *)0x32000u, 0x2000u, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     CHECK(irq_page != MAP_FAILED && jpage != MAP_FAILED && target != MAP_FAILED &&
-          ippage != MAP_FAILED && touchpage != MAP_FAILED && dcache_page != MAP_FAILED && keypage != MAP_FAILED,
+          ippage != MAP_FAILED && touchpage != MAP_FAILED && dcache_page != MAP_FAILED && keypage != MAP_FAILED &&
+          s2page != MAP_FAILED && cardpage != MAP_FAILED && tickspage != MAP_FAILED,
           "fw host mappings");
     if (irq_page == MAP_FAILED || jpage == MAP_FAILED || target == MAP_FAILED ||
-        ippage == MAP_FAILED || touchpage == MAP_FAILED || dcache_page == MAP_FAILED || keypage == MAP_FAILED) return 1;
+        ippage == MAP_FAILED || touchpage == MAP_FAILED || dcache_page == MAP_FAILED || keypage == MAP_FAILED ||
+        s2page == MAP_FAILED || cardpage == MAP_FAILED || tickspage == MAP_FAILED) return 1;
     put_i386_inc((void *)0x31cccu, &irq_locks, 1);
     put_i386_inc((void *)0x31d60u, &irq_restores, 1);
     { unsigned char *dc = (unsigned char *)dcache_page + (0x43413cu & 0xfffu);   /* dcache_clean() inside the mapped page */
       dc[0] = 0xf3; dc[1] = 0x0f; dc[2] = 0x1e; dc[3] = 0xfa;    /* endbr64 */
       dc[4] = 0xc3; }                                            /* ret */
+    { unsigned char *t = (unsigned char *)tickspage + (0x325e9u & 0xfffu);   /* sys_ticks() (Thumb bit set): endbr64; mov eax,0x100000; ret */
+      t[0] = 0xf3; t[1] = 0x0f; t[2] = 0x1e; t[3] = 0xfa; t[4] = 0xb8; t[5] = 0x00; t[6] = 0x00; t[7] = 0x10; t[8] = 0x00; t[9] = 0xc3; }
+
+    /* open-stream file calls obey the recording/card gate before touching the firmware file system */
+    g_stream_open = 1;
+    *(volatile u8 *)(0x1f5d0c8u + 0x3d1u) = 1; *(volatile u8 *)0x1d78682u = 1;   /* recording, card present */
+    CHECK(p_fread((void *)target, 4) == -1 && p_fseek(0) == -1 && p_fsize() == -1,
+          "open-stream read/seek/size refuse while recording");
+    *(volatile u8 *)(0x1f5d0c8u + 0x3d1u) = 0;
+    CHECK(p_fread((void *)target, 4) == -1 && p_fseek(0) == -1 && p_fsize() == -1,
+          "open-stream read/seek/size refuse during the post-recording quiet period");
+    *(volatile u8 *)0x1d78682u = 0;                                               /* card removed */
+    CHECK(nova_fs_ok() == 0 && g_stream_open == 0 && p_fread((void *)target, 4) == -1 && p_fsize() == -1,
+          "card removal drops the open stream and blocks open-stream calls");
 
     /* q_push protects its slot write and head update with irq_lock/irq_restore */
     q_head = q_tail = 0; irq_locks = irq_restores = 0;

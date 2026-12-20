@@ -92,6 +92,7 @@ class Flow:
         self.result_line = ""
         self.pending_key_problem = None
         self._official_paths: dict[str, Path] = {}
+        self._sim_target: Optional[str] = None      # dry-run + real camera: state after a simulated update
 
     # ------------------------------------------------------------ prompt helpers (automatic in dry-run)
     def _pause(self, msg: str) -> str:
@@ -169,8 +170,27 @@ class Flow:
         base = "".join(c for c in (model or "") if c.isalnum())[:20] or "camera"
         return base + secrets.token_hex(4).upper()
 
+    def _overlay_simulated_state(self, facts: CameraFacts) -> None:
+        """dry-run --real-camera: after a simulated update the real camera keeps its old state, so show the
+        post-update blocks/loader status for the following checks (the initial read stays real)."""
+        target = self._sim_target
+        if not target or not self.dry_run:
+            return
+        prof = self.t.profile(facts.version_word) if facts.version_word is not None else None
+        if prof is None:
+            return
+        b = prof["blocks"]
+        facts.blocks["key"] = b["key"]["custom"] if target in ("keyed", "installed") else b["key"]["official"]
+        loader = target == "installed"
+        facts.blocks["hook"] = b["hook"]["loader" if loader else "official"]
+        facts.blocks["ldr"] = b["ldr"]["loader" if loader else "official"]
+        if loader:
+            e = prof["test_payload"]["expect"]
+            facts.loader_status = (e["open_rc"], e["bytes_read"], h(e["ret"]), e["min_tries"], h(e["cell"]))
+
     def check(self, quiet: bool = False) -> Decision:
         facts = self.cam.facts()
+        self._overlay_simulated_state(facts)
         self.last_facts = facts
         strings = facts.usb_strings if isinstance(facts.usb_strings, dict) else {}
         d = decide(self.t, facts)
@@ -372,7 +392,7 @@ class Flow:
             if not self.dry_run:
                 self.ui.require_yes("Remove NOVA and go back to Panasonic firmware?")
         self.phase_names = ["Connect", "Prepare card", "Remove", "Finish"]
-        self.steps_total = 4
+        self.steps_total = 5
         self._step("connect and check the camera", phase=0)
         d = self._connect_and_check(first=True, screen=dict(
             key="connect", icon="usb", headline="Connect your camera",
@@ -466,6 +486,8 @@ class Flow:
             return self._stop(EXIT_VERIFY, "the update did not finish normally")
         if (self.dry_run or self.demo) and hasattr(self.cam, "simulate_flash"):
             self.cam.simulate_flash("stock")
+        elif self.dry_run:
+            self._sim_target = "stock"
         self._step("check the camera", phase=3)
         d = self._connect_and_check(screen=dict(
             key="uninstall-after", icon="usb", headline="Reconnect the camera",
@@ -477,8 +499,11 @@ class Flow:
             self.ui.say(f"STOP: after the update the camera is not back to Panasonic's firmware "
                         f"({STATE_TEXT.get(d.state, d.state)}).")
             return self._stop(EXIT_VERIFY, "the camera is not stock after the update")
+        self._step("clean up the card", phase=3)
+        self.prepare_card(prof, "cleanup")
         self._save("nova removed", done=True)
         self.next_steps = ["NOVA is gone. To use NOVA again, run this installer and choose Install.",
+                           "The restore firmware file was moved to GX80HOLD on the card.",
                            "You can take the card out; the camera now starts with Panasonic's firmware."]
         self.result_line = "DONE: NOVA was removed; the camera is back to Panasonic firmware " + prof["label"] + "."
         return EXIT_OK
@@ -818,9 +843,14 @@ class Flow:
             else:
                 self._pause("When the card is in the computer,")
             self._working("Looking for the card…")
-            cards = self.card_finder()
-            if modern and cards and hasattr(self.ui, "select"):
-                picked = self._pick_card(cards)
+            raw_cards = self.card_finder()
+            cards = [Path(info["path"]) for info in cardmod.candidate_cards(
+                lambda: raw_cards, removable_check=cardmod.linux_volume_removable)]
+            if raw_cards and not cards:
+                self.ui.warn("The volume(s) found have a DCIM folder, but they are on an ordinary or fixed disk, "
+                             "not a removable camera card; they are not offered.")
+            if modern and raw_cards and hasattr(self.ui, "select"):
+                picked = self._pick_card(raw_cards)
                 if picked is not None:
                     self.ui.say(f"Card chosen: {picked}")
                     return picked
@@ -880,6 +910,9 @@ class Flow:
             if purpose == "final":
                 self.ui.say(f"  [dry-run] final card: {prof['card_name']} and the test GX80LDR.BIN moved to GX80HOLD/"
                             + (f", then NOVA release {self.nova_zip.name} installed" if self.nova_zip else ""))
+            elif purpose == "cleanup":
+                self.ui.say("  [dry-run] card cleanup: restore firmware files and unfinished-write leftovers "
+                            "moved to GX80HOLD/")
             else:
                 self.ui.say(f"  [dry-run] card layout for {purpose}: " + ", ".join(w[0] for w in writes)
                             + " in the card root; every other file in the card root moved to GX80HOLD/")
@@ -1033,6 +1066,8 @@ class Flow:
             return self._stop(EXIT_VERIFY, "the update did not finish normally")
         if (self.dry_run or self.demo) and hasattr(self.cam, "simulate_flash"):
             self.cam.simulate_flash(target)
+        elif self.dry_run:
+            self._sim_target = target
         self._save(f"firmware update {i} of {n} done (camera reported by user)")
 
         if not self._modern():

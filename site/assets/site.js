@@ -1,6 +1,7 @@
 // NOVA website: platform tabs (the page works without this script: all panels are shown)
-function pickPlatform(ua) {
+function pickPlatform(ua, touch) {
   if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return null;   // phones and tablets: keep the first tab
+  if (/Mac/.test(ua) && touch) return null;                       // iPadOS Safari desktop mode reports a Mac UA
   return /Windows/.test(ua) ? 'win' : /Mac/.test(ua) ? 'mac' : /Linux/.test(ua) ? 'linux' : null;
 }
 document.documentElement.classList.remove('js-off');
@@ -29,7 +30,7 @@ document.querySelectorAll('.tabs').forEach(function (box) {
     });
   });
   // pre-select the visitor's platform
-  var pick = pickPlatform(navigator.userAgent);
+  var pick = pickPlatform(navigator.userAgent, (navigator.maxTouchPoints || 0) > 1);
   var start = pick && box.querySelector('[data-os="' + pick + '"]');
   show(start || tabs[0]);
 });

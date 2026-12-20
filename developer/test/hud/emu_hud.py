@@ -6,11 +6,29 @@ usage: emu_hud.py   (build first: ./build.sh)
 mod/test/hud: the same test against the integrated mod/src/hud.c, plus the integration additions (suspend, recheck).
 night 4: the HUD composes from the swap funnel 0x964408 (src/disp.c) instead of a hook at 0x966d08; the hold / menu-frame
 checks are replaced by the menu-ownership checks of disp.c (own = frozen funnel, release = one swap + copy)."""
-import struct, os, sys
+import struct, os, sys, re
 from unicorn import *
 from unicorn.arm_const import *
-H = os.path.dirname(os.path.abspath(__file__)); G = H + '/../../..'
-while not os.path.isdir(G + '/decrypted_v12') and len(os.path.abspath(G)) > 1: G += '/..'   # night 4: also from a working copy under tmp/
+
+def _find_root(start):
+    env = os.environ.get('GX80_ROOT')
+    if env and os.path.isdir(os.path.join(env, 'decrypted_v12')): return os.path.abspath(env)
+    g = os.path.abspath(start)
+    while not os.path.isdir(os.path.join(g, 'decrypted_v12')) and len(os.path.abspath(g)) > 1:
+        g = os.path.dirname(g)
+    return g
+
+def _free_ram_start(mod):
+    """Start of NOVA/free RAM for the firmware version being tested (v1.2: 0x7dd2dc, v1.3: 0x7dd3e0)."""
+    for p in (os.path.join(mod, 'emu.py'), os.path.join(os.path.dirname(mod), 'emu.py'), os.path.join(os.path.dirname(mod), 'mod', 'emu.py')):
+        if os.path.exists(p):
+            m = re.search(r"mem_write\((0x[0-9a-fA-F]+),\s*b'\\xff'", open(p, errors='replace').read())
+            if m: return int(m.group(1), 16)
+    return 0x7dd2dc
+
+H = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.dirname(os.path.dirname(H))
+G = _find_root(H + '/../../..')   # night 4: also from a working copy under tmp/
+FREE = _free_ram_start(MOD)
 DV = G + '/decrypted_v12/'; DU = G + '/dumps/'
 SYM = {l.split()[2]: int(l.split()[0], 16) for l in open(H + '/hudtest.sym') if len(l.split()) == 3}
 mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB); mu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_A15)
@@ -20,7 +38,7 @@ mu.mem_write(0x20000, open(DV + 'program.plaintext.bin', 'rb').read())
 mu.mem_write(0x920000, open(DV + 'postboot1.plaintext.bin', 'rb').read()[:0x3d0324])
 for base, f in [(0x1d00000, 'live_data_1d00000.bin'), (0x2100000, 'live_heap_2100000.bin'), (0x3a00000, 'live_3a00000.bin')]:
     mu.mem_write(base, open(DU + f, 'rb').read())
-mu.mem_write(0x7dd2dc, b'\0' * (0x920000 - 0x7dd2dc)); mu.mem_write(0x880000, open(H + '/hudtest.bin', 'rb').read())   # free RAM tail: zero (our .bss)
+mu.mem_write(FREE, b'\0' * (0x920000 - FREE)); mu.mem_write(0x880000, open(H + '/hudtest.bin', 'rb').read())   # free RAM tail: zero (our .bss)
 RET = 0x7ff0000
 def R(r): return mu.reg_read(r)
 def u32(a): return struct.unpack('<I', mu.mem_read(a, 4))[0]

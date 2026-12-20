@@ -1,7 +1,9 @@
 /* Host test for pstyle.c: row/family restores keep foreign pointer/bytes untouched. */
 #include <stdio.h>
 #include <string.h>
+#define PS_HOST 1
 #include "../src/pstyle.c"
+#include "../src/monograin.c"
 
 static u8 desc[PS_DESC_ROWS * 0x18], fam[PS_FAMILIES * PS_FAMILY_SIZE];
 static int in_desc(u32 a) { return a >= PS_DESC_TABLE && a < PS_DESC_TABLE + sizeof desc; }
@@ -58,6 +60,29 @@ int main(void)
     pstyle_restore_family(0);
     CHECK(fam[0x100] == (u8)(rom_fam[0x100] ^ 0xffu), "restored family releases ownership of a foreign byte");
     CHECK(sizeof fam_mine + sizeof fam_touch + sizeof fam_src <= 1800u, "family ownership state stays under 1.8 KiB");
+
+    /* L.Monochrome D: A/C/D records are distinct per row and all owned for restore */
+    seed();
+    CHECK(mg_lmonod_install() == 0 && mg_lmonod_active(), "monograin installs L.Monochrome D records");
+    {
+        u32 b = PS_DESC_TABLE + 0x18u * 0x2au;
+        u32 a = p_peek32(b + 4), c = p_peek32(b + 12), d = p_peek32(b + 16);
+        CHECK(c == (u32)lmonod_rec[1] && d == (u32)lmonod_rec[2] && a != c && c != d && a != d,
+              "monograin C/D point at their distinct records and stay tracked");
+        CHECK(!pstyle_row_is_rom(0x2au) && !pstyle_row_is_rom(0x2bu) && !pstyle_row_is_rom(0x2cu),
+              "monograin changes all stills C/D rows");
+    }
+    mg_lmonod_remove();
+    CHECK(pstyle_row_is_rom(0x29u) && pstyle_row_is_rom(0x2au) && pstyle_row_is_rom(0x2bu) && pstyle_row_is_rom(0x2cu),
+          "monograin remove restores every A/C/D pointer to ROM");
+    /* a foreign writer replacing a tracked C pointer is left untouched by restore */
+    CHECK(mg_lmonod_install() == 0, "monograin installs again after clean restore");
+    p_poke32(PS_DESC_TABLE + 0x18u * 0x2au + 12u, 0x12345678u);
+    mg_lmonod_remove();
+    CHECK(p_peek32(PS_DESC_TABLE + 0x18u * 0x2au + 12u) == 0x12345678u &&
+          p_peek32(PS_DESC_TABLE + 0x18u * 0x2au + 4u) == rom_desc[0x2a * 6 + 1] &&
+          p_peek32(PS_DESC_TABLE + 0x18u * 0x2au + 16u) == rom_desc[0x2a * 6 + 4],
+          "monograin restore keeps a foreign C pointer and restores owned A/D slots");
     if (!fails) printf("PASS pstyle\n");
     return fails ? 1 : 0;
 }

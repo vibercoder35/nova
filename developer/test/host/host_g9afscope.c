@@ -23,11 +23,11 @@ int main(void)
 {
     ok_fw = 1; cfg.enable = 1; opened = 1; mag_saved = 300;
     ui_fail = 1;
-    g9_afscope_remove();
-    CHECK(cfg.enable == 0 && opened == 1 && mag_saved == 300, "failed UI queue keeps the open view state for retry");
+    int r1 = g9_afscope_remove();
+    CHECK(r1 < 0 && cfg.enable == 0 && opened == 1 && mag_saved == 300, "failed UI queue reports failure and keeps the open view state for retry");
     ui_fail = 0;
-    g9_afscope_remove();
-    CHECK(opened == 0 && mag_saved == -1, "retry queues removal and clears the saved state");
+    int r2 = g9_afscope_remove();
+    CHECK(r2 == 0 && opened == 0 && mag_saved == -1, "retry queues removal, succeeds, and clears the saved state");
     if (!fails) printf("PASS g9afscope\n");
     return fails ? 1 : 0;
 }

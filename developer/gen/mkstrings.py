@@ -20,11 +20,35 @@ def cunescape(s):
             if n == 'n': out.append(10); i += 2; continue
             if n == 't': out.append(9); i += 2; continue
             if n == 'x':
-                m = re.match(rb'[0-9a-fA-F]{1,2}', b[i + 2:i + 4]); out.append(int(m.group(0), 16)); i += 2 + len(m.group(0)); continue
+                m = re.match(rb'[0-9a-fA-F]{1,2}', b[i + 2:i + 4])
+                if m: out.append(int(m.group(0), 16)); i += 2 + len(m.group(0)); continue
+            if n in '01234567':
+                j = i + 1; val = 0; k = 0
+                while j < len(b) and k < 3 and 0x30 <= b[j] <= 0x37:
+                    val = val * 8 + (b[j] - 0x30); j += 1; k += 1
+                out.append(val & 0xff); i = j; continue
             if n in '"\\\'': out.append(ord(n)); i += 2; continue
             out.append(b[i + 1]); i += 2; continue
         out.append(c); i += 1
     return out.decode('utf-8', 'replace')
+def strip_comments(t):
+    """Blank C comments (same length, newlines kept) without touching string/char literals."""
+    out = list(t); i = 0; n = len(t)
+    def blank(a, b):
+        for k in range(a, b):
+            if out[k] != '\n': out[k] = ' '
+    while i < n:
+        c = t[i]
+        if t.startswith('/*', i):
+            j = t.find('*/', i + 2); j = n if j < 0 else j + 2; blank(i, j); i = j; continue
+        if t.startswith('//', i):
+            j = t.find('\n', i); j = n if j < 0 else j; blank(i, j); i = j; continue
+        if c in ('"', "'"):
+            j = i + 1
+            while j < n and t[j] != c and t[j] != '\n': j += 2 if t[j] == '\\' else 1
+            i = j + 1; continue
+        i += 1
+    return ''.join(out)
 def looks_like_text(s):
     if len(re.findall(r'[A-Za-z]', s)) < 2: return False
     if re.fullmatch(r'[A-Z0-9_./:\\-]+', s) and len(s) <= 4: return False          # tokens: "MP4", "OFF"... kept below
@@ -44,11 +68,9 @@ def collect():
     for f in SRC:
         p = os.path.join(MOD, 'src', f)
         if not os.path.exists(p): continue
-        txt = open(p, encoding='utf-8').read()
-        txt = re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), txt, flags=re.S)
+        txt = strip_comments(open(p, encoding='utf-8').read())
         for ln, line in enumerate(txt.split('\n'), 1):
             if SKIP_LINE.search(line): continue
-            line = re.sub(r'//.*$', '', line) if '"' not in line.split('//')[0][-1:] else line
             for m in LIT.finditer(line):
                 s = cunescape(m.group(1))
                 if (looks_like_text(s) or s in KEEP_TOKENS) and s not in seen: seen[s] = '%s:%d' % (f, ln)

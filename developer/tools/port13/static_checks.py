@@ -16,6 +16,7 @@ Writes OUT_DIR/static_checks.md (+ .tsv per check)."""
 import os, sys, struct, collections, bisect, re
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import numpy as np, capstone
+from capstone.arm_const import ARM_OP_IMM, ARM_OP_REG, ARM_REG_PC
 import extract_addrs as X
 from fwreloc import Reloc, BASE, CODE_END, thumb_bl
 R = Reloc()
@@ -28,7 +29,8 @@ for r in SRC:
     if r['kind'].startswith('addr:'):
         k = r['value'] & ~1 if r['region'].startswith(('program', 'postboot')) else r['value']
         A[k]['kinds'].add(r['kind'][5:]); A[k]['users'].add(r['file'].split('/')[-1])
-mdT = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB); mdA = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+mdT = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB); mdT.detail = True
+mdA = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM); mdA.detail = True
 F12 = R.F12; fmap = R.fmap; F12SET = set(F12)
 PB = {0x920000: 'postboot1', 0xd20000: 'postboot2', 0x1360000: 'postboot5'}
 def img(v, a):
@@ -62,15 +64,57 @@ BR = re.compile(r'^(bl|blx|b|b\.w|cbz|cbnz|b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls
 def tgt(ins):
     if not BR.match(ins.mnemonic): return None
     m = re.search(r'#(0x[0-9a-f]+)$', ins.op_str); return int(m.group(1), 16) if m else None
+def imm_op(ins, idx):
+    try:
+        op = ins.operands[idx]
+        return int(op.imm) if op.type == ARM_OP_IMM else None
+    except (IndexError, AttributeError):
+        return None
+
+
+def pc_base(ins, arm):
+    return (ins.address + (8 if arm else 4)) & ~3
+
+
+def is_pc_add(ins):
+    try:
+        return (ins.mnemonic.startswith('add') and len(ins.operands) >= 2 and
+                ins.operands[1].type == ARM_OP_REG and ins.operands[1].reg == ARM_REG_PC)
+    except AttributeError:
+        return False
+
+
+def reloc_value_ok(v12, v13):
+    if v12 == v13: return True
+    if R.region(v12) in (None, 'mmio', 'nova_own'): return False
+    m = mapped(v12)
+    return m is not None and m == v13
+
+
 def norm_compare(s12, s13, n, arm=False):
     """compare n bytes of code at v1.2 s12 and v1.3 s13: returns (insns, mismatches list)"""
     b12, o12 = img(12, s12); b13, o13 = img(13, s13)
     md = mdA if arm else mdT
     I12 = list(md.disasm(b12[s12 - o12:s12 - o12 + n], s12)); I13 = list(md.disasm(b13[s13 - o13:s13 - o13 + n + 8], s13))
-    mism = []; k = 0
+    mism = []; k = 0; pending_movw = {}
     for i, j in zip(I12, I13):
         k += 1
         if i.size != j.size or i.mnemonic != j.mnemonic: mism.append(f'{i.address:#x}: {i.mnemonic} {i.op_str} / {j.mnemonic} {j.op_str}'); continue
+        if i.mnemonic in ('movw', 'movt'):
+            r12 = i.op_str.split(',')[0].strip(); r13 = j.op_str.split(',')[0].strip()
+            im12, im13 = imm_op(i, 1), imm_op(j, 1)
+            if r12 != r13 or im12 is None or im13 is None:
+                mism.append(f'{i.address:#x}: {i.mnemonic} {i.op_str} / {j.mnemonic} {j.op_str}'); continue
+            if i.mnemonic == 'movw':
+                pending_movw[r12] = (im12, im13, i.address); continue
+            lo = pending_movw.pop(r12, None)
+            if lo is None:
+                if im12 != im13: mism.append(f'{i.address:#x}: {i.mnemonic} target value {im12:#06x} -> {im13:#06x} (expected unknown: no movw in range)')
+                continue
+            v12 = (im12 << 16) | lo[0]; v13 = (im13 << 16) | lo[1]
+            if reloc_value_ok(v12, v13): continue
+            m = mapped(v12) if R.region(v12) not in (None, 'mmio', 'nova_own') else None
+            mism.append(f'{i.address:#x}: movw/movt target value {v12:#x} -> {v13:#x} (expected {m and hex(m)})'); continue
         if i.bytes == j.bytes:
             if tgt(i) is not None and i.mnemonic in ('bl', 'blx') and ((tgt(i) - BASE) in F12SET):
                 # same encoding, same relative offset, call to a known v1.2 function start: callee must have moved like the caller
@@ -96,15 +140,32 @@ def norm_compare(s12, s13, n, arm=False):
             m = mapped(t12)
             if m is not None and (m & ~1) == (t13 & ~1): continue
             mism.append(f'{i.address:#x}: {i.mnemonic} {t12:#x} -> {t13:#x} (expected {m and hex(m)})'); continue
-        if i.mnemonic in ('movw', 'movt') and i.op_str.split(',')[0] == j.op_str.split(',')[0]: continue   # value checked as a pair below
-        if i.mnemonic == 'adr' or ('pc' in i.op_str and i.mnemonic.startswith('add')): continue
+        if i.mnemonic == 'adr':
+            im12, im13 = imm_op(i, 1), imm_op(j, 1)
+            if im12 is not None and im13 is not None:
+                t12 = pc_base(i, arm) + im12; t13 = pc_base(j, arm) + im13
+                if reloc_value_ok(t12, t13): continue
+                m = mapped(t12) if R.region(t12) not in (None, 'mmio', 'nova_own') else None
+                mism.append(f'{i.address:#x}: adr target {t12:#x} -> {t13:#x} (expected {m and hex(m)})'); continue
+            mism.append(f'{i.address:#x}: adr {i.op_str} / {j.op_str} (expected readable operands)'); continue
+        if is_pc_add(i) and is_pc_add(j):
+            im12, im13 = imm_op(i, 2), imm_op(j, 2)
+            if im12 is not None and im13 is not None:
+                t12 = pc_base(i, arm) + im12; t13 = pc_base(j, arm) + im13
+                if reloc_value_ok(t12, t13): continue
+                m = mapped(t12) if R.region(t12) not in (None, 'mmio', 'nova_own') else None
+                mism.append(f'{i.address:#x}: {i.mnemonic} pc target {t12:#x} -> {t13:#x} (expected {m and hex(m)})'); continue
+            if i.op_str == j.op_str: continue
+            mism.append(f'{i.address:#x}: {i.mnemonic} {i.op_str} / {j.mnemonic} {j.op_str} (expected same operands)'); continue
         mism.append(f'{i.address:#x}: {i.mnemonic} {i.op_str} / {j.mnemonic} {j.op_str}')
+    for rd, (a, b, addr) in pending_movw.items():
+        if a != b: mism.append(f'{addr:#x}: movw target value {a:#x} -> {b:#x} (expected unknown: no movt in range)')
     # byte-level accounting (fwreloc): every differing byte explained as a relocation -> instruction-level noise from
-    # literal pools / jump tables decoded as code is not a difference
+    # literal pools / jump tables decoded as code is not a difference, but a failed value check always counts
     if BASE <= s12 < CODE_END and s12 - BASE + n <= R.END:
         o0, o1 = s12 - BASE, s12 - BASE + n
         realb = [hex(BASE + x) for x in np.nonzero(R.real[o0:o1])[0]]; gapb = int((~R.mapped[o0:o1]).sum())
-        hard = [m for m in mism if 'target' in m and 'expected' in m]           # identical-bytes call whose callee moved differently
+        hard = [m for m in mism if 'target' in m and 'expected' in m]
         if not realb and not gapb: return len(I12), hard
         return len(I12), hard + [f'changed bytes {realb[:4]} gap {gapb} B'] + mism[:2]
     if len(I12) < n // 4: mism = [m for m in mism] + [f'(disassembly stopped at data after {len(I12)} insns)']

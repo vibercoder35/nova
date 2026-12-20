@@ -102,15 +102,27 @@ static void build_variant(u32 out, int on, u32 level)
 
 static u32 active_out(void) { return p_peek32(ACT_OUT); }
 
+static int table_matches_want(void)
+{
+    for (u32 out = 0; out < 2; out++)
+        for (u32 i = 0; i < MTX_WORDS; i++)
+            if (p_peek32(tab_addr(i, out)) != want[out][i]) return 0;
+    return 1;
+}
+
 /* write both variants and request a commit for the active output, with IRQs off so that the per-frame commit
- * never sees a half-written table */
+ * never sees a half-written table. On restore, only words that still hold our installed value are written back:
+ * a value changed by the firmware or another writer is left alone. */
 static void write_table(int restore)
 {
     u32 i, out, cpsr, a = active_out();
     cpsr = p_call(IRQ_LOCK, 0, 0, 0, 0);
     for (out = 0; out < 2; out++)
-        for (i = 0; i < MTX_WORDS; i++)
-            p_poke32_j(tab_addr(i, out), restore ? orig_tab[i * 2 + out] : want[out][i]);
+        for (i = 0; i < MTX_WORDS; i++) {
+            u32 addr = tab_addr(i, out);
+            if (restore && p_peek32(addr) != want[out][i]) continue;   /* foreign value: keep it */
+            p_poke32_j(addr, restore ? orig_tab[i * 2 + out] : want[out][i]);
+        }
     if (a <= 1) p_poke32(MTX_STATE, a);
     p_call(IRQ_RESTORE, cpsr, 0, 0, 0);
 }
@@ -151,18 +163,25 @@ int g9_night_apply(const g9_night_cfg *c)
     u32 i;
     if (!verified) return G9P_ERR_VERSION;
     if (!c || c->lcd_on > 1 || c->evf_on > 1 || c->luma > 1) return G9P_ERR_ARG;
-    cur.lcd_on = c->lcd_on; cur.lcd_level = c->lcd_level; cur.evf_on = c->evf_on;
-    cur.evf_level = c->evf_level; cur.luma = c->luma;      /* field copies: no memcpy in freestanding code */
-    master = (c->lcd_on || c->evf_on);
-    if (!master) { g9_night_remove(); return 0; }
-    if (!have_orig) {
+    if (!c->lcd_on && !c->evf_on) {
+        cur.lcd_on = 0; cur.lcd_level = c->lcd_level; cur.evf_on = 0;
+        cur.evf_level = c->evf_level; cur.luma = c->luma; master = 0;
+        g9_night_remove();
+        return 0;
+    }
+    if (!installed) {
         if (!table_identity()) return G9P_ERR_STATE;   /* a stale/foreign table is not a valid restore target */
         for (i = 0; i < MTX_WORDS; i++) {
             orig_tab[i * 2]     = p_peek32(tab_addr(i, 0));
             orig_tab[i * 2 + 1] = p_peek32(tab_addr(i, 1));
         }
         have_orig = 1;
+    } else if (!table_matches_want()) {
+        return G9P_ERR_STATE;                          /* changed by another writer: do not overwrite it */
     }
+    cur.lcd_on = c->lcd_on; cur.lcd_level = c->lcd_level; cur.evf_on = c->evf_on;
+    cur.evf_level = c->evf_level; cur.luma = c->luma;      /* field copies: no memcpy in freestanding code */
+    master = 1;
     build_variant(0, c->lcd_on, c->lcd_level);
     build_variant(1, c->evf_on, c->evf_level);
     write_table(0);
@@ -175,6 +194,8 @@ void g9_night_remove(void)
 {
     if (installed && have_orig) write_table(1);
     installed = 0;
+    have_orig = 0;                   /* next apply must revalidate the table before snapshotting it */
+    master = 0;
     sat_update();                    /* gives the chroma gain back if we forced it */
 }
 

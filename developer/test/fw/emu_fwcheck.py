@@ -14,10 +14,28 @@ B. Card dispatcher (out/card/GX80LDR.BIN): on v1.2 it loads a:\\NOVA12.BIN, on v
    first bytes of the running payload; b20 sees the live journal, loads nothing, returns 1 (task alive), and the
    payload beyond the dispatcher stays intact.
 usage (from mod/): ../.venv/bin/python test/fw/emu_fwcheck.py"""
-import os, sys, struct
+import os, sys, struct, re
 from unicorn import *
 from unicorn.arm_const import *
-HERE = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.abspath(HERE + '/../..'); G = os.path.abspath(MOD + '/..')
+
+def _find_root(start):
+    env = os.environ.get('GX80_ROOT')
+    if env and os.path.isdir(os.path.join(env, 'decrypted_v12')): return os.path.abspath(env)
+    g = os.path.abspath(start)
+    while not os.path.isdir(os.path.join(g, 'decrypted_v12')) and len(os.path.abspath(g)) > 1:
+        g = os.path.dirname(g)
+    return g
+
+def _free_ram_start(mod):
+    """Start of NOVA/free RAM for the firmware version being tested (v1.2: 0x7dd2dc, v1.3: 0x7dd3e0)."""
+    for p in (os.path.join(mod, 'emu.py'), os.path.join(os.path.dirname(mod), 'emu.py'), os.path.join(os.path.dirname(mod), 'mod', 'emu.py')):
+        if os.path.exists(p):
+            m = re.search(r"mem_write\((0x[0-9a-fA-F]+),\s*b'\\xff'", open(p, errors='replace').read())
+            if m: return int(m.group(1), 16)
+    return 0x7dd2dc
+
+HERE = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.abspath(HERE + '/../..')
+G = _find_root(MOD); FREE = _free_ram_start(MOD)
 ok = True; cnt = [0, 0]
 def check(what, cond):
     global ok; print(('PASS ' if cond else 'FAIL ') + what, flush=True); ok &= bool(cond); cnt[0 if cond else 1] += 1
@@ -45,7 +63,7 @@ class Machine:
         for b, d in IMG[fw]['pb']: mu.mem_write(b, d)
         if patch_id: mu.mem_write(0xa0080, b'\0\0\0\0')               # neither v1.2 nor v1.3
         self.fsset = {a: i for i, a in enumerate(FS[fw])}
-        for lo, hi in ((0x20000, 0x7dd2dc), (0x920000, 0x1600000)):     # firmware code (NOVA lives in 0x7dd2dc..0x920000)
+        for lo, hi in ((0x20000, FREE), (0x920000, 0x1600000)):     # firmware code (NOVA/free RAM starts at FREE)
             mu.hook_add(UC_HOOK_CODE, self.code, begin=lo, end=hi - 1)
             mu.hook_add(UC_HOOK_MEM_WRITE, self.wr, begin=lo, end=hi - 1)
         mu.hook_add(UC_HOOK_CODE, self.trap, begin=0xfff00000, end=0xfff00fff)
@@ -99,7 +117,7 @@ def boot_rec(m, s): return struct.unpack('<13I', bytes(m.mu.mem_read(s['nova_boo
 def start_nova(m, d, payload):
     f = d + ('/GX80LDR_nova.BIN' if payload else '/NOVA.BIN'); s = syms(d + ('/nova_payload.sym' if payload else '/nova.sym'))
     b = open(f, 'rb').read(); base = 0x800000 if payload else s['nova_entry']
-    m.mu.mem_write(base, b); m.mu.mem_write(0x7dd2dc, b'\xff' * 0x400) if False else None
+    m.mu.mem_write(base, b)
     r = m.call(s['nova_entry'] & ~1)
     return r, s
 

@@ -71,6 +71,56 @@ int main(void)
     step_ms(800);
     CHECK(menu_test_curve_y(200) != y1, "detail curve refreshes after a tone-only change");
 
+    /* look library side preview: a non-active LUT film must show its film curve, not Standard */
+    {
+        int n, nc = -1;
+        for (int i = 1; i <= look_count(); i++) if (!strcmp(look_get(i)->name, "Portrait 400 NC")) nc = i;
+        CHECK(nc > 0 && nc != cfg.look, "Portrait 400 NC is a non-active film look");
+        const page *const *tabs = menu_pages(&n);
+        CHECK(n >= 1, "pages are available");
+        menu_delegate(2, tabs[0], dummy_ret);             /* Looks page */
+        CHECK(menu_test_select("Look") >= 0, "Looks page has the Look submenu");
+        menu_key(K_MENU, K_MENU);                          /* Look library */
+        CHECK(menu_test_select("Film colour") >= 0, "Look library lists Film colour");
+        menu_key(K_MENU, K_MENU);                          /* film colour group page */
+        CHECK(menu_test_select("Portrait 400 NC") >= 0, "Portrait 400 NC is in Film colour");
+        cfg.t_mid = 0; cfg.look_strength = 40; feat_apply_look();   /* active Strength below 100: preview must still use full strength */
+        step_ms(800);                                      /* table read 220 ms after the row settles */
+        frame();
+        int std_y = pages_test_curve(88, 0), preview_y = pages_test_curve(88, 1);
+        CHECK(std_y > 0 && preview_y > 0, "side panel curves are drawn");
+        CHECK(preview_y != std_y, "non-active LUT film preview curve differs from Standard");
+        int py[15], k = 0, ndiff = 0;
+        for (int i = 20; i < 170; i += 10) { py[k++] = pages_test_curve(i, 1); ndiff += pages_test_curve(i, 1) != pages_test_curve(i, 0); }
+        CHECK(ndiff >= 8, "non-active LUT film preview curve differs from Standard across the curve");
+        int active_look = cfg.look;
+        cfg.look = nc; cfg.film_var = 0; cfg.t_mid = 0; cfg.look_strength = 40; feat_apply_look();
+        step_ms(100); frame();
+        k = 0; int low_diff = 0;
+        for (int i = 20; i < 170; i += 10) if (pages_test_curve(i, 1) != py[k++]) low_diff++;
+        CHECK(low_diff > 0, "non-active LUT film preview uses full strength while active Strength is lower");
+        cfg.look_strength = 100; feat_apply_look();
+        step_ms(100); frame();
+        int active_y = pages_test_curve(88, 1);
+        CHECK(active_y == preview_y, "non-active LUT film preview curve matches the active film curve");
+        k = 0; int eq = 1;
+        for (int i = 20; i < 170; i += 10) if (pages_test_curve(i, 1) != py[k++]) eq = 0;
+        CHECK(eq, "non-active LUT film preview matches the film curve at full strength across the curve");
+        cfg.look = active_look; cfg.t_mid = 0; cfg.look_strength = 100; feat_apply_look();
+    }
+
+    /* an unreadable LUT must fail before any V-Log base rows are installed; the loaded film stays active */
+    {
+        int film_look = cfg.look;
+        CHECK(film_look > 0, "a film is loaded before the failed LUT selection");
+        FILE *bad = fopen("out/NOVALUTS.BIN", "wb");
+        if (bad) fclose(bad);                    /* empty pack: fseek succeeds past EOF, fread fails */
+        feat_lut_select(5);
+        CHECK(cfg.lut == 0 && cfg.look == film_look, "unreadable LUT clears cfg.lut and keeps the loaded film");
+        static u8 tab[2187];
+        CHECK(feat_hw_table(tab) == 1, "film table remains active after the failed LUT selection");
+    }
+
     /* look_get: index 0 and out-of-range indices must return a safe in-bounds look, never looks[-1] */
     CHECK(look_count() > 0 && look_get(1) == &looks[0] && look_get(0) == &looks[0] &&
           look_get(-4) == &looks[0] && look_get(look_count() + 1) == &looks[0],

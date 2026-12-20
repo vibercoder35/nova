@@ -36,6 +36,7 @@ internal static class Program
         public bool StopStreamResult { get; set; } = true;
         public int Starts, StartStreams, StopStreams, Helps, Envs, Quits, Disposes;
         public int QuitDelayMs;
+        public bool? LastVirtual;
         public bool StartThrows { get; set; }
         public override bool Running => IsRunning;
         public override void Start()
@@ -43,7 +44,7 @@ internal static class Program
             Starts++;
             if (StartThrows) throw new FileNotFoundException("The webcam engine was not found next to the application.");
         }
-        public override bool StartStream(string res, bool test, bool hud) { StartStreams++; return StartStreamResult; }
+        public override bool StartStream(string res, bool test, bool hud, bool virt) { StartStreams++; LastVirtual = virt; return StartStreamResult; }
         public override bool StopStream() { StopStreams++; return StopStreamResult; }
         public override bool RequestHelp() { Helps++; return true; }
         public override bool RequestEnv() { Envs++; return true; }
@@ -98,6 +99,14 @@ internal static class Program
         Check(escaped.Count == 2 && escaped[0] == "/tmp/it's/python", "escaped single quote stays in the argument");
         var winPath = EngineClient.SplitCommandLine(@"C:\Python312\python.exe -W ignore");
         Check(winPath.Count == 3 && winPath[0] == @"C:\Python312\python.exe", "unquoted Windows path keeps its backslashes");
+        var unc = EngineClient.SplitCommandLine("\"\\\\server\\share\\python.exe\" -W ignore");
+        Check(unc.Count == 3 && unc[0] == @"\\server\share\python.exe", "double-quoted UNC path keeps both leading backslashes");
+        var trailing = EngineClient.SplitCommandLine("\"C:\\Program Files\\Python\\\\\" -W");
+        Check(trailing.Count == 2 && trailing[0] == @"C:\Program Files\Python\", "double backslash before the closing quote keeps one backslash");
+        var unclosed = false;
+        try { EngineClient.SplitCommandLine("\"C:\\Program Files\\Python -W ignore"); }
+        catch (ArgumentException) { unclosed = true; }
+        Check(unclosed, "SplitCommandLine rejects an unclosed quote");
         Check(MainViewModel.DismissedStatus(false, false) == "Stopped", "dismissing an error while idle resets the status");
         Check(MainViewModel.DismissedStatus(true, false) == "Live. Choose the webcam in your video app.",
               "dismissing an error while live restores the live status");
@@ -157,8 +166,16 @@ internal static class Program
               "webcam env, warn and stats update the view");
         fakeStart.StopStreamResult = false;
         vmStart.StartStopCommand.Execute(null);
-        Check(fakeStart.StopStreams == 1 && vmStart.Idle && vmStart.ProblemTitle.Contains("not responding", StringComparison.Ordinal),
-              "failed Stop request resets state instead of sticking in Stopping");
+        Check(fakeStart.StopStreams == 1 && vmStart.Idle && vmStart.ProblemTitle.Contains("not responding", StringComparison.Ordinal) &&
+              vmStart.Outputs.Length == 0 && vmStart.Readout.Length == 0 && vmStart.Ready.Length == 0,
+              "failed Stop request resets state and stale live data instead of sticking in Stopping");
+
+        var fakeVirtual = new FakeEngine { IsRunning = true };
+        var vmVirtual = new MainViewModel(fakeVirtual, startEngine: false);
+        vmVirtual.UseVirtual = false;
+        vmVirtual.StartStopCommand.Execute(null);
+        Check(fakeVirtual.StartStreams == 1 && fakeVirtual.LastVirtual == false,
+              "webcam Start passes the virtual-camera checkbox to the engine");
 
         var fakeStop = new FakeEngine { IsRunning = true };
         var vmStop = new MainViewModel(fakeStop, startEngine: false);
@@ -168,8 +185,9 @@ internal static class Program
         Check(vmStop.ButtonText == "Stopping…", "webcam Stop enters Stopping state");
         var stopToken = vmStop.OperationToken;
         vmStop.CheckStartStopTimeout(stopToken);
-        Check(vmStop.Idle && vmStop.Status == "Not responding" && vmStop.ProblemTitle.Contains("not responding", StringComparison.Ordinal),
-              "Stop watchdog recovers a stuck Stop request");
+        Check(vmStop.Idle && vmStop.Status == "Not responding" && vmStop.ProblemTitle.Contains("not responding", StringComparison.Ordinal) &&
+              vmStop.Outputs.Length == 0 && vmStop.Readout.Length == 0 && vmStop.Ready.Length == 0,
+              "Stop watchdog recovers a stuck Stop request and clears stale live data");
 
         var fakeTimeout = new FakeEngine { IsRunning = true };
         var vmTimeout = new MainViewModel(fakeTimeout, startEngine: false);
@@ -226,11 +244,14 @@ internal static class Program
               "webcam window shutdown completes after the engine quits");
 
         // Protocol hello and help action validation.
-        var vmProto = new MainViewModel(new FakeEngine { IsRunning = true }, startEngine: false);
+        var fakeProto = new FakeEngine { IsRunning = true };
+        var vmProto = new MainViewModel(fakeProto, startEngine: false);
         vmProto.OnMessage(Msg("hello", "{\"t\":\"hello\",\"protocol\":2,\"default\":\"1280x720\"}"));
+        var protoQuitWait = Stopwatch.StartNew();
+        while (fakeProto.Quits == 0 && protoQuitWait.ElapsedMilliseconds < 1000) Thread.Sleep(10);
         Check(vmProto.ProblemTitle.Contains("not compatible", StringComparison.Ordinal) && vmProto.Status == "Not running" &&
-              !vmProto.StartStopCommand.CanExecute(null) && !vmProto.HelpCommand.CanExecute(null),
-              "webcam shows an error and disables commands on protocol mismatch");
+              !vmProto.StartStopCommand.CanExecute(null) && !vmProto.HelpCommand.CanExecute(null) && fakeProto.Quits == 1,
+              "webcam shows an error, disables commands and quits the engine on protocol mismatch");
         var vmProtoOk = new MainViewModel(new FakeEngine { IsRunning = true }, startEngine: false);
         vmProtoOk.OnMessage(Msg("hello", "{\"t\":\"hello\",\"protocol\":1,\"default\":\"1280x720\"}"));
         Check(!vmProtoOk.HasProblem && vmProtoOk.StartStopCommand.CanExecute(null), "webcam accepts hello protocol 1");
@@ -354,6 +375,18 @@ internal static class Program
         Check(vmReadout.HasReadout, "readout badge shows after a stats message");
         vmReadout.OnMessage(Msg("stopped", "{\"t\":\"stopped\"}"));
         Check(!vmReadout.HasReadout, "readout badge hides again when the stream stops");
+
+        var fakeErrStop = new FakeEngine { IsRunning = true };
+        var vmErrStop = new MainViewModel(fakeErrStop, startEngine: false);
+        vmErrStop.StartStopCommand.Execute(null);
+        vmErrStop.OnMessage(Msg("started", "{\"t\":\"started\",\"outputs\":[\"http\"]}"));
+        vmErrStop.OnMessage(Msg("env", "{\"t\":\"env\",\"ready\":\"ready text\",\"usb\":\"ok\"}"));
+        vmErrStop.OnMessage(Msg("stats", "{\"t\":\"stats\",\"w\":1920,\"h\":1080,\"fps\":30}"));
+        vmErrStop.OnMessage(Msg("error", "{\"t\":\"error\",\"title\":\"Engine error\",\"text\":\"boom\"}"));
+        vmErrStop.OnMessage(Msg("stopped", "{\"t\":\"stopped\"}"));
+        Check(vmErrStop.ProblemTitle == "Engine error" && vmErrStop.Outputs.Length == 0 &&
+              vmErrStop.Readout.Length == 0 && vmErrStop.Ready.Length == 0,
+              "error followed by stopped keeps the problem and clears stale live data");
 
         // Empty GX80_ENGINE_DIR means "unset"; a custom value is used as the engine folder.
         var oldCmd = Environment.GetEnvironmentVariable("GX80_ENGINE_CMD");

@@ -85,6 +85,8 @@ class TestEngineImport(unittest.TestCase):
     def test_engine_args(self):
         a = core.engine_args("1920x1080")
         self.assertEqual((a.source, a.start, a.res, a.stop_on_exit), ("usb", "mjpeg", "1920x1080", True))
+        self.assertEqual(a.hud, "on")
+        self.assertEqual(core.engine_args("1920x1080", hud=False).hud, "off")
         t = core.engine_args("320x240", test=True)
         self.assertEqual((t.source, t.width, t.height), ("test", 320, 240))
 
@@ -354,6 +356,9 @@ class TestLoopbackDetection(unittest.TestCase):
             p = core.plan_outputs("darwin")
         self.assertIsNone(p.primary)
         self.assertIn("pyvirtualcam", p.why_no_primary)
+        p = core.plan_outputs("linux", loopback=ok, want_virtual=False)
+        self.assertIsNone(p.primary)
+        self.assertIn("switched off", p.why_no_primary)
 
 
 class TestSysChecks(unittest.TestCase):
@@ -389,6 +394,14 @@ class TestSysChecks(unittest.TestCase):
 
 
 class TestOutputs(unittest.TestCase):
+    def test_disabled_virtual_camera_only_opens_http(self):
+        ok = checks.LoopbackStatus(True, [("/dev/video10", "GX80 Webcam")], True)
+        plan = core.plan_outputs("linux", loopback=ok, want_virtual=False)
+        fake = FakeOut()
+        outs, warns = core.open_outputs(plan, 16, 16, factories={"http": lambda: fake})
+        self.assertEqual(outs, [fake])
+        self.assertEqual(warns, [])
+
     def frame(self, w=640, h=480):
         src = gx80cam.TestSource(w, h, 1000)
         return next(src)
@@ -661,6 +674,21 @@ class TestTvHudOrderAndSignature(unittest.TestCase):
         src._tv_finish(bytes(8 * 8 * 4), (8, 8, 32), 0x05000000, 0, (64, 64))
         self.assertEqual(src._hud_sig, 42)
 
+    def test_hud_source_tv_does_not_fall_back_to_lcd(self):
+        hdr = types.SimpleNamespace(osd_flags=0, width=1920, height=1080, cap_wh=0,
+                                    osd_addr=0, tvosd_addr=0, tvosd_slot0=0)
+        src = gx80cam.UsbSource.__new__(gx80cam.UsbSource)
+        src.args = types.SimpleNamespace(hud_order="abgr", hud="on", hud_source="tv",
+                                         no_keepalive=True, hud_dump="", hud_addr=0)
+        src.layer, src.hud, src._hud_sig = True, object(), None
+        src.ring = types.SimpleNamespace(addr=0, hdr=lambda: hdr)
+        src.tr = types.SimpleNamespace(poke16=lambda *a: None)
+        src._t_ka = src._t_osd = src._t_lcd = 0.0
+        src._read_osd = mock.Mock(side_effect=RuntimeError("LCD fallback must not happen"))
+        src._read_osd_tv_chunk = mock.Mock(return_value=None)
+        src._tick()
+        src._read_osd.assert_not_called()
+
 
 class TestReadOsdBounds(unittest.TestCase):
     def source(self, x, y, w, hh, addr=0x05000000):
@@ -779,6 +807,23 @@ class TestHttpHardening(unittest.TestCase):
             gx80cam.HttpMjpegSink(0, '0.0.0.0')
         with self.assertRaises(ValueError):
             gx80cam.HttpMjpegSink(0, '0.0.0.0', allow_external=True)
+
+    def test_loopback_rejects_foreign_host_headers(self):
+        sink = gx80cam.HttpMjpegSink(0, request_timeout=2.0)
+        try:
+            port = sink.srv.server_address[1]
+            for host in ('evil.example:1234', '127.0.0.1.evil.example', 'localhost.evil'):
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                c.request('GET', '/', headers={'Host': host})
+                self.assertEqual(c.getresponse().status, 403, host)
+                c.close()
+            for host in ('localhost', 'localhost:%d' % port, '127.0.0.1:%d' % port, '[::1]:%d' % port):
+                c = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                c.request('GET', '/', headers={'Host': host})
+                self.assertEqual(c.getresponse().status, 200, host)
+                c.close()
+        finally:
+            sink.close()
 
     def test_token_is_required_and_accepted_as_query_or_header(self):
         sink = gx80cam.HttpMjpegSink(0, token='secret', request_timeout=2.0)

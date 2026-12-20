@@ -177,6 +177,23 @@ int main(void)
     /* font blob: complete DCWF validation and font-hook state/removal */
     static u8 fb[0x40], bad[0x40]; u32 flen = make_dcw(fb, 'A', 'A', 0x20, 0x30);
     CHECK(dcw_ok(fb, flen) == 1, "theme2 valid minimal DCWF accepted");
+    /* DCW measure/path arithmetic: huge glyph widths and 200 codes must not wrap 32-bit values */
+    {
+        u8 hb[0x40]; u16 codes[201]; u8 attr[16]; i32 w = 0, hh = 0; u32 yoff = 9, vscale = 0;
+        u32 hlen = make_dcw(hb, 'A', 'A', 0x20, 0x30);
+        memset(attr, 0, sizeof attr); attr[0] = 255; attr[1] = 255;
+        put16(hb + 0x30, 0xffff); put16(hb + 0x32, 1); put16(hb + 0x34, 2);   /* width, ns=1, nc=2 */
+        hb[0x38] = 1; put16(hb + 0x3a, 0x7fff); put16(hb + 0x3c, 0);         /* segment byte; x=32767, y=0 */
+        for (u32 i = 0; i < 200; i++) codes[i] = 'A';
+        codes[200] = 0;
+        CHECK(dcw_ok(hb, hlen) == 1, "theme2 extreme-width DCWF is structurally valid");
+        g_dcw = hb;
+        CHECK(t2_dcw_measure(attr, codes, 200, &w, &hh) == 0 && w == 2673828 && hh == 255,
+              "theme2 DCWF measure does not overflow u32 (200 x 0xffff glyph width)");
+        CHECK(t2_dcw_path(attr, codes, &yoff, &vscale) != 0 && g_co[0] == 0x7fffffff && g_co[1] >= 0 &&
+              yoff == 0 && vscale == F32_ONE, "theme2 DCWF path saturates the pen position instead of wrapping");
+        g_dcw = 0;
+    }
     memcpy(bad, fb, flen);
     bad[4] = 2; CHECK(!dcw_ok(bad, flen), "theme2 bad DCWF version rejected");
     memcpy(bad, fb, flen); put32(bad + 0x1c, flen - 1); CHECK(!dcw_ok(bad, flen), "theme2 DCWF declared length mismatch rejected");

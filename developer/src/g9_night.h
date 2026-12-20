@@ -27,8 +27,8 @@ typedef struct {
 #define G9_NIGHT_CFG_DEFAULT { 1, 3, 1, 3, 1 }
 
 int  g9_night_init(void);                       /* verify firmware code/data; 0 ok, G9P_ERR_VERSION (-1) refused   */
-int  g9_night_apply(const g9_night_cfg *c);     /* store cfg, write table, request commit; 0 ok, <0 refused        */
-void g9_night_remove(void);                     /* restore the original table and commit; idempotent               */
+int  g9_night_apply(const g9_night_cfg *c);     /* store cfg, write table, request commit; refuses foreign table changes; 0 ok, <0 refused */
+void g9_night_remove(void);                     /* restore only words still holding our values and commit; idempotent */
 void g9_night_poll(void);                       /* NOVA task, ~2..10 Hz: re-request a commit if the hardware lost it */
 int  g9_night_toggle(void);                     /* Fn G9FN_NIGHT_MODE: returns 1 = now on, 0 = now off, <0 error    */
 int  g9_night_active(void);                     /* 1 when red curves are installed                                 */

@@ -19,7 +19,8 @@ When you press **Start** in the **NOVA Webcam** app:
    encodes each frame with the camera's own hardware JPEG encoder.
 2. The computer reads the frames over the USB cable and feeds them straight into a virtual webcam on your PC –
    **OBS Virtual Camera** on Windows and macOS, **`v4l2loopback`** on Linux – plus a local MJPEG stream at
-   `http://127.0.0.1:8080/`.
+   `http://127.0.0.1:8080/` (the default port; if 8080 is busy, the app uses the next free port up to 8089 and
+   shows the actual address). Untick **Virtual camera** in the app if you only want the HTTP stream.
 3. When you press **Stop** (or close the app, or unplug the cable), NOVA reverts the virtual HDMI output and leaves the
    camera normal again.
 
@@ -107,11 +108,16 @@ Whenever NOVA Webcam is running, it also serves the live 1080p MJPEG stream loca
 http://127.0.0.1:8080/
 ```
 
+This is the default address. If port 8080 is already in use, NOVA Webcam uses the next free port (8081 to 8089) and
+shows the actual address in the window and in *Set up*.
+
 This is useful if you want to pull the camera into **OBS Studio** to add overlays or colour grading (using OBS's own
 Virtual Camera afterwards):
 
-- In OBS: *Sources > + > Media Source* → untick *Local File*, **Input:** `http://127.0.0.1:8080/`, **Input Format:**
-  `mpjpeg`. (Disable *OBS Virtual Camera* in NOVA Webcam / do not run both virtual cameras at the same time.)
+- In NOVA Webcam, untick **Virtual camera** before you press Start, so NOVA Webcam does not open a virtual camera
+  itself. (Do not run both virtual cameras at the same time.)
+- In OBS: *Sources > + > Media Source* → untick *Local File*, **Input:** `http://127.0.0.1:8080/` (or the address
+  shown in NOVA Webcam), **Input Format:** `mpjpeg`.
 - With `ffplay`, pass `-vf setpts=0` so FFmpeg does not pace the stream at its default 25 fps:
   ```bash
   ffplay -fflags nobuffer -flags low_delay -analyzeduration 0 -probesize 32 -vf setpts=0 -f mpjpeg http://127.0.0.1:8080/
@@ -122,8 +128,8 @@ Virtual Camera afterwards):
 
 ## Camera HUD *(experimental)*
 
-The **Camera HUD (experimental)** checkbox (also available inside NOVA under *Tools > Webcam: camera HUD*) overlays
-the camera's own on-screen display on top of the webcam picture.
+The **Camera HUD (experimental)** checkbox overlays the camera's own on-screen display on top of the webcam picture.
+The checkbox turns the overlay on or off directly for the app.
 
 - Off by default.
 - Still experimental: reading the camera's OSD buffer can occasionally stall the webcam stream on some runs. Leave it

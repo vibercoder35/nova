@@ -21,17 +21,34 @@ composition is checked against the intended owner:
   closing:     each visible frame is either 'NOVA as above' or 'no NOVA pixel at all'; never a mix; never back.
   firmware:    no NOVA pixel; no camera-menu pixel unless the user opened the camera menu (old 'menu flash').
 usage: emu_disp.py new|old [trials] [steps] [seed]"""
-import struct, os, sys, random
+import struct, os, sys, random, re
 import numpy as np
 from unicorn import *
 from unicorn.arm_const import *
+
+def _find_root(start):
+    env = os.environ.get('GX80_ROOT')
+    if env and os.path.isdir(os.path.join(env, 'decrypted_v12')): return os.path.abspath(env)
+    g = os.path.abspath(start)
+    while not os.path.isdir(os.path.join(g, 'decrypted_v12')) and len(os.path.abspath(g)) > 1:
+        g = os.path.dirname(g)
+    return g
+
+def _free_ram_start(mod):
+    """Start of NOVA/free RAM for the firmware version being tested (v1.2: 0x7dd2dc, v1.3: 0x7dd3e0)."""
+    for p in (os.path.join(mod, 'emu.py'), os.path.join(os.path.dirname(mod), 'emu.py'), os.path.join(os.path.dirname(mod), 'mod', 'emu.py')):
+        if os.path.exists(p):
+            m = re.search(r"mem_write\((0x[0-9a-fA-F]+),\s*b'\\xff'", open(p, errors='replace').read())
+            if m: return int(m.group(1), 16)
+    return 0x7dd2dc
 
 IMPL = sys.argv[1] if len(sys.argv) > 1 else 'new'
 TRIALS = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 STEPS = int(sys.argv[3]) if len(sys.argv) > 3 else 160
 SEED = int(sys.argv[4]) if len(sys.argv) > 4 else 20261120
-H = os.path.dirname(os.path.abspath(__file__)); G = H
-while not os.path.isdir(G + '/decrypted_v12') and len(G) > 1: G = os.path.dirname(G)
+H = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.dirname(os.path.dirname(H))
+G = _find_root(H)
+FREE = _free_ram_start(MOD)
 DV = G + '/decrypted_v12/'; DU = G + '/dumps/'
 SYM = {l.split()[2]: int(l.split()[0], 16) for l in open('%s/%s.sym' % (H, IMPL)) if len(l.split()) == 3}
 mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB); mu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_A15)
@@ -41,7 +58,7 @@ mu.mem_write(0x20000, open(DV + 'program.plaintext.bin', 'rb').read())
 mu.mem_write(0x920000, open(DV + 'postboot1.plaintext.bin', 'rb').read()[:0x3d0324])
 for base, f in [(0x1d00000, 'live_data_1d00000.bin'), (0x2100000, 'live_heap_2100000.bin'), (0x3a00000, 'live_3a00000.bin')]:
     mu.mem_write(base, open(DU + f, 'rb').read())
-mu.mem_write(0x7dd2dc, b'\0' * (0x920000 - 0x7dd2dc)); mu.mem_write(0x880000, open('%s/%s.bin' % (H, IMPL), 'rb').read())
+mu.mem_write(FREE, b'\0' * (0x920000 - FREE)); mu.mem_write(0x880000, open('%s/%s.bin' % (H, IMPL), 'rb').read())
 RET = 0x7ff0000
 def R(r): return mu.reg_read(r)
 def u32(a): return struct.unpack('<I', mu.mem_read(a, 4))[0]

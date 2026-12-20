@@ -94,11 +94,17 @@ static int tune(int y)
     return lo + (((hi - lo) * y) >> 14);
 }
 static int lutfilm_active(void); int feat_film_curve_y(const u8 *tab, int s, int x); static u8 film_tab[2187] FAR;
+int feat_film_preview_curve_y(int lk, int var, int s, int x);
 int look_curve_y(int look, int x)
 {
     knots k; u8 tmp[42];
     if (look < 0) { rec_decode(rec_standard, &k); return knots_at(&k, x); }           /* -1: untouched camera curve */
-    if (look > 0 && look == cfg.look && lutfilm_active()) return feat_film_curve_y(film_tab, cfg.look_strength, x);   /* LUT film: from its table */
+    if (look > 0 && look <= n_looks && looks[look - 1].lut >= 0) {                 /* LUT film: from its table */
+        if (look == cfg.look && lutfilm_active()) return feat_film_curve_y(film_tab, cfg.look_strength, x);
+        int var = look == cfg.look ? cfg.film_var : 0, s = look == cfg.look ? cfg.look_strength : 100;
+        int y = feat_film_preview_curve_y(look, var, s, x);                          /* non-active preview: table read by menu tick */
+        if (y >= 0) return y;
+    }
     g_tune = tone_active();
     if (look == 0) rec_blend(rec_standard, rec_standard, 0, tmp); else rec_blend(rec_standard, look_get(look)->rec, cfg.look_strength, tmp);
     g_tune = 0; rec_decode(tmp, &k);
@@ -112,6 +118,7 @@ static int look_on;
 static void companion_lut(void);
 #include "vlogluts.h"
 static int lut_vbase(void);               /* 1 = the active Live LUT has the V-Log L base (Real Time LUT model) */
+static int lut_prepare(void);             /* validates/loads cfg.lut before any style row is changed; 1 = failed */
 #define LOOK_STYLES 7                                    /* Standard .. Portrait (Custom resolves to one of them) */
 static void family_edit_all(int nfam, void (*fn)(int f, u32 base, void *ctx), void *ctx) { for (int f = 0; f < nfam; f++) fn(f, FW_FAMILY_TABLE + (u32)f * FW_FAMILY_SIZE, ctx); }
 static void fam_from_look(int f, u32 base, void *ctx)
@@ -142,6 +149,7 @@ static void fam_mixer(int f, u32 base, void *ctx)
 static void grain_apply(void); static int film_load(int lk, int var);
 void feat_apply_look(void)
 {
+    int lut_lost = lut_prepare();                                       /* validate the LUT before installing any V-Log base rows */
     pstyle_restore_all_rows(); pstyle_restore_all_families();           /* always start from the factory data */
     look_on = 0;
     int have_look = cfg.look > 0 && cfg.look <= look_count(), vb = lut_vbase();
@@ -174,7 +182,7 @@ void feat_apply_look(void)
     feat_apply_engine();
     grain_apply();
     pstyle_refresh();                                                    /* the firmware recomputes the style at the next live frame */
-    set_status(film_missing ? "Film LUT not found: copy the build-2 NOVALUTS.BIN to the card" : vb ? "V-Log L base for the Live LUT" : look_on ? "Film loaded" : (tone_active() ? "Tone tuner applied" : "Camera style restored"));
+    set_status(lut_lost ? "Could not read that LUT (file missing or not a 3D .cube)" : film_missing ? "Film LUT not found: copy the build-2 NOVALUTS.BIN to the card" : vb ? "V-Log L base for the Live LUT" : look_on ? "Film loaded" : (tone_active() ? "Tone tuner applied" : "Camera style restored"));
 }
 /* ---------- stills grain (firmware's Rough-Monochrome grain stage, grain.c / map/grain-stage.md) ----------
  * Effective level: the Grain setting (Film default / Off / Low / Standard / High); "Film default" = the loaded film's
@@ -616,15 +624,16 @@ void feat_ip_edit(u8 *image, u32 type)
     if (p->texture) mg_grain_edit(image, type, p->texture);             /* "Texture": sensor noise revealed (NR down, detail up) */
 }
 #define LUT_REC 2212
+static u8 lut_rec[LUT_REC] FAR;                   /* one record buffer for scans and fallback pack reads (both in NOVA's task) */
 static const char LUT_PATH[] = "a:\\NOVALUTS.BIN";
 static void luts_scan_card(void); static void cube_cache_reset(void);
 static void luts_scan(void)                       /* names and groups of every LUT in the pack */
 {
-    static u8 rec[LUT_REC] FAR; u8 hd[8]; n_luts = 0;
+    u8 hd[8]; n_luts = 0;
     if (p_fopen(LUT_PATH) == 0) {                                     /* b21: card LUTs are listed also without the pack */
     if (p_fread(hd, 8) == 8 && hd[0] == 'N' && hd[1] == 'L' && hd[2] == 'U' && hd[3] == 'T' && (hd[6] | hd[7] << 8) == LUT_REC) {
         int n = hd[4] | hd[5] << 8; if (n > MAXLUT) n = MAXLUT;
-        for (int i = 0; i < n; i++) { if (p_fread(rec, LUT_REC) != LUT_REC) break; for (int k = 0; k < 19; k++) lut_name[i][k] = (char)rec[k]; lut_name[i][19] = 0; lut_group[i] = (unsigned char)lut_group_safe(rec[20], N_LUT_GROUPS); n_luts++; }
+        for (int i = 0; i < n; i++) { if (p_fread(lut_rec, LUT_REC) != LUT_REC) break; for (int k = 0; k < 19; k++) lut_name[i][k] = (char)lut_rec[k]; lut_name[i][19] = 0; lut_group[i] = (unsigned char)lut_group_safe(lut_rec[20], N_LUT_GROUPS); n_luts++; }
     }
     p_fclose(); }
     n_pack_luts = n_luts;
@@ -690,7 +699,7 @@ static void cube_cache_step(void)                 /* converts at most one pendin
 /* any LUT as a 9x9x9 table: pack, built-in, .GX3 file or .cube file (also used by the menu's preview) */
 int feat_lut_table(int idx, u8 *dst)
 {
-    static u8 rec[LUT_REC] FAR; u8 hd[8]; int ok = 0;
+    u8 hd[8]; int ok = 0;
     if (idx < 0 || idx >= n_luts) return 0;
     if (idx >= first_cube && idx - first_cube < n_cubes) {              /* a .cube file: from the cache (b24), else parsed here */
         int c = idx - first_cube;
@@ -709,8 +718,8 @@ int feat_lut_table(int idx, u8 *dst)
     }
     if (p_fopen(LUT_PATH)) return 0;
     if (!p_fseek(8u + (u32)idx * LUT_REC + 24u)) { ok = p_fread(dst, 2187) == 2187; p_fclose(); return ok; }   /* build 2: one seek, one read */
-    if (p_fread(hd, 8) == 8) { ok = 1; for (int i = 0; i <= idx; i++) if (p_fread(rec, LUT_REC) != LUT_REC) { ok = 0; break; }
-        if (ok) for (int i = 0; i < 2187; i++) dst[i] = rec[24 + i]; }
+    if (p_fread(hd, 8) == 8) { ok = 1; for (int i = 0; i <= idx; i++) if (p_fread(lut_rec, LUT_REC) != LUT_REC) { ok = 0; break; }
+        if (ok) for (int i = 0; i < 2187; i++) dst[i] = lut_rec[24 + i]; }
     p_fclose(); return ok;
 }
 /* ---- LUT films (build 2): a shelf film = Standard-derived neutral base (Standard tone record on every style row,
@@ -757,6 +766,24 @@ int feat_film_curve_y(const u8 *tab, int s, int x)
     int out16 = (l0 * (16 - f) + l1 * f) >> 4;         /* Q4 code */
     out16 = c16 + (out16 - c16) * s / 100;
     return out16 * 1024 / 255;
+}
+/* preview cache for a non-active LUT film (look library side curve): filled by menu tick, never in draw */
+static u8 prev_tab[2187] FAR; static int prev_key = -1, prev_ok; static u32 prev_ver;
+u32 feat_film_preview_ver(void) { return prev_ver; }   /* changes when the preview table changes; curve cache key uses it */
+int feat_film_preview_state(int lk, int var)           /* 0 not loaded, 1 ok, -1 load failed */
+{
+    if (!feat_film_is_lut(lk)) return 0;
+    return prev_key == lk * 8 + var ? (prev_ok ? 1 : -1) : 0;
+}
+int feat_film_preview_fill(int lk, int var)
+{
+    if (!feat_film_is_lut(lk)) return 0;
+    prev_key = lk * 8 + var; prev_ok = feat_film_table(lk, var, prev_tab); prev_ver++;
+    return prev_ok;
+}
+int feat_film_preview_curve_y(int lk, int var, int s, int x)
+{
+    return prev_key == lk * 8 + var && prev_ok ? feat_film_curve_y(prev_tab, s, x) : -1;
 }
 /* ---- Real Time LUT model (Lumix S5 II / S9): a Live LUT = LUT + BASE + OPACITY ----
  * Base "Camera style" (pack and built-in LUTs are Rec.709 LUTs): the table goes on top of whatever Photo Style or film is
@@ -853,6 +880,19 @@ static int lut_load(int idx)
     if (idx == lut_loaded && vb == lut_loaded_base) return 1;
     int ok = feat_lut_hw_table(idx, lut_tab); lut_loaded = ok ? idx : -1; lut_loaded_base = vb; return ok;
 }
+static int lut_prepare(void)
+{
+    if (cfg.lut <= 0) return 0;
+    if (cfg.lut > n_luts) {                                             /* removed card / stale setting: clear silently */
+        cfg.lut = 0;
+        if (stash_on) { cfg.look = look_stash; stash_on = 0; }
+        return 0;
+    }
+    if (lut_load(cfg.lut - 1)) return 0;
+    cfg.lut = 0;                                                        /* unreadable/corrupt LUT: restore the stashed film */
+    if (stash_on) { cfg.look = look_stash; stash_on = 0; }
+    return 1;
+}
 /* Live LUT opacity (ui_lut_strength, 0..100, menu.h): blend the table towards "base only" before packing. With the flags
  * byte 0x07 the hardware outputs node values absolutely, so "camera style" is the absolute identity: node (iy, icb, icr)
  * = {8*iy, 8*icb, 8*icr} clipped to 63 (lut3d.h); "V-Log" is the plain lift table. Integer maths only. */
@@ -877,11 +917,14 @@ int feat_lut_preview(int idx, u8 *dst)
 /* select a Live LUT (1-based, 0 = off) with the base rules above; also used for the base switch of a card LUT */
 void feat_lut_select(int lut1)
 {
-    int was = lut_vbase();
     cfg.lut = lut1 < 0 || lut1 > n_luts ? 0 : lut1;
     int now = lut_vbase();
-    if (now && !was) { look_stash = cfg.look; stash_on = 1; cfg.look = 0; }            /* the V-Log base replaces the film */
-    if (!now && was && stash_on) { cfg.look = look_stash; stash_on = 0; }             /* LUT off: the previous film comes back */
+    if (now) {
+        if (!stash_on) { look_stash = cfg.look; stash_on = 1; }        /* the V-Log base replaces the film */
+        cfg.look = 0;
+    } else if (stash_on) {
+        cfg.look = look_stash; stash_on = 0;                           /* LUT off or gone: the previous film comes back */
+    }
     feat_apply_look();                                                                /* curve + colour, then the engine plan */
 }
 void feat_lut_set_base(int idx, int vlog)
@@ -921,9 +964,23 @@ static void companion_lut(void)
 }
 void feat_apply_engine(void)
 {
-    int want_lut = cfg.lut > 0 && cfg.lut <= n_luts, have_look = cfg.look > 0 && cfg.look <= look_count();
+    int want_lut = cfg.lut > 0 && cfg.lut <= n_luts;
+    int restore_film = 0;
+    if (!want_lut && cfg.lut > 0) {
+        cfg.lut = 0;
+        if (stash_on) { cfg.look = look_stash; stash_on = 0; restore_film = 1; }
+    }
+    if (want_lut && !lut_load(cfg.lut - 1)) {
+        want_lut = 0; cfg.lut = 0;
+        if (stash_on) { cfg.look = look_stash; stash_on = 0; restore_film = 1; }
+        set_status("Could not read that LUT (file missing or not a 3D .cube)");
+    }
+    if (restore_film && cfg.look > 0 && cfg.look <= n_looks && looks[cfg.look - 1].lut >= 0) {
+        if (cfg.film_var < 0 || cfg.film_var > looks[cfg.look - 1].nvar) cfg.film_var = 0;
+        film_load(cfg.look, cfg.film_var);
+    }
+    int have_look = cfg.look > 0 && cfg.look <= look_count();
     int want_tone = cfg.live && (have_look || tone_active()), want_sat = cfg.live && cfg.look_sat, want_tex = cfg.texture > 0 && cfg.texture <= 3;
-    if (want_lut && !lut_load(cfg.lut - 1)) { want_lut = 0; cfg.lut = 0; set_status("Could not read that LUT (file missing or not a 3D .cube)"); }
     int want_film = lutfilm_active() && !lut_vbase();
     int fab = 0, fgm = 0;
     if (film_wb_on && want_film && cfg.look <= n_looks) {
@@ -1165,12 +1222,13 @@ void feat_screenshot(void)
 extern int og_uv; void og_uv_changed(void);
 /* settings that are not fields of cfg: {key, variable, min, max, default} */
 #define EXTRA_ITEMS(X) X(touch_ctl, menu_touch_on, 0, 1, 1) X(og_uv, og_uv, 0, 1, 0) X(webcam_hud, ucam_hud_on, 0, 1, 0) \
-    X(film_wb, film_wb_on, 0, 1, 1) X(wb_ab, wb_shift_ab, -12, 12, 0) X(wb_gm, wb_shift_gm, -12, 12, 0)
+    X(film_wb, film_wb_on, 0, 1, 1) X(wb_ab, wb_shift_ab, -12, 12, 0) X(wb_gm, wb_shift_gm, -12, 12, 0) \
+    X(lut_opacity, ui_lut_strength, 0, 100, 100)
 static config cfg_def;                                    /* the defaults, for out-of-range values */
 void feat_defaults(void)
 {
     p_memset(&cfg, 0, sizeof cfg);
-    cfg.look_strength = 100; cfg.look_colour = 1; auto_look = auto_lut = 0; stash_on = 0; cfg.opacity = 100; cfg.guide_color = 0; cfg.guide_dim = 2; cfg.hud = 1; cfg.splash = 3; cfg.sscan_hz = 5000;
+    cfg.look_strength = 100; cfg.look_colour = 1; auto_look = auto_lut = 0; n_base = 0; look_stash = 0; stash_on = 0; cfg.opacity = 100; cfg.guide_color = 0; cfg.guide_dim = 2; cfg.hud = 1; cfg.splash = 3; cfg.sscan_hz = 5000;
     cfg.touch = 1;    /* touch pass (night 4): the touch hook is installed by default (not stored in NOVA.CFG); Interface > Touch control (menu_touch_on) only makes the menus ignore taps, the hook stays so nothing leaks to the camera */
     g9p_defaults();   /* G9P */
     p_memcpy(&cfg_def, &cfg, sizeof cfg);
@@ -1359,7 +1417,7 @@ const char *feat_boot_note(void) { return boot_note; }
 void feat_boot_apply(void)
 {
     feat_apply_look(); feat_apply_rec_limit();
-    if (cfg.touch) p_touch_enable(1);
+    if (cfg.touch && p_touch_enable(1) < 0) { cfg.touch = 0; set_status("Touch hook site not as expected"); }
     if (cfg.cinelike) feat_apply_native();
     if (cfg.alc_off) feat_apply_assist();
     if (cfg.ecm) feat_apply_ecm();

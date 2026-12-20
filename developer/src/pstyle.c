@@ -6,12 +6,18 @@
  * (0xddc26), runs the scheduler 0xd82a4 whose case 0 (period 1 = every frame) calls 0xdd222, which calls
  * 0xe0bc4(settings 0x20709b8, holder 0x206ed64) iff that word != 0, then clears it (0xdddc2). The firmware itself
  * sets it from the settings shadow dirty bits (0xdd82e). An atomic OR keeps any bit the firmware sets meanwhile. */
+#ifdef PS_HOST
+static u32 ps_host_request;
+#define PS_REQUEST_P ((volatile u32 *)&ps_host_request)
+#else
+#define PS_REQUEST_P ((volatile u32 *)PS_REQUEST)
+#endif
 int pstyle_refresh(void)
 {
-    __atomic_fetch_or((volatile u32 *)PS_REQUEST, 1u, __ATOMIC_SEQ_CST);
+    __atomic_fetch_or(PS_REQUEST_P, 1u, __ATOMIC_SEQ_CST);
     return 0;
 }
-int pstyle_refresh_pending(void) { return p_peek32(PS_REQUEST) != 0; }
+int pstyle_refresh_pending(void) { return *PS_REQUEST_P != 0; }
 
 /* ================= current style ================= */
 int pstyle_current(void) { return p_peek8(PS_UI_STATE + 0x384); }
@@ -231,6 +237,39 @@ const u8 *pstyle_rom_family(int f) { return (f < 0 || f >= PS_FAMILIES) ? 0 : &r
  * so every install must present a pointer different from the one the live holder cached. */
 static u8 cbuf[PS_DESC_ROWS][2][44] __attribute__((aligned(4)));
 static u8 cflip[PS_DESC_ROWS];
+/* Extra pointers installed by pstyle_install_curve_ptr() (caller-owned read-only records, e.g. L.Monochrome D
+ * stills C/D curves): restore recognizes and releases them just like the copied cbuf records. */
+#define PS_PTR_OWNED 8u
+static struct { const u8 *ptr; u8 row, slot; } powned[PS_PTR_OWNED];
+static int powned_find(int row, int slot)
+{
+    for (u32 i = 0; i < PS_PTR_OWNED; i++)
+        if (powned[i].ptr && powned[i].row == (u8)row && powned[i].slot == (u8)slot) return (int)i;
+    return -1;
+}
+static int powned_set(int row, int slot, const u8 *ptr)
+{
+    int i = powned_find(row, slot);
+    if (i < 0) {
+        for (u32 n = 0; n < PS_PTR_OWNED; n++) if (!powned[n].ptr) { i = (int)n; break; }
+        if (i < 0) return -1;
+    }
+    powned[i].ptr = ptr; powned[i].row = (u8)row; powned[i].slot = (u8)slot;
+    return 0;
+}
+static const u8 *powned_take(int row, int slot)
+{
+    int i = powned_find(row, slot);
+    if (i < 0) return 0;
+    const u8 *p = powned[i].ptr;
+    powned[i].ptr = 0; powned[i].row = powned[i].slot = 0;
+    return p;
+}
+static void powned_clear(int row, int slot)
+{
+    int i = powned_find(row, slot);
+    if (i >= 0) { powned[i].ptr = 0; powned[i].row = powned[i].slot = 0; }
+}
 int pstyle_install_curve(int row, const u8 rec[42], int which)
 {
     if (row < 0 || row >= PS_DESC_ROWS || !(which & 15)) return -1;
@@ -239,16 +278,34 @@ int pstyle_install_curve(int row, const u8 rec[42], int which)
     int i = cflip[row] ^= 1; u8 *d = cbuf[row][i];
     for (int j = 0; j < 42; j++) d[j] = rec[j];
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    for (int k = 0; k < 4; k++) if (which & (1 << k)) p_poke32(b + 4 + 4 * k, (u32)d);
+    for (int k = 0; k < 4; k++) if (which & (1 << k)) { powned_clear(row, k); p_poke32(b + 4 + 4 * k, (u32)d); }
+    return 0;
+}
+int pstyle_install_curve_ptr(int row, const u8 rec[42], int which)
+{
+    if (row < 0 || row >= PS_DESC_ROWS || !rec || !(which & 15)) return -1;
+    u32 b = PS_DESC_TABLE + 0x18 * row;
+    if (p_peek32(b) != (u32)row || p_peek32(b) != rom_desc[row * 6]) return -2;
+    u32 need = 0;
+    for (int k = 0; k < 4; k++) if ((which & (1 << k)) && powned_find(row, k) < 0) need++;
+    u32 free_n = 0;
+    for (u32 n = 0; n < PS_PTR_OWNED; n++) if (!powned[n].ptr) free_n++;
+    if (need > free_n) return -3;
+    for (int k = 0; k < 4; k++) if (which & (1 << k)) powned_set(row, k, rec);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int k = 0; k < 4; k++) if (which & (1 << k)) p_poke32(b + 4 + 4 * k, (u32)rec);
     return 0;
 }
 void pstyle_restore_row(int row)
 {
     if (row < 0 || row >= PS_DESC_ROWS) return;
     u32 mine0 = (u32)cbuf[row][0], mine1 = (u32)cbuf[row][1];
-    for (int k = 1; k < 5; k++) {
-        u32 a = PS_DESC_TABLE + 0x18 * row + 4 * k, cur = p_peek32(a);
-        if (cur == mine0 || cur == mine1) p_poke32(a, rom_desc[row * 6 + k]);   /* only our own curve pointer */
+    for (int slot = 0; slot < 4; slot++) {
+        u32 a = PS_DESC_TABLE + 0x18 * row + 4u + 4u * (u32)slot, cur = p_peek32(a);
+        const u8 *own = powned_take(row, slot);
+        int ours = cur == mine0 || cur == mine1;
+        if (own && (u32)own == cur) ours = 1;
+        if (ours) p_poke32(a, rom_desc[row * 6 + 1 + slot]);   /* only our own curve pointer */
     }
 }
 void pstyle_restore_all_rows(void) { for (int r = 0; r < PS_DESC_ROWS; r++) pstyle_restore_row(r); }

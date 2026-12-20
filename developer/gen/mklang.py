@@ -21,7 +21,18 @@ def fnv(b):
     h = 0x811c9dc5
     for c in b: h = ((h ^ c) * 0x01000193) & 0xffffffff
     return h
-def unesc(s): return s.replace('\\n', '\n').replace('\\\\', '\\')
+def unesc(s):
+    """One-pass unescape: \\n -> newline, \\\\ -> backslash, other pairs stay literal (no double-unescape)."""
+    out = []; i = 0
+    while i < len(s):
+        c = s[i]
+        if c == '\\' and i + 1 < len(s):
+            d = s[i + 1]
+            if d == 'n': out.append('\n'); i += 2; continue
+            if d == '\\': out.append('\\'); i += 2; continue
+            out.append(c); out.append(d); i += 2; continue
+        out.append(c); i += 1
+    return ''.join(out)
 def parse(path):
     meta, tr, unsure, key = {}, {}, [], None
     for raw in open(path, encoding='utf-8'):

@@ -12,9 +12,10 @@ int fn_extra_set(int (*h)(int code));                /* native.c (G9P) */
 #else   /* ---- PC simulator: module stubs (the modules themselves are tested on the camera image by emu.py) ---- */
 static int fn_extra_set(int (*h)(int)) { (void)h; return 0; }
 int  g9_ae_init(void) { return 0; } int g9_ae_apply(const g9_ae_cfg *c) { (void)c; return 0; } void g9_ae_remove(void) {}
-int  g9_night_init(void) { return 0; } int g9_night_apply(const g9_night_cfg *c) { (void)c; return 0; } void g9_night_remove(void) {} void g9_night_poll(void) {}
-int  g9_night_active(void) { return 0; }
-int  g9_afscope_init(void) { return 0; } int g9_afscope_apply(const g9_afscope_cfg *c) { (void)c; return 0; } void g9_afscope_remove(void) {}
+static int sim_night_on;
+int  g9_night_init(void) { return 0; } int g9_night_apply(const g9_night_cfg *c) { (void)c; sim_night_on = 1; return 0; } void g9_night_remove(void) { sim_night_on = 0; } void g9_night_poll(void) {}
+int  g9_night_active(void) { return sim_night_on; }
+int  g9_afscope_init(void) { return 0; } int g9_afscope_apply(const g9_afscope_cfg *c) { (void)c; return 0; } int g9_afscope_remove(void) { return 0; }
 int  g9_fnx_init(void) { return 0; } int g9_fnx_apply(const g9_fnx_cfg *c) { (void)c; return 0; } void g9_fnx_remove(void) {} int g9_fnx_oplock(void) { return 0; }
 int  g9_fn_run(int id, int p) { (void)id; (void)p; return 1; } void g9_fn_set_hold_id(int id) { (void)id; } volatile u32 g9_fn_hold_mask;
 int  g9cs_init(void) { return 0; } int g9cs_save(int s, int w) { (void)s; (void)w; return 762; } int g9cs_check(int s) { (void)s; return 0; }
@@ -51,7 +52,7 @@ int g9p_fn_id(int i)
 
 /* ------------------------------------------------------------------ state */
 static int ae_init = 1, night_init = 1, fn_init = 1, af_init = 1;   /* 1 = not tried yet, 0 ok, <0 refused */
-static int ae_on, night_on, fn_on_any, booted;
+static int ae_on, night_on, fn_on_any, af_wanted, booted;
 char g9p_status_text[64];   /* last G9 action result (read by emu.py) */
 #define status g9p_status_text
 static void st(const char *a, const char *b) { status[0] = 0; s_cat(status, a); if (b) s_cat(status, b); }
@@ -74,6 +75,7 @@ static const char *err_text(int r)
     }
 }
 static int once(int *st_, int (*fn)(void)) { if (*st_ == 1) *st_ = fn(); return *st_; }
+static void af_release(void) { if (af_init == 0 && g9_afscope_remove() == 0) af_init = 1; }
 
 /* ------------------------------------------------------------------ 1+2: Auto ISO / min shutter / exposure offset */
 static int ae_apply(void)
@@ -95,14 +97,14 @@ void g9p_ae_changed(item *it) { (void)it; ae_apply(); menu_toast(status, 1800); 
 static int night_apply(void)
 {
     g9_night_cfg c = { (u8)!!cfg.g9_night_lcd, (u8)cfg.g9_night_lcdlv, (u8)!!cfg.g9_night_evf, (u8)cfg.g9_night_evflv, (u8)!!cfg.g9_night_luma };
-    if (!c.lcd_on && !c.evf_on) { if (night_on) g9_night_remove(); night_on = 0; st("Night mode off", 0); return 0; }
+    if (!c.lcd_on && !c.evf_on) { if (night_on || g9_night_active()) g9_night_remove(); night_on = 0; st("Night mode off", 0); return 0; }
     int r = once(&night_init, g9_night_init);
     if (r == 0) r = g9_night_apply(&c);
     if (r < 0) { night_on = 0; st("Night mode: ", err_text(r)); return r; }
     night_on = 1; st(c.lcd_on && c.evf_on ? "Night mode: monitor + LVF" : c.lcd_on ? "Night mode: monitor" : "Night mode: LVF", 0); return 0;
 }
 void g9p_night_changed(item *it) { (void)it; night_apply(); menu_toast(status, 1600); }
-const char *g9p_inf_night(item *it) { (void)it; return (cfg.g9_night_lcd || cfg.g9_night_evf) ? (night_on || g9_night_active() ? "On" : "Set") : "Off"; }
+const char *g9p_inf_night(item *it) { (void)it; return g9_night_active() ? "On" : ((cfg.g9_night_lcd || cfg.g9_night_evf) ? "Set" : "Off"); }
 
 /* ------------------------------------------------------------------ 5+6+7: NOVA Fn (assignment A / B) */
 #define FN_MIRROR 0x01f6028fu                                /* Fn table working copy (0x1f600c8+0x1c7), REC slots 0..12 */
@@ -143,7 +145,7 @@ int g9p_fn_code(int code)                                    /* UI task */
 }
 static int fn_apply(void)
 {
-    int need = 0, af_need = 0, r = 0;
+    int need = 0, af_need = 0, r = 0, hold_bad = 0;
     for (int k = 0; k < 2; k++) if (*FN_FN_V[k] && *FN_BTN_V[k]) {
         need = 1;
         if (g9p_fn_id(*FN_FN_V[k]) == G9FN_AF_SCOPE) af_need = 1;
@@ -157,22 +159,33 @@ static int fn_apply(void)
         if (af_need) {
             int ar = once(&af_init, g9_afscope_init);
             if (ar == 0) ar = g9_afscope_apply(&a);
-            if (ar < 0) { slot_release(0); slot_release(1); g9_fnx_remove(); fn_on_any = 0; st("NOVA Fn: AF scope: ", err_text(ar)); return ar; }
-        } else if (af_init == 0) { g9_afscope_remove(); af_init = 1; }
-    } else if (af_init == 0) { g9_afscope_remove(); af_init = 1; }
+            if (ar < 0) { slot_release(0); slot_release(1); g9_fnx_remove(); fn_on_any = 0; af_wanted = 0; st("NOVA Fn: AF scope: ", err_text(ar)); return ar; }
+        }
+    }
     u32 hold = 0;
+    int af_used = 0;
     for (int k = 0; k < 2; k++) {
         int want = (*FN_FN_V[k] && *FN_BTN_V[k]) ? *FN_BTN_V[k] - 1 : -1;
         int e = slot_take(k, want);
         if (e < 0) { slot_release(k); r = e; }                  /* kept in cfg (so stepping on works); shown as not applied */
-        else if (fn_slot[k] >= 0 && g9p_fn_id(*FN_FN_V[k]) == G9FN_AF_SCOPE && cfg.g9_af_hold)
-            hold = fn_slot[k] == 0 ? K_FN1 : fn_slot[k] == 1 ? K_FN2 : 0;                         /* release seen by the key filter (Fn1/Fn2 only) */
+        else if (fn_slot[k] >= 0 && g9p_fn_id(*FN_FN_V[k]) == G9FN_AF_SCOPE) {
+            int ok = 1;
+            if (cfg.g9_af_hold) {
+                if (fn_slot[k] == 0) hold |= K_FN1;
+                else if (fn_slot[k] == 1) hold |= K_FN2;
+                else { slot_release(k); r = G9P_ERR_ARG; hold_bad = 1; ok = 0; }   /* hold release exists only for Fn1 / Fn2 */
+            }
+            if (ok) af_used = 1;
+        }
     }
+    af_wanted = af_used;
+    if (!af_used) af_release();
     g9_fn_set_hold_id(G9FN_AF_SCOPE); g9_fn_hold_mask = hold;
     fn_on_any = fn_slot[0] >= 0 || fn_slot[1] >= 0;
-    if (fn_extra_set(fn_on_any ? g9p_fn_code : 0) < 0) { slot_release(0); slot_release(1); fn_on_any = 0; g9_fn_hold_mask = 0; g9_fnx_remove(); g9_afscope_remove(); st("NOVA Fn: Fn hook site differs", 0); return -1; }
-    if (!fn_on_any) { g9_fnx_remove(); g9_afscope_remove(); }
-    if (r == G9P_ERR_ARG) st("NOVA Fn: that button is already used by NOVA", 0);
+    if (fn_extra_set(fn_on_any ? g9p_fn_code : 0) < 0) { slot_release(0); slot_release(1); fn_on_any = 0; af_wanted = 0; g9_fn_hold_mask = 0; g9_fnx_remove(); af_release(); st("NOVA Fn: Fn hook site differs", 0); return -1; }
+    if (!fn_on_any) { g9_fnx_remove(); af_release(); }
+    if (hold_bad) st("NOVA Fn: Hold needs Fn1 or Fn2; choose Toggle", 0);
+    else if (r == G9P_ERR_ARG) st("NOVA Fn: that button is already used by NOVA", 0);
     else if (r < 0) st("NOVA Fn: that button holds no camera function", 0);
     else st(fn_on_any ? "NOVA Fn active (until power-off; camera Fn settings unchanged)" : "NOVA Fn: no button assigned", 0);
     return r;
@@ -281,13 +294,16 @@ const page g9p_pg_camset = {"Camera settings", IC_SAVE, it_cs, N(it_cs), 0, "Sho
 void g9p_remove_all(void)
 {
     slot_release(0); slot_release(1);
-    if (fn_on_any) { fn_extra_set(0); g9_fnx_remove(); g9_afscope_remove(); } fn_on_any = 0; g9_fn_hold_mask = 0;
+    if (fn_on_any) { fn_extra_set(0); g9_fnx_remove(); }
+    fn_on_any = 0; g9_fn_hold_mask = 0; af_wanted = 0;
+    af_release();
     if (ae_on) g9_ae_remove(); ae_on = 0;
-    if (night_on) g9_night_remove(); night_on = 0;
+    if (night_on || g9_night_active()) g9_night_remove();
+    night_on = 0;
 }
 void g9p_defaults(void)
 {
-    if (ae_on || night_on || fn_on_any) g9p_remove_all();
+    if (ae_on || night_on || fn_on_any || g9_night_active() || af_init == 0) g9p_remove_all();
     cfg.g9_night_lcdlv = 3; cfg.g9_night_evflv = 3; cfg.g9_night_luma = 1; cfg.g9_cs_slot = 1; cfg.g9_cs_auto = 1;
     cfg.g9_lock_cursor = 1; cfg.g9_lock_dial = 1;
 }
@@ -295,7 +311,11 @@ void g9p_tick(u32 now, int menu_open)
 {
     static u32 slow;
     if (!booted) { booted = 1; if (cfg.g9_boot) { ae_apply(); night_apply(); fn_apply(); } }
-    if (now - slow >= 150) { slow = now; if (night_on) g9_night_poll(); }
+    if (now - slow >= 150) {
+        slow = now;
+        if (night_on || g9_night_active()) g9_night_poll();
+        if (!af_wanted && af_init == 0) af_release();       /* retry a removal whose UI queue was unavailable */
+    }
     if (fn_seq != fn_seq_seen) {                             /* report Fn results from the UI task */
         fn_seq_seen = fn_seq;
         if (fn_last_r < 0 ) feat_note(fn_last_r == G9P_ERR_STATE ? "Fn: not possible in this mode" : "Fn: refused", 1500);

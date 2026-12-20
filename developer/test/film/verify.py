@@ -20,7 +20,7 @@ Usage: verify.py [--quick]
 import os, sys, collections
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-HERE = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.join(HERE, '..', '..'); ROOT = os.path.join(MOD, '..')
+HERE = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.join(HERE, '..', '..'); ROOT = os.path.abspath(os.environ.get('GX80_ROOT', os.path.join(MOD, '..')))
 sys.path.insert(0, os.path.join(MOD, 'gen')); sys.path.insert(0, os.path.join(MOD, 'tools'))
 import cube2gx3 as C, mkluts, mklooks
 TMP = os.path.join(ROOT, 'tmp', 'build2', 'film', 'img'); os.makedirs(TMP, exist_ok=True)   # image cache

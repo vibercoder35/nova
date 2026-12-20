@@ -13,7 +13,10 @@ int mg_lmonod_install(void)
         if (r < 0) { mg_lmonod_remove(); return r; }
         for (int k = 2; k < 4; k++) {                                                 /* C, D: stills (explicit only in 0x2a..0x2c) */
             int s = lmonod_row_slot[i][k];
-            if (s >= 0) p_poke32(PS_DESC_TABLE + 0x18 * row + 4 + 4 * k, (u32)lmonod_rec[s]);
+            if (s >= 0) {
+                r = pstyle_install_curve_ptr(row, lmonod_rec[s], 1 << k);
+                if (r < 0) { mg_lmonod_remove(); return r; }
+            }
         }
     }
     lmonod_on = 1;

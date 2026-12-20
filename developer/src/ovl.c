@@ -108,7 +108,7 @@ int ovl_ready(void) { return ready; }
 int ovl_init(void)
 {
     if (refused) return 0;
-    if (!hud_installed()) { int r = hud_install(); if (r < 0) { refused = r; return 0; } ovl_counts[0]++; }
+    if (!hud_installed()) { int r = hud_install(); if (r < 0) { if (r != -4) refused = r; return 0; } ovl_counts[0]++; }   /* -4: no surface yet, retry later */
     if (!ready) { setup(); ready = 1; }
     return 1;
 }

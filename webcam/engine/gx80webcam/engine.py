@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The engine the NOVA Webcam app talks to: JSON lines on stdin/stdout, one object per line, UTF-8.
 
-App -> engine   {"t":"start","res":"1920x1080","test":false,"hud":false}   {"t":"stop"}   {"t":"help"}
-                {"t":"env"}   {"t":"quit"}
+App -> engine   {"t":"start","res":"1920x1080","test":false,"hud":false,"virtual":true}   {"t":"stop"}
+                {"t":"help"}   {"t":"env"}   {"t":"quit"}
 Engine -> app   hello  env  status  started  warn  error  stopped  stats  frame  help  done
 
 stdout carries only the protocol (everything else, including what the libraries print, goes to stderr)."""
@@ -170,7 +170,8 @@ def _run(argv_in, real_out) -> int:
                 wire.send(t="stopped")        # no start happened: the app returns to idle and keeps the warning
             else:
                 res = cmd.get("res") or core.default_resolution()
-                eng = core.Engine(res, test=bool(cmd.get("test")), events=events, hud=bool(cmd.get("hud")))
+                eng = core.Engine(res, test=bool(cmd.get("test")), events=events, hud=bool(cmd.get("hud")),
+                                  want_virtual=bool(cmd.get("virtual", True)))
                 try:
                     eng.start()
                 except Exception as e:

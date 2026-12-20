@@ -102,10 +102,11 @@ int g9_afscope_release(void)
     return 1;
 }
 static u32 remove_job(u32 a0, u32 a1, u32 a2, u32 a3) { (void)a0; (void)a1; (void)a2; (void)a3; close_ours(); return 0; }
-void g9_afscope_remove(void)
+int g9_afscope_remove(void)
 {
     cfg.enable = 0;
     if (opened || mag_saved >= 0) {
-        (void)p_ui_call((u32)&remove_job, 0, 0, 0, 0);   /* if the UI hook is unavailable, keep the state so a later remove can retry */
+        if (p_ui_call((u32)&remove_job, 0, 0, 0, 0) < 0) return G9P_ERR_STATE;   /* keep state so a later remove can retry */
     }
+    return 0;
 }

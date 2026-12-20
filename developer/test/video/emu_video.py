@@ -9,6 +9,7 @@ old c24_poll() looked 150 ms later, saw the old qid and undid everything. Here t
 usage (from the mod directory): .venv/bin/python test/video/emu_video.py [outdir]"""
 import sys, os, struct
 HERE = os.path.dirname(os.path.abspath(__file__)); MOD = os.path.abspath(HERE + '/../..')
+ROOT = os.path.abspath(os.environ.get('GX80_ROOT', os.path.join(MOD, '..')))
 out = sys.argv[1] if len(sys.argv) > 1 else MOD + '/out/emu_video'
 sys.argv = [MOD + '/emu.py', out]; sys.path.insert(0, MOD)
 import emu
@@ -26,7 +27,7 @@ def ui_hold(on): HOLD[0] = on        # on: the UI task does not come round (NOVA
 QID = S_ + 0x1db; ASPECT = S2 + 0x34e
 ID35 = 0x6b5fe0
 
-D22 = open(MOD + '/../dumps/gx80_mem_22m.bin', 'rb').read(); mu.mem_write(0xd20000, D22[0xd20000:0x1600000])   # postboot2 as loaded (engine key table)
+D22 = open(ROOT + '/dumps/gx80_mem_22m.bin', 'rb').read(); mu.mem_write(0xd20000, D22[0xd20000:0x1600000])   # postboot2 as loaded (engine key table)
 r = call(BASE, 0); check('entry creates the task', r == 217); schedule(100); wait_ready(); scan(0, 30); scan(0, 360)   # slim phase 2: init in the task
 open_menu(); scan(0, 20); check('NOVA menu open', nova_open() == 1)
 go('Video'); w8(S_ + 0x15c, 5)
@@ -50,9 +51,9 @@ check('quality changed by the user: 4K 24p undone with its reason ("%s"), bytes 
 w8(QID, 0x28)
 
 # ---------- 2b. 24.00p file made playable in camera: PANA rate byte 0x22 -> 0x12 (video-fix 7/8: sweep) ----------
-SRC = open(MOD + '/../dumps/shots/day5/P1830553.MP4', 'rb').read(0x40000)
-S555 = open(MOD + '/../dumps/shots/day5/P1830555.MP4', 'rb').read(0x40000)          # 23.976 file (byte 0x12)
-S544 = open(MOD + '/../dumps/shots/night4/P1830544.MP4', 'rb').read(0x40000)        # 30p open gate (byte 0x41)
+SRC = open(ROOT + '/dumps/shots/day5/P1830553.MP4', 'rb').read(0x40000)
+S555 = open(ROOT + '/dumps/shots/day5/P1830555.MP4', 'rb').read(0x40000)          # 23.976 file (byte 0x12)
+S544 = open(ROOT + '/dumps/shots/night4/P1830544.MP4', 'rb').read(0x40000)        # 30p open gate (byte 0x41)
 P = lambda f, n: 'A:\\DCIM\\%03d_PANA\\P%03d%04d.MP4' % (f, f, n)
 w16(0x03e213e0, 553); w16(0x03e213e2, 183)
 emu.files[P(183, 552)] = S544; emu.files[P(183, 551)] = S555
@@ -77,7 +78,7 @@ w8(S2 + 0x3d1, 1); scan(0, 20); w8(S2 + 0x3d1, 0); scan(0, 150)
 check('consumer (H) 4:3 file with an M tag: rate byte 0x21 -> %#x, nothing else changed' % emu.files[P(184, 2)][j + 9],
       emu.files[P(184, 2)][j + 9] == 0x11 and sum(1 for a, b in zip(emu.files[P(184, 2)], S94) if a != b) == 1)
 # the owner's real key-0x94 file (P1840061: tag 02 'FB', rate byte 0x21 at 0x4c81); counter holds the NEXT number (62)
-R61 = open(MOD + '/../dumps/shots/day5/P1840061.MP4', 'rb').read(0x60000)
+R61 = open(ROOT + '/dumps/shots/day5/P1840061.MP4', 'rb').read(0x60000)
 emu.files[P(184, 61)] = R61; w16(0x03e213e0, 62); w16(0x03e213e2, 184)
 w8(S2 + 0x3d1, 1); scan(0, 20); w8(S2 + 0x3d1, 0); scan(0, 150)
 d61 = [i for i in range(len(R61)) if emu.files[P(184, 61)][i] != R61[i]]

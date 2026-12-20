@@ -3,7 +3,15 @@
 Curves are designed on the camera's own Standard curve (decoded from the firmware) so exposure stays where the user expects."""
 import math,os,struct
 HERE=os.path.dirname(os.path.abspath(__file__))
-P=open(os.path.join(HERE,'..','..','decrypted_v12','program.plaintext.bin'),'rb').read(); B=0x20000
+B=0x20000
+_P=None
+def _root():
+    return os.path.abspath(os.environ.get('GX80_ROOT', os.path.join(HERE,'..','..')))
+def _firmware():
+    """The v1.2 program image, loaded on first use (mklook.py works without tmp/dayVLOG)."""
+    global _P
+    if _P is None: _P=open(os.path.join(_root(),'decrypted_v12','program.plaintext.bin'),'rb').read()
+    return _P
 WIDTHS=[6,6,7,7,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,9,9,9,9,10,11,12,12]
 def decode(rec):
     nib=[]
@@ -16,8 +24,13 @@ def at(c,x):
     for i in range(len(xs)-1):
         if xs[i]<=x<=xs[i+1]: return ys[i]+(ys[i+1]-ys[i])*(x-xs[i])/(xs[i+1]-xs[i])
     return ys[-1]
-def rom(a): return decode(P[a-B:a-B+42])
-STD=rom(0x59963c); std=lambda x: at(STD,min(1,max(0,x))*16384)/16384
+def rom(a): p=_firmware(); return decode(p[a-B:a-B+42])
+_STD=None
+def _std_curve():
+    global _STD
+    if _STD is None: _STD=rom(0x59963c)
+    return _STD
+def std(x): return at(_std_curve(),min(1,max(0,x))*16384)/16384
 def encode(f):
     xs=[0]
     for n in WIDTHS: xs.append(xs[-1]+(1<<n))
@@ -45,29 +58,49 @@ def shape(contrast=1.0,pivot=0.45,toe=0.0,shoulder=0.0,lift=0.0,white=1.0,gamma=
         return max(0,min(1,lift+(white-lift)*y))
     return f
 import looks_lib as LL
-STD_FAM=P[0x59a254-B:0x59a254-B+0x13e]
+_STD_FAM=None
+def _std_fam():
+    global _STD_FAM
+    if _STD_FAM is None: p=_firmware(); _STD_FAM=p[0x59a254-B:0x59a254-B+0x13e]
+    return _STD_FAM
 LOOK_GROUPS=['Cinema','Lumix-style','Film colour','Film B&W','Creative']
 def _mine(name,desc,fn,sat,group):
     return dict(name=name,desc=desc,group=group,_fn=fn,sat=sat,sector_sat=[1.0]*16,sector_hue=[0.0]*16,sector_lum=[0.0]*16,mono=(sat==0))
 # V-Log L (tmp/dayVLOG/out/records.json, vlogl_TRUE_lift): literal record, stored byte-exact (not re-fitted). NOVA loads
 # the companion Live LUT itself (feat.c vlog_companion: built-in tables VLOGL_VGO / VLOGL_LIFT, flags 0x07 absolute).
 import json as _json
-VLOG_REC=bytes(_json.load(open(os.path.join(HERE,'..','..','tmp','dayVLOG','out','records.json')))['vlogl_TRUE_lift']['rec'])
-assert len(VLOG_REC)==42
+_VLOG_REC=None
+def _vlog_rec():
+    global _VLOG_REC
+    if _VLOG_REC is None:
+        rec=bytes(_json.load(open(os.path.join(_root(),'tmp','dayVLOG','out','records.json')))['vlogl_TRUE_lift']['rec'])
+        assert len(rec)==42; _VLOG_REC=rec
+    return _VLOG_REC
 def _lit(name,desc,rec,group):
     d=_mine(name,desc,None,100,group); del d['_fn']; d['_rec']=rec; return d
-MINE=[_lit('V-Log L','V-Log L curve + V-Gamut LUT. Expose at -1 2/3 EV',VLOG_REC,'Cinema'),
-      _lit('V-Log L (709 colour)','V-Log L + lift LUT, 709 colour. -1 2/3 EV',VLOG_REC,'Cinema'),
-      _mine('Linear','Sensor-linear output, no tone curve',lambda x: x,100,'Creative'),
-      _mine('Night','Brighter shadows for dark scenes',shape(contrast=0.94,toe=0.9,gamma=0.88),95,'Creative')]
+_MINE=None
+def _mine_list():
+    global _MINE
+    if _MINE is None:
+        rec=_vlog_rec()
+        _MINE=[_lit('V-Log L','V-Log L curve + V-Gamut LUT. Expose at -1 2/3 EV',rec,'Cinema'),
+               _lit('V-Log L (709 colour)','V-Log L + lift LUT, 709 colour. -1 2/3 EV',rec,'Cinema'),
+               _mine('Linear','Sensor-linear output, no tone curve',lambda x: x,100,'Creative'),
+               _mine('Night','Brighter shadows for dark scenes',shape(contrast=0.94,toe=0.9,gamma=0.88),95,'Creative')]
+    return _MINE
 LMONOD_REC=bytes([102,119,119,119,119,119,119,136,136,136,153,153,186,204,14,16,26,19,15,15,15,19,17,16,17,17,15,17,33,28,24,18,15,12,19,15,11,7,13,18,33,31])
 # ^ Panasonic G9 L.Monochrome D, row 0x29 slot A re-encoded for the GX80 (tmp/g9/port/lmonod_g9.inc, map/g9-reference.md 2.5)
 SHELF_GROUP={'COLOUR':'Film colour','SLIDE':'Film colour','B&W':'Film B&W','CINE':'Cinema','CREATIVE':'Creative','LUMIX':'Lumix-style'}
-STD_REC=P[0x59963c-B:0x59963c-B+42]
+_STD_REC=None
+def _std_rec():
+    global _STD_REC
+    if _STD_REC is None: p=_firmware(); _STD_REC=p[0x59963c-B:0x59963c-B+42]
+    return _STD_REC
 def all_looks():
     """build-2 look list: the shelf films (looks_lib.SHELF order; base = Standard record + pack LUT), then the Lumix
     styles (tone-record looks, unchanged). Each item: dict(name, desc, rec, fam (144 bytes or None), has_fam,
     family_src, group, mono, lut, grain, var, lutname, shelf, key, source)."""
+    std_fam=_std_fam(); std_rec=_std_rec(); mine=_mine_list()
     import mkluts
     plan=mkluts.pack_plan(); by_src={s:i for i,(n,g,s) in enumerate(plan)}; by_name={n:i for i,(n,g,s) in enumerate(plan)}
     out=[]
@@ -75,16 +108,16 @@ def all_looks():
         lut=by_name[src[5:]] if src.startswith('pack:') else by_src[src]
         vi=[by_src[v] for v in var][:4]
         mono=1 if shelf=='B&W' else 0
-        rec=LMONOD_REC if name=='L.Monochrome D' else STD_REC
+        rec=LMONOD_REC if name=='L.Monochrome D' else std_rec
         out.append(dict(name=name,desc=LL.SHELF_DESC.get(name,''),rec=rec,fam=None,has_fam=0,family_src=0,group=LOOK_GROUPS.index(SHELF_GROUP[shelf]),
                         mono=mono,lut=lut,grain=grain,var=vi,lutname=plan[lut][0],shelf=shelf,key=key,source=src))
     lib={lk['name']:lk for lk in LL.LIB}
-    for lk in [lib[n] for n in LL.LUMIX_STYLES]+MINE[:2]:
+    for lk in [lib[n] for n in LL.LUMIX_STYLES]+mine[:2]:
         rec=lk['_rec'] if '_rec' in lk else (encode(lk['_fn']) if '_fn' in lk else bytes(LL.tone_record(lk)))
         fsrc=lk.get('family_src',None)
         if fsrc is None:
-            fam=bytes(LL.family_patch(lk,STD_FAM)); assert len(fam)==0x13e
-            assert fam[:0x10]==STD_FAM[:0x10] and fam[0x20:0x40]==STD_FAM[0x20:0x40] and fam[0xc0:]==STD_FAM[0xc0:], lk['name']
+            fam=bytes(LL.family_patch(lk,std_fam)); assert len(fam)==0x13e
+            assert fam[:0x10]==std_fam[:0x10] and fam[0x20:0x40]==std_fam[0x20:0x40] and fam[0xc0:]==std_fam[0xc0:], lk['name']
             famb=fam[0x10:0x20]+fam[0x40:0xc0]; has=1; fsrc=-1
         else: famb=None; has=0
         out.append(dict(name=lk['name'][:20],desc=lk.get('desc','')[:70],rec=rec,fam=famb,has_fam=has,family_src=int(fsrc),
@@ -133,9 +166,19 @@ if __name__=='__main__':
                    'fam_%d'%fams.index(d['fam']) if d['fam'] is not None else '0',d['has_fam'],d['family_src'],d['group'],d['mono'],
                    d['lut'],d['grain'],len(d['var']),','.join(map(str,var)),cs(d['lutname'])))
     out.append('};'); out.append('const int n_looks=%d;'%len(L))
-    out.append('const unsigned char rec_standard[42]={%s};'%','.join(str(b) for b in STD_REC))
+    out.append('const unsigned char rec_standard[42]={%s};'%','.join(str(b) for b in _std_rec()))
     out.append('const char *const look_groups[]={%s};'%','.join('"%s"'%g for g in LOOK_GROUPS))
     open(os.path.join(HERE,'..','src','looks.c'),'w').write('\n'.join(out)+'\n')
     open(os.path.join(HERE,'..','src','looks.h'),'w').write(H%(len(LOOK_GROUPS),len(plan)))
     import collections
     print(len(L),'looks;',dict(collections.Counter(d['shelf'] for d in L)),'; LUT films',sum(d['lut']>=0 for d in L),'; shared fam arrays',len(fams))
+
+def __getattr__(name):
+    # backward-compatible lazy module constants (P, STD, STD_FAM, STD_REC, VLOG_REC, MINE)
+    if name=='P': return _firmware()
+    if name=='STD': return _std_curve()
+    if name=='STD_FAM': return _std_fam()
+    if name=='STD_REC': return _std_rec()
+    if name=='VLOG_REC': return _vlog_rec()
+    if name=='MINE': return _mine_list()
+    raise AttributeError(name)

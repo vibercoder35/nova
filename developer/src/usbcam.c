@@ -95,6 +95,7 @@ static void tvc_clear(void) { if (!tvc_on) return; p_call(UCAM_FW_COND_SET | 1u,
 static volatile u32 lay_posted, lay_base, lay_tick, lay_synced, lay_restart_tick, lay_chg_tick, lay_done_tick, st_armed;
 static u32 lay_last_y, rot_y[4];
 static u32 lay_desc[8];
+static u32 lay_busy;                              /* try-lock: the encoder callback and NOVA poll both post jobs */
 
 /* ------------------------------------------------------------------ helpers */
 static void copy_bytes(u32 dst, u32 src, u32 n)          /* no unaligned word access: word loop only if both aligned */
@@ -343,7 +344,20 @@ static void a11_restore(void)
     p_poke32(A + 0xc, a11_saved[0]); p_poke32(A + 0x10, a11_saved[1]); p_poke32(A + 0x30, a11_saved[2]); p_poke32(A + 0x34, a11_saved[3]);
     a11_on = 0; a11_restore_pending = 0;
 }
-static void lay_post(int from_cb)                  /* from_cb: 0 = NOVA poll, 1 = frame callback */
+static void lay_post_locked(int from_cb);
+static int lay_trylock(void)
+{
+    u32 exp = 0;
+    return __atomic_compare_exchange_n(&lay_busy, &exp, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static void lay_unlock(void) { __atomic_store_n(&lay_busy, 0u, __ATOMIC_RELEASE); }
+static void lay_post(int from_cb)                  /* try-lock wrapper: skip if the other task is posting */
+{
+    if (!lay_on || !lay_trylock()) return;
+    lay_post_locked(from_cb);
+    lay_unlock();
+}
+static void lay_post_locked(int from_cb)           /* from_cb: 0 = NOVA poll, 1 = frame callback */
 {
     if (!lay_on) return;
     if (!arena_ok()) return;                       /* our arena part taken by the camera: pause */

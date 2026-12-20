@@ -49,7 +49,21 @@ int main(void)
     CHECK(journaled >= 2 * MTX_WORDS, "g9_night_apply writes the table through the warm-restart journal");
     CHECK(orig_tab[0] == 0 && orig_tab[2u] == 0x44444444u && orig_tab[6u] == 0x00100010u, "snapshot holds the identity table");
     g9_night_remove();
-    CHECK(installed == 0 && table_identity(), "g9_night_remove restores the identity table");
+    CHECK(installed == 0 && !have_orig && table_identity(), "g9_night_remove restores the identity table and clears the snapshot flag");
+
+    /* table safety: a foreign word is never overwritten by an update or by restore */
+    set_identity(); CHECK(g9_night_init() == 0, "re-init before ownership tests");
+    CHECK(g9_night_apply(&c) == 0 && installed == 1, "apply for ownership tests");
+    tab[6] ^= 0x11111111u;                           /* foreign change in the LCD R increments */
+    { u32 bad = tab[6]; g9_night_cfg c2 = c; c2.lcd_level = 4;
+      CHECK(g9_night_apply(&c2) < 0 && installed == 1 && tab[6] == bad,
+            "g9_night_apply refuses to overwrite a foreign table change");
+      g9_night_remove();
+      CHECK(installed == 0 && !have_orig && tab[6] == bad && tab[0] == 0 && tab[1] == 0,
+            "g9_night_remove restores only our own words and keeps the foreign word");
+      CHECK(g9_night_apply(&c) < 0 && installed == 0 && have_orig == 0,
+            "g9_night_apply revalidates the table after a partial restore");
+    }
 
     /* stale red night table: must not be accepted or captured as the restore target */
     set_identity();

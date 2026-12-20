@@ -19,11 +19,16 @@ cd "$(dirname "$0")"; BASE=${1:-0x80c000}; SDK=${SDK:-sdk}
 FLAVOUR=${FLAVOUR:-both}
 VERSION=${VERSION:-1.0.0}; export VERSION
 case "$VERSION" in *[!0-9A-Za-z.+-]*|'') echo "VERSION must be a version like 1.0.0 or 1.0.0-rc.1" >&2; exit 2 ;; esac
+FW=${FW:-12}
+case "$FW" in 12|13) ;; *) echo "FW must be 12 or 13 (got '$FW')" >&2; exit 2 ;; esac
+if [ -n "$CARD" ] && [ "$FW" = 13 ]; then
+  echo "CARD=1 builds both firmware versions; do not combine it with FW=13" >&2
+  exit 2
+fi
 if [ -n "$CARD" ]; then
   rm -rf out/card
   if [ "$FLAVOUR" = test ]; then echo "CARD=1 needs release payloads: FLAVOUR=test is not supported" >&2; exit 2; fi
 fi
-FW=${FW:-12}
 if [ "$FW" = 13 ] && [ -z "$NOVA_GEN13" ]; then
   PY=${PY:-python3}
   mkdir -p out/v13/gen out/v13/test

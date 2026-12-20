@@ -14,8 +14,9 @@ gen/films_src/t3mujinpack/): same record index and name, group "Negative colour"
 import sys,os,json,struct,colorsys
 import numpy as np
 HERE=os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0,os.path.join(HERE,'..','tools'))
+ROOT=os.path.abspath(os.environ.get('GX80_ROOT', os.path.join(HERE,'..','..')))   # firmware workspace (bring your own, see developer/DEVELOPERS.md)
 import cube2gx3 as C
-FILM=os.path.join(HERE,'..','..','tmp','nightFEAT','clones','Film-Luts')
+FILM=os.path.join(ROOT,'tmp','nightFEAT','clones','Film-Luts')
 GROUPS=['NOVA','Exposure aids','Negative colour','Negative new','Negative old','Colour slide','Print film','Instant','Fuji X-Trans','Black & white','NOVA recipes','My LUTs']
 G_RECIPE=10
 CAT={'negative_color':2,'negative_new':3,'negative_old':4,'colorslide':5,'print':6,'instant_consumer':7,'instant_pro':7,'fujixtransiii':8,'bw':9}
@@ -135,7 +136,7 @@ def source_fn(src):
     if src.startswith('recipe:'): return recipe_fn(src[7:])
     if src.startswith('boost:'): return boost_fn(src[6:])
     return cube_fn(src)
-PHOTO_DIR=os.path.join(HERE,'..','..','dumps','shots','filmtest','dev')
+PHOTO_DIR=os.path.join(ROOT,'dumps','shots','filmtest','dev')
 _PS=None
 def photo_samples():
     """colour distribution of real photos for the weighted fit: the Film-Luts test image + every second owner photo of
@@ -163,7 +164,7 @@ def build(point=False):
     add('False colour',1,from_ycc_fn(false_colour)); add('Clipping warning',1,from_ycc_fn(zebra_clip))
     add('High contrast view',1,from_ycc_fn(lambda Y,CB,CR:(np.clip(128+(Y-128)*1.6,0,255),CB,CR)))
     add('Shadow boost view',1,from_ycc_fn(lambda Y,CB,CR:(255*(Y/255.0)**0.6,CB,CR)))
-    vl=os.path.join(HERE,'..','..','tmp','nightFEAT','sec5_dl','vlog709','VLog_to_V709_forV35_EN','VLog_to_V709_forV35_ver100.cube')
+    vl=os.path.join(ROOT,'tmp','nightFEAT','sec5_dl','vlog709','VLog_to_V709_forV35_EN','VLog_to_V709_forV35_ver100.cube')
     cube,dmin,dmax=C.read_cube(vl); add('V-Log to 709',0,C.build_table(cube,dmin,dmax))
     plan=pack_plan()
     for i,(name,g,src) in enumerate(plan):
@@ -178,7 +179,9 @@ def write(recs,path=None):
     RS=2212; out=b'NLUT'+struct.pack('<HH',len(recs),RS)
     for name,g,fl,data in recs: out+=(name.encode('ascii').ljust(20,b'\0')+bytes([g,fl,0,0])+data).ljust(RS,b'\0')
     path=path or os.path.join(HERE,'..','out','NOVALUTS.BIN')
-    os.makedirs(os.path.dirname(path),exist_ok=True); open(path,'wb').write(out); return len(out)
+    d=os.path.dirname(path)
+    if d: os.makedirs(d,exist_ok=True)
+    open(path,'wb').write(out); return len(out)
 def read_pack(path=None):
     d=open(path or os.path.join(HERE,'..','out','NOVALUTS.BIN'),'rb').read(); n,rs=struct.unpack_from('<HH',d,4)
     return [(d[8+i*rs:8+i*rs+20].rstrip(b'\0').decode(),d[8+i*rs+20],np.frombuffer(d[8+i*rs+24:8+i*rs+24+2187],np.uint8).reshape(9,9,9,3)) for i in range(n)]

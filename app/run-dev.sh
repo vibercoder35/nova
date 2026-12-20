@@ -2,7 +2,12 @@
 # Developer launcher: builds the app and runs it against the installer in this checkout.
 #   ./run-dev.sh          real installer (needs the camera)
 #   ./run-dev.sh demo     simulated camera and card: nothing is read or written
-export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+if [ -x "$HOME/.dotnet/dotnet" ]; then
+    case ":${PATH}:" in *":$HOME/.dotnet:"*) ;; *) PATH="$HOME/.dotnet:$PATH" ;; esac
+    if [ -z "${DOTNET_ROOT:-}" ]; then DOTNET_ROOT="$HOME/.dotnet"; fi
+    export PATH DOTNET_ROOT
+fi
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 if ! dotnet build -c Release "$HERE"; then

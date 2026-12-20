@@ -72,11 +72,10 @@ def udev_help() -> str:
 
 # ------------------------------------------------------------------------------------------- Windows / macOS
 def zadig_help() -> str:
-    where = "the first-time installation guide"
     return ("Windows needs the WinUSB driver for the camera's service connection (once per PC):\n"
             "  install Zadig (zadig.akeo.ie), switch the camera on with NOVA running and connect it,\n"
             "  Options > List All Devices, pick the device with ID 04DA 2370, choose WinUSB, Install Driver.\n"
-            "Only for that device. Details: 'Windows 10 / 11' in %s (docs/installation-first-time.md)." % where)
+            "Only for that device. Details: 'Windows 10 / 11' in the NOVA Webcam guide (docs/WEBCAM.md).")
 
 
 def obs_help(platform: str | None = None, have_pyvirtualcam: bool = False, port: int = STREAM_PORT) -> str:
@@ -94,12 +93,12 @@ def obs_help(platform: str | None = None, have_pyvirtualcam: bool = False, port:
                "  (Do not click 'Start Virtual Camera' inside OBS while NOVA Webcam is running - both use the same virtual camera.)"]
     if not have_pyvirtualcam:
         direct.insert(1, "  (Not available in this copy: the optional 'pyvirtualcam' package is missing.)")
-    via = ["Route B - through OBS (always works, lets you add overlays):",
-           "  1. Press Start here. The picture is served at %s" % url,
+    via = ["Route B - through OBS (lets you add overlays):",
+           "  1. In NOVA Webcam, untick 'Virtual camera', then press Start here. The picture is served at %s" % url,
            "  2. In OBS: Sources > + > Media Source, untick 'Local File', Input: %s," % url,
            "     Input Format: mpjpeg  (or: Browser Source with that URL, 1280x720).",
            "  3. Click 'Start Virtual Camera' in OBS. Apps then see 'OBS Virtual Camera'.",
-           "  (Route B cannot be used together with route A.)"]
+           "  (Do not run route A and route B at the same time.)"]
     return "\n".join(direct + [""] + via)
 
 

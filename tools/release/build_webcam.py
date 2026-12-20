@@ -48,9 +48,22 @@ PIP_PLATFORMS = {
 }
 SITE_DROP = ["numpy/tests", "numpy/*/tests", "numpy/_core/tests", "numpy/f2py", "numpy/typing/tests", "*/__pycache__"]
 
-REQUIRED = ["gx80webcam/__main__.py", "gx80webcam/engine.py", "gx80webcam/core.py", "gx80webcam/usbshim.py", "gx80cam.py",
+REQUIRED = ["gx80webcam/__init__.py", "gx80webcam/__main__.py", "gx80webcam/checks.py", "gx80webcam/engine.py",
+            "gx80webcam/core.py", "gx80webcam/helptext.py", "gx80webcam/paths.py", "gx80webcam/usbshim.py", "gx80cam.py",
             "udev/60-gx80-service.rules", "docs/LICENSE.txt", "docs/THIRD-PARTY-NOTICES.txt",
             "libusb/LICENSE-libusb-package.txt"]
+
+
+def required_engine_files() -> list[str]:
+    """The static list plus every module in webcam/engine/gx80webcam, so a new module cannot be left out by accident."""
+    files = list(REQUIRED)
+    src = ENGINE / "gx80webcam"
+    if src.is_dir():
+        for p in sorted(src.glob("*.py")):
+            rel = f"gx80webcam/{p.name}"
+            if rel not in files:
+                files.append(rel)
+    return files
 
 
 def read_engine_version() -> str:
@@ -75,7 +88,7 @@ def copy_docs(dest: Path) -> None:
 
 
 def check_engine(key: str, eng: Path) -> None:
-    missing = [f for f in REQUIRED if not (eng / f).is_file()]
+    missing = [f for f in required_engine_files() if not (eng / f).is_file()]
     if missing:
         raise SystemExit(f"engine for {key} is missing: {', '.join(missing)}")
     py = bi.engine_python(key, eng)
@@ -100,6 +113,8 @@ def check_engine(key: str, eng: Path) -> None:
             raise SystemExit(f"the webcam engine's self check fails:\n{r.stdout[-600:]}{r.stderr[-400:]}")
         log("engine import and self check ok")
         bi.clean_pycache(eng)
+    if not any(p.is_file() for p in (eng / "libusb").glob("libusb-1.0*")):
+        raise SystemExit(f"engine for {key} has no libusb library")
 
 
 def build_engine(key: str, stage: Path) -> Path:

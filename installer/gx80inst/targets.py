@@ -154,8 +154,9 @@ class Targets:
             for bname, b in blocks.items():
                 if bname.startswith("_"):
                     continue
-                if not isinstance(b, dict) or as_int(b.get("addr")) is None or as_int(b.get("len")) is None:
-                    err.append(f"{vid}: block {bname} needs numeric addr and len")
+                if not isinstance(b, dict) or as_int(b.get("addr")) is None \
+                        or not (is_int(b.get("len")) and b["len"] > 0):
+                    err.append(f"{vid}: block {bname} needs numeric addr and a positive integer len")
                     continue
                 for k, v in b.items():
                     if k not in ("addr", "len") and not _is_sha(v):
@@ -183,7 +184,7 @@ class Targets:
                 err.append(f"{vid}: card_name must be a non-empty string")
             ident = fw.get("identity")
             if not isinstance(ident, dict) or as_int(ident.get("area")) is None \
-                    or as_int(ident.get("word_index")) is None or not is_int(ident.get("words")) \
+                    or as_int(ident.get("word_index")) is None or not (is_int(ident.get("words")) and ident["words"] > 0) \
                     or not isinstance(ident.get("manufacturer"), str) or not isinstance(ident.get("models"), list) \
                     or not ident.get("models") or not all(isinstance(m, str) for m in ident["models"]):
                 err.append(f"{vid}: bad identity block")
@@ -200,6 +201,9 @@ class Targets:
                     or not isinstance(ar.get("known"), dict):
                 err.append(f"{vid}: bad areas block")
             else:
+                for t in ar["tested"]:
+                    if as_int(t) is None:
+                        err.append(f"{vid}: areas.tested entry {t!r} is not a number")
                 for k, v in ar["known"].items():
                     if k.startswith("_"):
                         continue
@@ -211,25 +215,41 @@ class Targets:
                     or as_int(ls.get("payload_addr")) is None:
                 err.append(f"{vid}: bad loader_status block")
             tp = fw.get("test_payload")
+            exp = tp.get("expect") if isinstance(tp, dict) else None
             if not isinstance(tp, dict) or not isinstance(tp.get("path"), str) or not tp.get("path") \
-                    or not _is_sha(tp.get("sha256")) or not isinstance(tp.get("expect"), dict) or not all(
-                        k in tp["expect"] for k in ("open_rc", "bytes_read", "ret", "min_tries", "cell")):
+                    or not _is_sha(tp.get("sha256")) or not isinstance(exp, dict) or not all(
+                        k in exp for k in ("open_rc", "bytes_read", "ret", "min_tries", "cell")):
                 err.append(f"{vid}: bad test_payload block")
+            elif not all(is_int(exp.get(k)) for k in ("open_rc", "bytes_read", "min_tries")) \
+                    or as_int(exp.get("ret")) is None or as_int(exp.get("cell")) is None:
+                err.append(f"{vid}: test_payload.expect needs numeric open_rc, bytes_read, ret, min_tries, cell")
             rk = fw.get("ram_key")
             if not isinstance(rk, dict) or as_int(rk.get("key_addr")) is None \
-                    or not isinstance(rk.get("block"), str) or not isinstance(rk.get("tool"), str):
+                    or not isinstance(rk.get("block"), str) or not rk.get("block") \
+                    or not isinstance(rk.get("tool"), str) or not rk.get("tool"):
                 err.append(f"{vid}: bad ram_key block")
+            else:
+                blk = blocks.get(rk["block"])
+                if not isinstance(blk, dict) or as_int(blk.get("addr")) is None \
+                        or not (is_int(blk.get("len")) and blk["len"] > 0):
+                    err.append(f"{vid}: ram_key.block {rk['block']!r} is not a valid block")
+                else:
+                    key = as_int(rk["key_addr"])
+                    base = as_int(blk["addr"])
+                    if key < base or key + 64 > base + blk["len"]:
+                        err.append(f"{vid}: ram_key.key_addr must be inside block {rk['block']!r}")
             un = fw.get("unrestricted")
             if not isinstance(un, dict) or not is_int(un.get("init_state")) or not is_int(un.get("pal_latch")):
                 err.append(f"{vid}: bad unrestricted block")
             op = fw.get("official_package")
-            if not isinstance(op, dict) or not _is_sha(op.get("sha256")) or not is_int(op.get("size")) \
+            if not isinstance(op, dict) or not _is_sha(op.get("sha256")) \
+                    or not (is_int(op.get("size")) and op["size"] > 0) \
                     or not isinstance(op.get("search"), list) or not isinstance(op.get("download"), str) \
                     or not isinstance(op.get("download_site"), str) or not isinstance(op.get("name"), str):
                 err.append(f"{vid}: bad official_package block")
             cr = fw.get("calibration_ram")
             if cr is not None and (not isinstance(cr, dict) or as_int(cr.get("addr")) is None
-                                   or not is_int(cr.get("len"))):
+                                   or not (is_int(cr.get("len")) and cr["len"] > 0)):
                 err.append(f"{vid}: bad calibration_ram block")
         unsupported = d.get("known_unsupported", [])
         if not isinstance(unsupported, list):
@@ -239,6 +259,8 @@ class Targets:
             if not isinstance(u, dict) or as_int(u.get("version_word")) is None:
                 err.append("known_unsupported entries need a numeric version_word")
                 continue
+            if not isinstance(u.get("message"), str) or not u["message"].strip():
+                err.append("known_unsupported entries need a non-empty message")
             if h(u["version_word"]) in seen:
                 err.append(f"version {u['version_word']} is both supported and unsupported")
         if err:

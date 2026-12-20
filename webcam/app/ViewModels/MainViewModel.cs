@@ -28,7 +28,7 @@ public sealed class MainViewModel : Observable
     private string _problemTitle = "", _problemText = "";
     private Bitmap? _preview;
     private int _frameBusy;
-    private bool _useTest, _useHud;
+    private bool _useTest, _useHud, _useVirtual = true;
 
     public event Action<string, string, IReadOnlyList<HelpAction>>? HelpReceived;
 
@@ -99,6 +99,7 @@ public sealed class MainViewModel : Observable
     public bool HasProblem => _problemTitle.Length > 0;
     public bool UseTest { get => _useTest; set => Set(ref _useTest, value); }
     public bool UseHud { get => _useHud; set => Set(ref _useHud, value); }
+    public bool UseVirtual { get => _useVirtual; set => Set(ref _useVirtual, value); }
     public Bitmap? Preview { get => _preview; private set { var old = _preview; if (Set(ref _preview, value)) { Raise(nameof(HasPreview)); old?.Dispose(); } } }
     public bool HasPreview => _preview != null;
 
@@ -153,7 +154,7 @@ public sealed class MainViewModel : Observable
         Status = "Starting…";
         var op = ++_operationToken;
         Refresh();
-        if (!_engine.StartStream(_resolution, UseTest, UseHud))
+        if (!_engine.StartStream(_resolution, UseTest, UseHud, UseVirtual))
         {
             _starting = false;
             ProblemTitle = "The webcam engine is not responding";
@@ -203,6 +204,7 @@ public sealed class MainViewModel : Observable
     {
         _starting = _running = _stopping = false;
         Preview = null;
+        Ready = ""; Outputs = ""; Readout = "";
         Refresh();
     }
 
@@ -246,11 +248,15 @@ public sealed class MainViewModel : Observable
                 {
                     _incompatible = true;
                     SetIdle();
-                    Ready = ""; Outputs = ""; Readout = ""; Warn = "";
+                    Warn = "";
                     ProblemTitle = "The webcam engine is not compatible with this app";
                     ProblemText = "Close NOVA Webcam and download it again so the app and engine come from the same release.";
                     Status = "Not running";
                     Refresh();
+                    _ = Task.Run(() =>
+                    {
+                        try { _engine.Quit(2000); } catch (Exception) { }
+                    });
                     return;
                 }
                 _resolution = m.Str("default", "1920x1080");

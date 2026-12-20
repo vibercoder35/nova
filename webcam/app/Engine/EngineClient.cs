@@ -106,7 +106,9 @@ public class EngineClient : IDisposable
     }
 
     /// <summary>Splits a command line into arguments. Single and double quotes keep spaces inside one argument
-    /// (for example a Python path under a folder whose name has spaces).</summary>
+    /// (for example a Python path under a folder whose name has spaces). Inside double quotes, backslashes are
+    /// literal except before a quote (two backslashes + quote become one backslash and end the quote; one
+    /// backslash + quote becomes a literal quote). Unclosed quotes are rejected.</summary>
     internal static List<string> SplitCommandLine(string command)
     {
         var parts = new List<string>();
@@ -122,10 +124,21 @@ public class EngineClient : IDisposable
             }
             else if (dbl)
             {
-                if (c == '"') dbl = false;
-                else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '"' || command[i + 1] == '\\')) cur.Append(command[++i]);
-                else cur.Append(c);
-                token = true;
+                if (c == '"') { dbl = false; token = true; }
+                else if (c == '\\')
+                {
+                    var n = 0;
+                    while (i + n < command.Length && command[i + n] == '\\') n++;
+                    if (i + n < command.Length && command[i + n] == '"')
+                    {
+                        cur.Append('\\', n / 2);
+                        if (n % 2 == 1) { cur.Append('"'); i += n; }
+                        else i += n - 1;
+                    }
+                    else { cur.Append('\\', n); i += n - 1; }
+                    token = true;
+                }
+                else { cur.Append(c); token = true; }
             }
             else if (c == '\'') { single = true; token = true; }
             else if (c == '"') { dbl = true; token = true; }
@@ -136,6 +149,7 @@ public class EngineClient : IDisposable
             else if (c == '\\' && i + 1 < command.Length && (command[i + 1] == '\'' || command[i + 1] == '"')) { cur.Append(command[++i]); token = true; }
             else { cur.Append(c); token = true; }
         }
+        if (single || dbl) throw new ArgumentException("The command line has an unclosed quote.", nameof(command));
         if (token) parts.Add(cur.ToString());
         return parts;
     }
@@ -211,8 +225,8 @@ public class EngineClient : IDisposable
         }
     }
 
-    public virtual bool StartStream(string res, bool test, bool hud) =>
-        Send(new Dictionary<string, object> { ["t"] = "start", ["res"] = res, ["test"] = test, ["hud"] = hud });
+    public virtual bool StartStream(string res, bool test, bool hud, bool virt = true) =>
+        Send(new Dictionary<string, object> { ["t"] = "start", ["res"] = res, ["test"] = test, ["hud"] = hud, ["virtual"] = virt });
     public virtual bool StopStream() => Send(new Dictionary<string, object> { ["t"] = "stop" });
     public virtual bool RequestHelp() => Send(new Dictionary<string, object> { ["t"] = "help" });
     public virtual bool RequestEnv() => Send(new Dictionary<string, object> { ["t"] = "env" });

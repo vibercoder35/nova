@@ -56,7 +56,11 @@ def verify_package(t: Targets, prof: dict, name: str, data: Optional[bytes] = No
     if data is None:
         if not path.is_file():
             raise InstallerError(f"package file not found: {path}", EXIT_START)
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            raise InstallerError(f"package file {path} cannot be read ({e}). Fix: download the complete "
+                                 "installer again.", EXIT_START) from None
     problems = []
     if len(data) != p["size"]:
         problems.append(f"size {len(data)} != {p['size']}")

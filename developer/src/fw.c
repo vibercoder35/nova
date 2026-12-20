@@ -155,19 +155,19 @@ int p_file_write(const char *path, const void *src, u32 len)
 }
 int p_file_remove(const char *path) { if (!nova_fs_ok()) return -1; return ((int (*)(const char *))(0x2da8a6u | 1))(path) == 0 ? 0 : -1; }   /* fs_remove (map/system-api.md 4.3) */
 int p_fopen(const char *path) { if (!nova_fs_ok()) return -1; if (g_stream_open) { fs_close(&g_stream); g_stream_open = 0; } if (fs_open(&g_stream, path, 2, 0)) return -1; g_stream_open = 1; return 0; }
-int p_fread(void *dst, u32 len) { S.heartbeat = 0; disp_alive(); return g_stream_open ? fs_read(&g_stream, dst, len) : -1; }   /* long reads must not look like a dead task to the key hook */
+int p_fread(void *dst, u32 len) { if (!nova_fs_ok()) return -1; S.heartbeat = 0; disp_alive(); return g_stream_open ? fs_read(&g_stream, dst, len) : -1; }   /* long reads must not look like a dead task to the key hook */
 void p_fclose(void) { if (g_stream_open) { fs_close(&g_stream); g_stream_open = 0; } }
 /* fs_seek 0x317902: s64 (fs_file *, int unused, s64 off, int whence) -> new position, or r0 0x8000000d (map/system-api.md 4.2) */
 int p_fseek(u32 off)
 {
-    if (!g_stream_open) return -1;
+    if (!nova_fs_ok() || !g_stream_open) return -1;
     long long r = ((long long (*)(fs_file *, int, long long, int))(0x317902u | 1))(&g_stream, 0, (long long)off, 0);
     return (u32)r == off && (u32)((unsigned long long)r >> 32) == 0 ? 0 : -1;
 }
 /* b25: size of the open stream (fs_seek to the end, whence 2, then back to 0); -1 = unknown */
 int p_fsize(void)
 {
-    if (!g_stream_open) return -1;
+    if (!nova_fs_ok() || !g_stream_open) return -1;
     long long (*sk)(fs_file *, int, long long, int) = (long long (*)(fs_file *, int, long long, int))(0x317902u | 1);
     long long r = sk(&g_stream, 0, 0, 2);
     if ((u32)((unsigned long long)r >> 32) != 0 || (u32)r >= 0x80000000u) return -1;
@@ -640,7 +640,8 @@ __attribute__((section(".text.entry"))) int nova_entry(void *arg)
      * firmware back before anything else (unhook.h): with the card dispatcher this already happened before the load;
      * as a direct GX80LDR.BIN payload (or PC load) the loader's copy may already have overwritten the old code that the
      * firmware's tasks still branch into (that window cannot be closed here: use the dispatcher card). */
-    int uh = fw == NOVA_FW ? uh_run(fw) : 0;
+    int uh = (fw == 12 || fw == 13) ? uh_run(fw) : 0;
+    if (uh < 0) return 1;                                               /* a journalled NOVA task is alive: do not replace it */
     if (first) {
         extern u32 __bss_start[], __bss_end[], __data_start[], __data_end[], __data_load[];
         for (u32 *p = __bss_start; p < __bss_end; p++) *p = 0;          /* word-wise: ~0.5 ms */

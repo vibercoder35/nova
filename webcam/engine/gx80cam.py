@@ -908,6 +908,9 @@ class UsbSource(Source):
     def __init__(self, args):
         self.args = args
         self.stop_evt = getattr(args, 'stop_evt', None)   # set by the engine: stop/quit during start-up
+        self.close_pending = False                        # deferred USB cleanup still runs after close()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self.u = LibUsb()
         self.started = False
         try:
@@ -1283,7 +1286,7 @@ class UsbSource(Source):
                     elif r is not None:
                         _, buf, geo, base, rep_ = r
                         self._hud_osd_submit(self._tv_finish, buf, geo, base, rep_, (h.width, h.height))
-                elif now - getattr(self, '_t_lcd', 0.0) >= 1.0:
+                elif getattr(self.args, 'hud_source', 'auto') != 'tv' and now - getattr(self, '_t_lcd', 0.0) >= 1.0:
                     self._t_lcd = now
                     o = self._read_osd()
                     sig = hash(o.tobytes()) if o is not None else None
@@ -1510,29 +1513,67 @@ class UsbSource(Source):
             self.last = x
             return x
 
+    def _finish_close(self):
+        """Release the pool, stop the camera stream and close libusb once the reader has exited."""
+        lock = getattr(self, '_close_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._close_lock = lock
+        with lock:
+            if getattr(self, '_closed', False):
+                return
+            self._closed = True
+            pool = getattr(self, 'pool', None)
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except Exception as e:
+                    log('pool shutdown failed:', e)
+            try:
+                if getattr(self, 'ring', None) is not None:
+                    h = self.ring.hdr()
+                    log('final: %s | %s' % (h.diag(), h.diag2()))
+            except Exception as e:
+                log('final header read failed:', e)
+            try:
+                if self.started and self.stop_on_exit:
+                    self.ring.command(3)
+            except Exception as e:
+                log('stop failed:', e)
+            try:
+                self.u.close()
+            except Exception as e:
+                log('close failed:', e)
+            self.close_pending = False
+
     def close(self):
+        lock = getattr(self, '_close_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._close_lock = lock
+        with lock:
+            if getattr(self, '_closed', False) or getattr(self, 'close_pending', False) or getattr(self, '_closing', False):
+                return
+            self._closing = True
         th = getattr(self, 'th', None)
         if th is not None:                                # no USB access from two threads: stop the reader first
             self.ring.stop.set()
             th.join(6)
             if th.is_alive():
-                log('reader thread did not stop in 6 s: leaving the USB handle open')
+                log('reader thread did not stop in 6 s: the USB connection stays owned until it closes')
+                with lock:
+                    self.close_pending = True
+                    self._closing = False
+                    if not getattr(self, '_cleanup_thread', None):
+                        def cleanup():
+                            try:
+                                th.join()
+                            finally:
+                                self._finish_close()
+                        self._cleanup_thread = threading.Thread(target=cleanup, name='gx80-usb-cleanup', daemon=True)
+                        self._cleanup_thread.start()
                 return
-        pool = getattr(self, 'pool', None)
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
-        try:
-            if getattr(self, 'ring', None) is not None:
-                h = self.ring.hdr()
-                log('final: %s | %s' % (h.diag(), h.diag2()))
-        except Exception as e:
-            log('final header read failed:', e)
-        try:
-            if self.started and self.stop_on_exit:
-                self.ring.command(3)
-        except Exception as e:
-            log('stop failed:', e)
-        self.u.close()
+        self._finish_close()
 
 
 # ---------------------------------------------------------------- Wi-Fi live view (cam.cgi + UDP), no firmware mod
@@ -1853,6 +1894,20 @@ def _is_loopback_host(host):
         return False
 
 
+def _host_header_ok(value):
+    """A loopback-bound stream accepts only localhost / loopback IP Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    try:
+        parts = urllib.parse.urlsplit('//' + value.strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if not host or parts.path or parts.query or parts.fragment:
+        return False
+    return _is_loopback_host(host)
+
+
 class HttpMjpegSink:
     """multipart/x-mixed-replace MJPEG server (http://HOST:PORT/) - for OBS 'Media Source'/browser on any OS, e.g. to
     feed OBS Virtual Camera on Windows/macOS. Non-JPEG frames are JPEG-encoded with Pillow. Loopback only by default;
@@ -1867,6 +1922,7 @@ class HttpMjpegSink:
                 raise ValueError('a token is required for a non-loopback MJPEG server')
         self.token = token or None
         self._token_b = self.token.encode('utf-8') if self.token else None
+        self._loopback = _is_loopback_host(host)
         self.cond, self.jpeg, self.n, self.closed = threading.Condition(), None, 0, False
         sink = self
 
@@ -1876,6 +1932,11 @@ class HttpMjpegSink:
             def do_GET(s):
                 parts = urllib.parse.urlsplit(s.path)
                 path = parts.path
+                if sink._loopback and not _host_header_ok(s.headers.get('Host', '')):
+                    s.send_response(403)
+                    s.send_header('Content-Length', '0')
+                    s.end_headers()
+                    return
                 if sink.token:
                     tok = urllib.parse.parse_qs(parts.query).get('token', [''])[0] or s.headers.get('X-Gx80-Token', '')
                     if not hmac.compare_digest(tok.encode('utf-8', 'replace'), sink._token_b):
@@ -2232,6 +2293,7 @@ def capwin_scan(args, dwell=2.0):
     """v5 diagnostic: with the stream started (e.g. --tv-hd), try capture windows on the firmware's layer and count
     capture completions accepted (ok) / dropped (fail) and encoded frames per window. Saves one JPEG per window."""
     args.stop_on_exit = True                         # the diagnostic must not leave the camera stream running
+    args.reader_thread = False                       # the scan uses USB from this thread only (no reader thread)
     src = UsbSource(args)
     try:
         r = src.ring

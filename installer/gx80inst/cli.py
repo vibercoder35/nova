@@ -206,6 +206,8 @@ def cmd_check_card(t, ui, a) -> int:
 
 
 def cmd_install(t, ui, a) -> int:
+    if a.simulate and a.real_camera:
+        raise InstallerError("--simulate and --real-camera cannot be used together")
     sim = a.simulate or ("stock" if a.dry_run and not a.real_camera else None)
     if a.simulate and not a.dry_run:
         raise InstallerError("--simulate is only allowed together with --dry-run")
@@ -469,6 +471,7 @@ def main(argv=None) -> int:
         return run_engine(t, a, cmd_wizard, HELP_SCREEN)
     log_dir = Path(a.log_dir) if a.log_dir else paths.log_dir()
     ui = UI(default_log_path(log_dir, a.cmd))
+    log_failed_at_start = bool(ui.log_error)
     if ui.log_error:
         ui.say(f"WARNING: the log file could not be opened ({ui.log_error}); continuing without a log file.")
     ui.result = ""
@@ -492,8 +495,12 @@ def main(argv=None) -> int:
         ui.box(["WHAT TO DO NOW"] + HELP_SCREEN.get(code, HELP_SCREEN[EXIT_START]))
     if not ui.result:
         ui.result = "DONE." if code == EXIT_OK else "NOT DONE: see the messages above."
+    if ui.log_error and not log_failed_at_start:
+        ui.say("")
+        ui.say(f"WARNING: the log file could not be written ({ui.log_error}); the log is incomplete.")
     ui.say("")
     ui.raw(ui.result)
-    ui.raw(f"(exit code {code}; log file: {ui.log_path if ui.log_path else 'none'})")
+    log_note = "none" if not ui.log_path else (f"{ui.log_path} (incomplete)" if ui.log_error else str(ui.log_path))
+    ui.raw(f"(exit code {code}; log file: {log_note})")
     ui.close()
     return code

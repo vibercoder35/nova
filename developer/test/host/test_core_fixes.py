@@ -4,6 +4,7 @@ menu activation, wrap buffers, HUD chip locking)."""
 from __future__ import annotations
 
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -171,6 +172,77 @@ def test_source_audit_fixes(tmp: Path):
        "opengate: restore checks ownership and rejects zero fh_n")
 
 
+def test_audit_core_fixes(tmp: Path):
+    _ = tmp
+    fw = (SRC / "fw.c").read_text()
+    i_uh = fw.find("(fw == 12 || fw == 13) ? uh_run(fw) : 0")
+    i_bss = fw.find("for (u32 *p = __bss_start")
+    ok(0 <= i_uh < i_bss and "if (uh < 0) return 1;" in fw[i_uh:i_bss],
+       "fw.c: wrong-firmware entry unhooks firmware 12/13 before resetting BSS and refuses a live task")
+    gate_checks = {
+        "p_fread": r"int p_fread\([^)]*\)\s*\{[^}]{0,220}if \(!nova_fs_ok\(\)\) return -1;",
+        "p_fseek": r"int p_fseek\([^)]*\)\s*\{[^}]{0,220}if \(!nova_fs_ok\(\) \|\| !g_stream_open\) return -1;",
+        "p_fsize": r"int p_fsize\([^)]*\)\s*\{[^}]{0,220}if \(!nova_fs_ok\(\) \|\| !g_stream_open\) return -1;",
+    }
+    for fn, pat in gate_checks.items():
+        ok(re.search(pat, fw, re.S) is not None, "fw.c: %s checks the recording/card gate" % fn)
+    fc = fw[fw.find("void p_fclose"):fw.find("/* fs_seek")]
+    ok("nova_fs_ok" not in fc, "fw.c: p_fclose stays ungated so callers can release a stream")
+
+    feat = (SRC / "feat.c").read_text()
+    defaults = feat[feat.find("void feat_defaults"):feat.find("char nova_scratch")]
+    ok("n_base = 0" in defaults and "stash_on = 0" in defaults and "look_stash = 0" in defaults,
+       "feat.c: defaults clear card LUT base overrides and the V-Log film stash")
+    ok("X(lut_opacity, ui_lut_strength, 0, 100, 100)" in feat,
+       "feat.c: Live LUT opacity is a saved/reset setting")
+    sel = feat[feat.find("void feat_lut_select"):feat.find("void feat_lut_set_base")]
+    ok("if (!stash_on) { look_stash = cfg.look; stash_on = 1; }" in sel and "} else if (stash_on) {" in sel
+       and "was && stash_on" not in sel,
+       "feat.c: V-Log stash survives a missing/reindexed card LUT")
+    eng = feat[feat.find("void feat_apply_engine"):feat.find("int feat_hw_table")]
+    ok("if (stash_on) { cfg.look = look_stash; stash_on = 0; restore_film = 1; }" in eng
+       and "film_load(cfg.look, cfg.film_var)" in eng,
+       "feat.c: failed LUT load restores the stashed film and its table")
+    apply_fn = feat[feat.find("void feat_apply_look"):feat.find("/* ---------- stills grain")]
+    ok("int lut_lost = lut_prepare();" in apply_fn
+       and apply_fn.find("lut_prepare()") < apply_fn.find("pstyle_restore_all_rows()")
+       and "static int lut_prepare(void)" in feat,
+       "feat.c: feat_apply_look validates/loads the LUT before restoring and installing style rows")
+    boot_fn = feat[feat.find("void feat_boot_apply"):feat.find("void feat_init")]
+    ok("if (cfg.touch && p_touch_enable(1) < 0)" in boot_fn and "cfg.touch = 0" in boot_fn,
+       "feat.c: a failed touch hook at boot clears cfg.touch and reports it")
+
+    menu = (SRC / "menu.c").read_text()
+    lm = menu[menu.find("static void list_move"):menu.find("/* momentum")]
+    ok("if (L.n <= 0) return;" in lm and lm.find("if (L.n <= 0) return;") < lm.find("% L.n"),
+       "menu.c: list_move refuses an empty list before modulo")
+    ovl = (SRC / "ovl.c").read_text()
+    ok("if (r != -4) refused = r;" in ovl, "ovl.c: a transient no-surface HUD failure is not latched")
+    build = (DEV / "build.sh").read_text()
+    ok('case "$FW" in 12|13)' in build and "FW must be 12 or 13" in build and
+       'if [ -n "$CARD" ] && [ "$FW" = 13 ]' in build and
+       build.find('if [ -n "$CARD" ] && [ "$FW" = 13 ]') < build.find("rm -rf out/card"),
+       "build.sh: FW is validated and CARD=1 FW=13 is rejected before deleting out/card")
+
+
+def test_buildsh_guards(tmp: Path):
+    work = tff._dev_copy(tmp, "devcopy_guards")
+    stale = work / "out" / "card" / "NOVA12.BIN"
+    stale.parent.mkdir(parents=True); stale.write_bytes(b"stale")
+    fake = tmp / "fakebin_guards"
+    tff._stub_toolchain(fake, tff._clang_ok_body())
+    env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""), CARD="1", FW="13",
+               PY=sys.executable, GX80_ROOT=str(tmp / "no_firmware_workspace"))
+    r = run(["sh", str(work / "build.sh")], cwd=str(work), env=env)
+    ok(r.returncode != 0 and "FW=13" in (r.stdout + r.stderr) and stale.exists(),
+       "build.sh rejects CARD=1 FW=13 before deleting out/card (rc=%d, %r)" %
+       (r.returncode, (r.stdout + r.stderr).strip()[-100:]))
+    env2 = dict(env, CARD="", FW="14")
+    r2 = run(["sh", str(work / "build.sh")], cwd=str(work), env=env2)
+    ok(r2.returncode != 0 and "FW must be 12 or 13" in (r2.stdout + r2.stderr),
+       "build.sh rejects an unknown FW value (rc=%d, %r)" % (r2.returncode, (r2.stdout + r2.stderr).strip()[-100:]))
+
+
 def test_wrap(tmp: Path):
     flags = ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
     exe = build(tmp, "host_wrap", [HERE / "host_wrap.c"], flags)
@@ -225,7 +297,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nova_core_host_") as d:
         tmp = Path(d)
         for fn in (test_theme2, test_g9cam, test_decoders, test_i18n_utf8, test_i18n_retry, test_g9_extra,
-                   test_source_audit_fixes, test_wrap, test_hud, test_menu_lut):
+                   test_source_audit_fixes, test_audit_core_fixes, test_buildsh_guards, test_wrap, test_hud,
+                   test_menu_lut):
             try:
                 fn(tmp)
             except Exception as e:  # noqa: BLE001

@@ -286,6 +286,23 @@ class TestBundledNova(ReleaseCase):
         self.assertIn("invalid", str(cm.exception))
 
 
+class TestNovaCardRemoveReadme(unittest.TestCase):
+    def test_remove_moves_readme_with_corrupt_or_missing_manifest(self):
+        for manifest in ("corrupt", None):
+            with self.subTest(manifest=manifest), tempfile.TemporaryDirectory() as td:
+                card = Path(td) / "card"
+                (card / "DCIM").mkdir(parents=True)
+                (card / nc.PAYLOAD).write_bytes(b"payload")
+                (card / nc.README_NAME).write_text("readme", encoding="utf-8")
+                if manifest == "corrupt":
+                    (card / nc.MANIFEST_NAME).write_text("{broken", encoding="utf-8")
+                rc, out, err = run(nc.main, ["remove", str(card)])
+                self.assertEqual(rc, 0, out + err)
+                moved = next((card / nc.REMOVED_DIR).iterdir())
+                self.assertTrue((moved / nc.README_NAME).is_file())
+                self.assertFalse((card / nc.README_NAME).exists())
+
+
 class TestVersionAndChecksums(unittest.TestCase):
     def test_nova_card_uses_strict_semver(self):
         for good in ("1.0.0", "1.2.3-rc.1", "2.0.0+build.5"):

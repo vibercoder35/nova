@@ -33,10 +33,11 @@ open(work + '/img13/program.plaintext.bin', 'wb').write(p13)
 L('program: decrypted_v13 + loader block 0x3f000..0x3f120 from decrypted_v12loader')
 
 F12 = set(x + BASE for x in R.F12)
+PROG_V12_END = 0x7dd2dc      # v1.2 free-RAM boundary (program image ends at 0x7dd2c7; v1.3 at 0x7dd3d7)
 def fix_word(v):
     """new value for a RAM word, or None"""
     a = v & ~1
-    if 0x1071b0 <= a < 0x7dd000:
+    if 0x1071b0 <= a < PROG_V12_END:
         if v & 1:
             if a not in F12: return None
         else:
@@ -51,7 +52,7 @@ def fix_word(v):
 
 def fix_pointers(buf, base, name, skip=()):
     w = np.frombuffer(bytes(buf[:len(buf) & ~3]), '<u4').copy()
-    cand = np.nonzero(((w >= 0x1071b0) & (w < 0x7dd000)) | ((w >= R.DATA_LO) & (w < R.DATA_HI)))[0]
+    cand = np.nonzero(((w >= 0x1071b0) & (w < PROG_V12_END)) | ((w >= R.DATA_LO) & (w < R.DATA_HI)))[0]
     n = collections.Counter()
     for i in cand.tolist():
         if base + 4 * i in skip: continue                     # already a v1.3 value (hybrid: from the v1.3 initialiser)

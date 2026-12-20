@@ -242,6 +242,7 @@ class TestEngineChecks(unittest.TestCase):
                 p = site / mod / "__init__.py"
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("x")
+        (eng / "libusb" / "libusb-1.0.so").write_bytes(b"lib")
         return eng
 
     def test_webcam_engine_requires_bundled_packages(self):
@@ -362,6 +363,33 @@ class TestEngineChecks(unittest.TestCase):
                     import shutil
                     shutil.rmtree(p)
 
+    def test_installer_import_check_imports_every_module_and_fails_on_broken_cli(self):
+        import os
+        import shutil
+        eng = self.make_installer_engine()
+        shutil.rmtree(eng / "gx80inst")
+        shutil.copytree(bi.INSTALLER / "gx80inst", eng / "gx80inst", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ROOT / "nova_card.py", eng / "nova_card.py")
+        py = bi.engine_python("linux-x64", eng)
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"python")
+        real_run = bi.subprocess.run
+
+        def fake_run(cmd, **kw):
+            env = dict(os.environ)
+            env.update(kw.get("env") or {})
+            kw["env"] = env
+            return real_run([sys.executable] + list(cmd[1:]), **kw)
+
+        with mock.patch.object(bi.subprocess, "run", side_effect=fake_run) as proc:
+            bi.check_engine("linux-x64", eng)
+        self.assertIn("gx80inst.cli", proc.call_args.args[0][-1])
+        (eng / "gx80inst" / "cli.py").write_text("raise RuntimeError('broken cli')\n", encoding="utf-8")
+        with mock.patch.object(bi.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(SystemExit) as cm:
+                bi.check_engine("linux-x64", eng)
+        self.assertIn("fails its import check", str(cm.exception))
+
     def test_installer_import_check_sets_no_bytecode_and_cleans_cache(self):
         eng = self.make_installer_engine()
         py = bi.engine_python("linux-x64", eng)
@@ -378,6 +406,16 @@ class TestEngineChecks(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 bi.check_engine("linux-x64", eng)
         self.assertIn("fails its import check", str(cm.exception))
+
+    def test_webcam_checks_require_libusb_library(self):
+        eng = self.make_webcam_engine()
+        (eng / "libusb" / "libusb-1.0.so").unlink()
+        py = bi.engine_python("win-x64", eng)
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"python")
+        with self.assertRaises(SystemExit) as cm:
+            bw.check_engine("win-x64", eng)
+        self.assertIn("no libusb library", str(cm.exception))
 
     def test_webcam_checks_check_returncode_and_no_bytecode(self):
         eng = self.make_webcam_engine()

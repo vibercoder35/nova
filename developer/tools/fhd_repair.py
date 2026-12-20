@@ -18,6 +18,29 @@ def box(d, o, what='box'):
         fail('truncated MP4 %s header at %#x' % (what, o))
     return struct.unpack_from('>I4s', d, o)
 
+def stsd_has_twos(d, p, sz):
+    """The stsd box at p has sample entry format 'twos' (LPCM)."""
+    if sz < 16: return False
+    count = struct.unpack_from('>I', d, p + 12)[0]
+    q = p + 16; end = p + sz
+    for _ in range(min(count, 100000)):
+        if q + 8 > end: return False
+        esz, fmt = box(d, q, 'stsd entry')
+        if esz < 8 or q + esz > end: return False
+        if fmt == b'twos': return True
+        q += esz
+    return False
+
+def find_child(d, start, end, typ, what):
+    p = start
+    while p + 8 <= end:
+        sz, t = box(d, p, what)
+        if sz < 8 or p + sz > end:
+            fail('invalid %s box size %d at %#x' % (what, sz, p))
+        if t == typ: return p, sz
+        p += sz
+    return None
+
 def find_audio(d, moov, msz):
     tr = moov + 8
     while tr + 8 <= moov + msz:
@@ -25,18 +48,65 @@ def find_audio(d, moov, msz):
         if tsz < 8 or tr + tsz > moov + msz:
             fail('invalid trak box size %d at %#x' % (tsz, tr))
         if t == b'trak':
-            lv = []; p = tr + 8; e = tr + tsz
-            for nm in (b'mdia', b'minf', b'stbl'):
-                while p + 8 <= e:
-                    bs, t2 = box(d, p, nm.decode())
-                    if bs < 8 or p + bs > e:
-                        fail('invalid %s box size %d at %#x' % (nm.decode(), bs, p))
-                    if t2 == nm: lv.append((p, bs)); e = p + bs; p += 8; break
+            mdia = find_child(d, tr + 8, tr + tsz, b'mdia', 'mdia')
+            minf = find_child(d, mdia[0] + 8, mdia[0] + mdia[1], b'minf', 'minf') if mdia else None
+            stbl = find_child(d, minf[0] + 8, minf[0] + minf[1], b'stbl', 'stbl') if minf else None
+            if stbl:
+                lv = [(mdia[0], mdia[1]), (minf[0], minf[1]), stbl]
+                p = stbl[0] + 8; end = stbl[0] + stbl[1]
+                while p + 8 <= end:
+                    bs, t2 = box(d, p, 'stbl child')
+                    if bs < 8 or p + bs > end: break
+                    if t2 == b'stsd':
+                        if stsd_has_twos(d, p, bs): return tr, tsz, lv
+                        break
                     p += bs
-            if len(lv) == 3 and d.find(b'twos', lv[2][0], lv[2][0] + lv[2][1]) > 0:
-                return tr, tsz, lv
         tr += tsz
     fail('no LPCM (twos) audio track')
+
+def find_stbl_free(d, stbl, ssz):
+    p = stbl + 8; end = stbl + ssz
+    while p + 8 <= end:
+        sz, t = box(d, p, 'stbl child')
+        if sz < 8 or p + sz > end: break
+        if t == b'free': return p, sz
+        p += sz
+    fail('no free box in the audio stbl')
+
+def valid_stts(d, p):
+    if p + 16 > len(d): return False
+    sz, t = box(d, p, 'stts')
+    if t != b'stts' or sz < 16 or (sz - 16) % 8 or p + sz > len(d): return False
+    return struct.unpack_from('>I', d, p + 12)[0] == (sz - 16) // 8
+
+def chain_ends_at(d, p, end):
+    """Boxes from p must walk exactly to end (validates a candidate stts after the gap)."""
+    if end > len(d): return False
+    q = p
+    while q < end:
+        if q + 8 > end: return False
+        sz, t = box(d, q, 'stbl child')
+        if sz < 8 or q + sz > end: return False
+        q += sz
+    return q == end
+
+def find_pana(d, moov, msz):
+    """Walk moov -> udta -> PANA boxes only (never trust a PANA byte sequence inside another payload)."""
+    p = moov + 8; end = moov + msz
+    udta = None
+    while p + 8 <= end:
+        sz, t = box(d, p, 'moov child')
+        if sz < 8 or p + sz > end: return None
+        if t == b'udta': udta = (p, sz); break
+        p += sz
+    if udta is None: return None
+    p = udta[0] + 8; end = udta[0] + udta[1]
+    while p + 8 <= end:
+        sz, t = box(d, p, 'udta child')
+        if sz < 8 or p + sz > end: return None
+        if t == b'PANA': return p
+        p += sz
+    return None
 
 def repair(d):
     ft, t = box(d, 0, 'ftyp')
@@ -49,16 +119,20 @@ def repair(d):
     tr, tsz, lv = find_audio(d, moov, msz); stbl, ssz = lv[2]
     if stbl + 8 > len(d):
         fail('stbl outside the file')
-    hit = d.find(b'free', stbl, min(stbl + ssz, len(d)))
-    if hit < 0:
-        fail('no free box in the audio stbl')
-    fr = hit - 4; fsz, _ = box(d, fr, 'free')
-    if fsz < 8:
-        fail('invalid free box size %d at %#x' % (fsz, fr))
-    hit = d.find(b'stts', fr + 8, min(fr + 200, len(d)))
-    if hit < 0:
-        fail('no stts box after the free box')
-    nxt = hit - 4
+    fr, fsz = find_stbl_free(d, stbl, ssz)
+    def candidate_ok(p):
+        if p < fr + 11 or not valid_stts(d, p): return False
+        n = p - (fr + 11)
+        if fsz == 11: return chain_ends_at(d, p, stbl + ssz + n)
+        if fsz == 11 + n: return chain_ends_at(d, p, stbl + ssz)
+        return False
+    nxt = fr + fsz if fsz > 11 and candidate_ok(fr + fsz) else None
+    if nxt is None:
+        for p in range(fr + 11, min(fr + 11 + 512, len(d) - 16)):
+            if d[p + 4:p + 8] == b'stts' and candidate_ok(p):
+                nxt = p; break
+        if nxt is None:
+            fail('no stts box after the free box')
     N = nxt - (fr + 11)
     if N <= 0:
         fail('no gap after the free box: not this defect (or already repaired)')
@@ -80,7 +154,8 @@ def repair(d):
         fail('repair gap extends past the file')
     blk = bytes(d[fr + 11 + N:M_end + N]); d[fr + 11:fr + 11 + len(blk)] = blk
     d[M_end:M_end + 8] = struct.pack('>I4s', tfz + N, b'free')
-    p = d.find(b'PANA')
+    box_start = find_pana(d, moov, msz)
+    p = box_start + 4 if box_start is not None else -1
     if p >= 0 and p + 0x44 + 4 * 9 <= len(d):
         offs = [struct.unpack_from('>I', d, p + 0x40 + 4 * i)[0] for i in range(9)]
         names = []

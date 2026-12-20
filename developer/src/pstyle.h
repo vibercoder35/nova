@@ -38,6 +38,7 @@ void pstyle_row_ptrs(int row, u32 out[4]);             /* effective A,B,C,D reco
 #define PS_C 4
 #define PS_D 8
 int  pstyle_install_curve(int row, const u8 rec[42], int which);  /* which = PS_A|..; 0 ok, <0 error */
+int  pstyle_install_curve_ptr(int row, const u8 rec[42], int which); /* tracked pointer to a caller-owned stable record */
 void pstyle_restore_row(int row);                                /* ROM pointers for this row */
 void pstyle_restore_all_rows(void);
 int  pstyle_row_is_rom(int row);

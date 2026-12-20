@@ -334,6 +334,18 @@ def test_source_checks(tmp):
     i18 = (SRC / "i18n.c").read_text()
     ok('pack_glyphs_ok(p, blob)' in i18 and 'g->off > blob_len' in i18 and 'q >= end' in i18,
        "i18n.c validates glyph offsets, sorted code points and RLE stream bounds")
+    mg = (SRC / "monograin.c").read_text()
+    ok('pstyle_install_curve_ptr' in mg and 'p_poke32(PS_DESC_TABLE' not in mg,
+       "monograin.c installs stills C/D curves through the tracked pstyle ownership API")
+    gm = (SRC / "g9menu.c").read_text()
+    ok('g9_night_active()' in gm and 'Hold needs Fn1 or Fn2' in gm and 'af_release()' in gm,
+       "g9menu.c follows g9_night_active(), rejects unsupported hold buttons, and retries AF removal")
+    uc = (SRC / "usbcam.c").read_text()
+    ok('__atomic_compare_exchange_n(&lay_busy' in uc and 'lay_post_locked' in uc,
+       "usbcam.c serializes lay_post across the callback and NOVA task")
+    th = (SRC / "theme2.c").read_text()
+    ok('scale_percent' in th and 'sat_add_i32' in th and 'sum * attr[0] * T2_TEXT_SCALE' not in th,
+       "theme2.c bounds DCWF measure/path arithmetic")
 
 
 def test_buildsh_failure(tmp):

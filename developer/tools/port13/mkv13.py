@@ -33,6 +33,13 @@ def check_destination(src, dst):
         contains_src = False
     if dst_r == root or dst_r == src_r or contains_src:
         sys.exit(f"mkv13: refusing destination {dst!r}: it is the source tree, an ancestor of it, or the filesystem root")
+    try:
+        rel = os.path.relpath(dst_r, src_r)
+    except ValueError:                                  # different drives on Windows: disjoint
+        rel = None
+    if rel is not None and rel != os.curdir and rel != os.pardir and not rel.startswith(os.pardir + os.sep):
+        if rel.split(os.sep)[0] != 'out':
+            sys.exit(f"mkv13: refusing destination {dst!r}: it is inside the source tree (only out/... is generated)")
 
 def rewrite(src, dst, force=False, R=None):
     src = os.path.abspath(src); dst = os.path.abspath(dst)
@@ -47,9 +54,9 @@ def rewrite(src, dst, force=False, R=None):
     for r in rows:
         if (r['file'], r['start']) in encpos and r['kind'] != 'addr:patch': continue
         k = r['kind']
-        if k == 'noaddr': continue
-        if k == 'UNDECIDED' or (k == 'noaddr' and X.shifting(r['value'])):
+        if k == 'UNDECIDED' or (k == 'noaddr' and X.shifting(r['value']) and r.get('why') not in X.REVIEWED_NOADDR):
             errors.append(f"UNDECIDED literal {r['text']} {r['file']}:{r['line']}  {r['ctx'][:100]}"); continue
+        if k == 'noaddr': continue
         if not k.startswith('addr:'): continue
         rr = R.reloc(r['value'])
         if rr['conf'] != 'high' or rr['new'] is None:

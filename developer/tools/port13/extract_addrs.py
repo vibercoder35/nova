@@ -32,6 +32,7 @@ NONADDR_AT = {('test/disp/emu_disp.py', 0x214000), ('test/disp/emu_disp.py', 0x1
               ('test/grain/test_g9g.py', 0x1f0001), ('test/video/emu_video.py', 0x16e360),   # bitrate value 1,500,000
               ('host/sim.c', 0x1fffff)}
 SHIFT_RANGES = [(0x1071b0, 0x7dd2dc), (0x1d78544, 0x1dad000)]
+REVIEWED_NOADDR = ('NONADDR list', 'nova_own', 'mmio', 'can.c colour table')   # why values accepted for a shifting noaddr
 FW_RANGES = [(0x20000, 0x7dd2dc), (0x920000, 0x1520000), (0x1c00000, 0x8000000)]   # where a literal may be a fw address
 
 def strip(text, lang):
@@ -218,12 +219,17 @@ def collect(mod):
         if os.path.exists(p): files.append((p, fn))
     # version-independent by design (both firmware versions in one file, or tests of version-independent constants):
     # never extracted / rewritten
-    SKIP = ('src/fwid.h', 'src/fwdisp.c', 'fwdisp.ld', 'src/unhook.h', 'src/unhook_tab.inc', 'test/host/host_unhook.c')
+    SKIP = ('src/fwid.h', 'src/fwdisp.c', 'fwdisp.ld', 'src/unhook.h', 'src/unhook_tab.inc', 'test/host/host_unhook.c',
+            'test/host/test_port13_fixes.py')
     files = [(p, rel) for p, rel in files if rel not in SKIP and not rel.startswith('test/fw/')]
     rows = []; texts = {}
     for p, rel in files:
         rs, t = scan_file(p, rel); rows += rs; texts[rel] = t
-    return classify(rows), texts, files
+    rows = classify(rows)
+    for r in rows:
+        if r['kind'] == 'noaddr' and shifting(r['value']) and r.get('why') not in REVIEWED_NOADDR:
+            r['kind'] = 'UNDECIDED'
+    return rows, texts, files
 
 def main():
     if len(sys.argv) < 2: print(__doc__); return
@@ -235,7 +241,7 @@ def main():
     encpos = {(e['file'], e['start']) for e in enc}
     for r in rows:
         if (r['file'], r['start']) in encpos and r['kind'] != 'addr:patch': r['kind'] = 'enc'
-        if r['kind'] == 'noaddr' and shifting(r['value']) and r.get('why') not in ('NONADDR list', 'nova_own', 'mmio', 'can.c colour table'):
+        if r['kind'] == 'noaddr' and shifting(r['value']) and r.get('why') not in REVIEWED_NOADDR:
             r['kind'] = 'UNDECIDED'
     lines = ['file\tline\tcol\ttext\tvalue\tregion\tkind\tsite\tcontext']
     for r in rows:

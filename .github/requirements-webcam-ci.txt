@@ -5,3 +5,5 @@ numpy==2.5.5 \
 Pillow==13.0.0 \
     --hash=sha256:42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca \
     --hash=sha256:23edf4ec4b6f4f240e8df6e4985e9ee2ced86474632433e55fb1e2548744bf40
+simplejpeg==1.10.1 \
+    --hash=sha256:dd331dbccdff7da695eae8485c3dc370555250bfac3c801c9b68a404689924fc

@@ -51,6 +51,8 @@ def plan_files(t: Targets, prof: dict, purpose: str) -> tuple[list, list]:
     writes = []
     if purpose.startswith("flash:") or purpose == "restore":
         name = prof["restore_package"] if purpose == "restore" else purpose.split(":", 1)[1]
+        if name not in prof["packages"]:
+            raise InstallerError(f"unknown firmware package {name!r} in card purpose {purpose!r}", EXIT_START)
         p = prof["packages"][name]
         writes.append((prof["card_name"], f"package '{name}'", package_path(prof, name), p["sha256"], name))
         if purpose != "restore" and p["result_state"] == "installed":
@@ -59,6 +61,8 @@ def plan_files(t: Targets, prof: dict, purpose: str) -> tuple[list, list]:
     elif purpose == "loader-test":      # repair: only the test file the camera's SD loader runs at power-on
         writes.append((LOADER_FILE, "test payload (loader/payload_a.bin)", test_payload(prof),
                        prof["test_payload"]["sha256"], None))
+    elif purpose == "cleanup":          # only park leftover firmware/loader files; nothing is written
+        pass
     elif purpose != "final":
         raise InstallerError(f"unknown card purpose {purpose!r}")
     return writes, None
@@ -122,7 +126,8 @@ def unmounted_removables(lsblk_json: str) -> list[str]:
         if not isinstance(node, dict):
             return
         rm = node.get("rm")
-        removable = removable or rm is True or str(rm) == "1"
+        tran = str(node.get("tran") or "").strip().lower()
+        removable = removable or rm is True or str(rm) == "1" or tran in ("usb", "mmc", "sd")
         mounts = node.get("mountpoints")
         if not isinstance(mounts, list):
             mounts = []
@@ -152,7 +157,7 @@ def mount_removables(run=None, which=None) -> list[str]:
     if not which("lsblk") or not which("udisksctl"):
         return []
     try:
-        out = run(["lsblk", "-J", "-p", "-o", "NAME,PATH,RM,FSTYPE,MOUNTPOINT,TYPE"], capture_output=True, text=True,
+        out = run(["lsblk", "-J", "-p", "-o", "NAME,PATH,RM,TRAN,FSTYPE,MOUNTPOINT,TYPE"], capture_output=True, text=True,
                   timeout=15)
     except (OSError, subprocess.SubprocessError):
         return []
@@ -576,6 +581,11 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
             try:
                 import plistlib
                 pl = plistlib.loads(info.encode("utf-8"))
+                if isinstance(pl, dict) and pl.get("Internal") is True \
+                        and not (pl.get("RemovableMedia") is True or pl.get("Ejectable") is True):
+                    ui.warn("the card volume is an internal volume and is not marked removable or ejectable; "
+                            "it was not unmounted or ejected.")
+                    return "synced"
                 ident = pl.get("DeviceIdentifier") if isinstance(pl, dict) else None
                 if isinstance(ident, str) and ident:
                     dev = ident if ident.startswith("/dev/") else "/dev/" + ident
@@ -683,7 +693,7 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
     hold_expected: list = []
     for f in root_files(card):
         up = f.name.upper()
-        if purpose == "final":
+        if purpose in ("final", "cleanup"):
             if up in package_names or up.endswith(".NOVATMP"):
                 holds.append(f)      # the model's card file, another body's, or a stale temp file
             elif up == LOADER_FILE and sha_file(f) == tp_sha:
@@ -693,9 +703,9 @@ def prepare(t: Targets, prof: dict, card: Path, purpose: str, ui, dry_run: bool 
                 holds.append(f)
         else:
             holds.append(f)     # the owner flashed with nothing else in the card root
-    # Final cleanup also parks interrupted-write leftovers in subfolders (for example LUTS/*.novatmp).
+    # Final/cleanup also parks interrupted-write leftovers in subfolders (for example LUTS/*.novatmp).
     extra_holds: list[Path] = []
-    if purpose == "final":
+    if purpose in ("final", "cleanup"):
         for dirpath, dirs, files in os.walk(card):
             d = Path(dirpath)
             if d == card:
@@ -857,6 +867,9 @@ def check_card(t: Targets, prof: dict, card: Path, purpose: str, ui, nova_zip: O
         for prob in _nova_status_problems(card, nc):
             if prob not in bad:
                 bad.append(prob)
+    for prob in verify_card_files(card, []):
+        if prob not in bad:
+            bad.append(prob)
     others = [f.name for f in root_files(card) if f.name.upper() not in {w[0].upper() for w in writes}]
     if others and purpose != "final":
         ui.warn("other files in the card root: " + ", ".join(others) + " (the owner flashed with none)")

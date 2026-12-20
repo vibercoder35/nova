@@ -425,10 +425,16 @@ class TestUsbClose(unittest.TestCase):
     def make_source(self, alive):
         class FakeThread:
             def __init__(self, alive):
-                self.alive, self.joins = alive, []
+                self.alive, self.joins, self.release = alive, [], threading.Event()
+                if not alive:
+                    self.release.set()
 
             def join(self, timeout=None):
                 self.joins.append(timeout)
+                if timeout is None:
+                    self.release.wait(5.0)
+                    if self.release.is_set():
+                        self.alive = False
 
             def is_alive(self):
                 return self.alive
@@ -458,17 +464,21 @@ class TestUsbClose(unittest.TestCase):
         src.started, src.stop_on_exit = False, False
         return src
 
-    def test_close_leaves_usb_untouched_when_reader_does_not_stop(self):
+    def test_close_defers_usb_cleanup_until_reader_stops(self):
         src = self.make_source(alive=True)
         src.close()
-        self.assertEqual(src.th.joins, [6])
+        self.assertEqual(src.th.joins[0], 6)
+        self.assertEqual(src.th.joins.count(6), 1)
+        self.assertTrue(src.close_pending)
         self.assertFalse(src.u.closed)
         self.assertEqual(src.ring.hdr_calls, 0)
         self.assertEqual(src.ring.commands, [])
         self.assertTrue(src.ring.stop.is_set())
-        src.th.alive = False
-        src.close()
-        self.assertTrue(src.u.closed)
+        src.close()                                   # a second close while pending does not touch USB
+        self.assertFalse(src.u.closed)
+        src.th.release.set()                          # the watcher's join(None) now finishes
+        self.assertTrue(wait_for(lambda: src.u.closed))
+        self.assertFalse(src.close_pending)
         self.assertEqual(src.ring.hdr_calls, 1)
 
     def test_close_finishes_when_reader_already_exited(self):
@@ -634,7 +644,7 @@ class TestEngineShutdown(unittest.TestCase):
         instances: list = []
 
         def __init__(self, res, test=False, events=None, hud=True, **kw):
-            self.url, self.events = None, events
+            self.url, self.events, self.kw = None, events, kw
             self.stop_evt = threading.Event()
             self.stop_calls, self._alive = [], True
             self.results = list(TestEngineShutdown.FakeEngine.stop_results)
@@ -675,8 +685,19 @@ class TestEngineShutdown(unittest.TestCase):
     def test_done_waits_for_the_worker_to_stop(self):
         code, msgs, eng = self.run_engine([True])
         self.assertEqual(code, 0)
+        self.assertIs(eng.kw.get("want_virtual"), True)
         self.assertEqual(eng.stop_calls, [6.0])
         self.assertEqual(msgs[-1]["t"], "done")
+
+    def test_start_passes_virtual_option_to_engine(self):
+        self.FakeEngine.stop_results = []
+        self.FakeEngine.instances = []
+        out = io.StringIO()
+        cmds = io.StringIO('{"t":"start","res":"320x240","test":true,"virtual":false}\n{"t":"quit"}\n')
+        with mock.patch.object(core, "Engine", self.FakeEngine):
+            code = web_engine.run(argv_in=cmds, out=out)
+        self.assertEqual(code, 0)
+        self.assertIs(self.FakeEngine.instances[0].kw.get("want_virtual"), False)
 
     def test_a_slow_stop_waits_again_before_done(self):
         code, msgs, eng = self.run_engine([False, True])
@@ -960,6 +981,7 @@ class TestCapwinScanStop(unittest.TestCase):
         class FakeSrc:
             def __init__(self, args):
                 seen["stop"] = args.stop_on_exit
+                seen["reader"] = args.reader_thread
                 self.ring = types.SimpleNamespace(hdr=lambda: types.SimpleNamespace(state=0, last_err=0))
 
             def close(self):
@@ -968,6 +990,7 @@ class TestCapwinScanStop(unittest.TestCase):
             with self.assertRaises(gx80cam.UsbError):
                 gx80cam.capwin_scan(types.SimpleNamespace(stop_on_exit=False))
         self.assertTrue(seen.get("stop"))
+        self.assertIs(seen.get("reader"), False)
         self.assertTrue(seen.get("closed"))
 
     def test_stop_stream_without_header_is_clean_error(self):
@@ -1482,6 +1505,37 @@ class TestEngineOutputCleanup(unittest.TestCase):
             self.assertEqual(out.closes, 1)
         finally:
             out.release.set()
+
+    def test_pending_usb_cleanup_keeps_engine_running_until_source_closes(self):
+        class PendingSrc:
+            def __init__(self):
+                self.close_pending, self.n = False, 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                time.sleep(0.01)
+                self.n += 1
+                return frame(self.n)
+
+            def close(self):
+                self.close_pending = True
+
+        src, ev = PendingSrc(), queue.Queue()
+        eng = core.Engine('320x240', test=True, plan=core.OutputPlan(None, http=False), events=ev,
+                          opener=lambda args: src)
+        eng.start()
+        self.assertTrue(wait_for(lambda: eng.frames >= 2))
+        self.assertFalse(eng.stop(2.0))
+        events = drain(ev)
+        self.assertTrue(any(k == 'warn' and 'USB reader' in p for k, p in events))
+        self.assertEqual(events[-1][0], 'stopped')
+        self.assertTrue(eng.running)
+        with self.assertRaises(RuntimeError):
+            eng.start()
+        src.close_pending = False
+        self.assertTrue(wait_for(lambda: not eng.running))
 
 
 class TestUsbLeftoverStop(unittest.TestCase):

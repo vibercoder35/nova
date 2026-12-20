@@ -842,7 +842,7 @@ class TestUninstall(FlowBase):
         flow, ui = self.flow_for(cam, lambda p: self.answers(cam, order)(p))
         code = flow.uninstall()
         self.assertEqual(code, EXIT_OK, ui.out.getvalue()[-1200:])
-        self.assertEqual(self.prep, ["restore"], "exactly one card step, the restore package")
+        self.assertEqual(self.prep, ["restore", "cleanup"], "restore package, then move it to GX80HOLD")
         self.assertIn("back to Panasonic firmware", flow.result_line)
         self.assertEqual(cam.f.blocks["key"], cam.prof["blocks"]["key"]["official"], "official key back in flash")
 
@@ -861,7 +861,7 @@ class TestUninstall(FlowBase):
                     mock.patch.object(flow, "build_missing", lambda prof, name: None):
                 code = flow.uninstall()
             self.assertEqual(code, EXIT_OK, (fw, model, ui.out.getvalue()[-1800:]))
-            self.assertEqual(seen, [("restore", want)], (fw, model))
+            self.assertEqual(seen, [("restore", want), ("cleanup", want)], (fw, model))
 
     def test_removing_on_a_stock_camera_is_a_no_op(self):
         cam = FakeCamera(T, "stock")

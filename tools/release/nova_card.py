@@ -53,7 +53,7 @@ REMOVED_DIR = "NOVA-removed"
 LUTS_DIR = "LUTS"
 # Names NOVA uses on the card root (besides what a manifest lists).
 KNOWN_NOVA_FILES = [PAYLOAD, "NOVA12.BIN", "NOVA13.BIN", "NOVALUTS.BIN", "THEME2UI.BIN", "THEMEDCW.BIN", "NOVALANG.BIN", SETTINGS,
-                    MANIFEST_NAME]
+                    MANIFEST_NAME, README_NAME]
 # Files that NOVA or its camera modes create on the card. A release must never contain them.
 NOVA_CREATED_RE = re.compile(r"^(NOVA\.CFG|NOVA\.RUN|NOVA\.NEW|NOVACS\d\d\.BIN|NOVA\d{4}\.BMP|"
                              r"LOOK\d\d\.GXL|LUT\d\d\.GX3|UCAMSTAL\.TXT)\Z", re.IGNORECASE)

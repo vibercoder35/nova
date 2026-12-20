@@ -30,7 +30,7 @@
      "~/Downloads/GX80_V12.bin"
     ],
     "download": "DMC-GX80 firmware Ver.1.2 (GX80_V12.exe for Windows; run it to unpack GX80_V12.bin). For the DMC-GX85 or DMC-GX7 Mark II, download Ver.1.2 for that model; the .bin inside is GX85_V12.bin or GX7M2V12.bin",
-    "download_site": "http://panasonic.jp/support/global/cs/dsc/"
+    "download_site": "https://av.jpn.support.panasonic.com/support/global/cs/dsc/"
    },
    "identity": {
     "area": "0x20",
@@ -352,7 +352,7 @@
      "~/Downloads/GX80_V13.bin"
     ],
     "download": "DMC-GX80 firmware Ver.1.3 (GX80_V13.zip, which contains GX80_V13.bin). For the DMC-GX85 use GX85_V13.zip; for the DMC-GX7 Mark II use GX7M2V13.zip",
-    "download_site": "http://panasonic.jp/support/global/cs/dsc/",
+    "download_site": "https://av.jpn.support.panasonic.com/support/global/cs/dsc/",
     "zip_sha256": "2afeb750df5609dc72c6e697f6bdc16bf67e3665b4a4d9edd23dbcb694cdd21e"
    },
    "identity": {

@@ -139,6 +139,16 @@ internal static class Program
         Check(escaped.Count == 2 && escaped[0] == "/tmp/it's/python", "escaped single quote stays in the argument");
         var winPath = EngineClient.SplitCommandLine(@"C:\Python312\python.exe -W ignore");
         Check(winPath.Count == 3 && winPath[0] == @"C:\Python312\python.exe", "unquoted Windows path keeps its backslashes");
+        var unc = EngineClient.SplitCommandLine("\"\\\\server\\share\\python.exe\" -W ignore");
+        Check(unc.Count == 3 && unc[0] == @"\\server\share\python.exe", "double-quoted UNC path keeps both leading backslashes");
+        var trailing = EngineClient.SplitCommandLine("\"C:\\Program Files\\Python\\\" -W");
+        Check(trailing.Count == 2 && trailing[0] == @"C:\Program Files\Python\",
+              "double-quoted path with a trailing backslash stays one argument");
+        var innerQuote = EngineClient.SplitCommandLine("\"a\\\"b\" x");
+        Check(innerQuote.Count == 2 && innerQuote[0] == "a\"b", "escaped double quote inside a quoted argument");
+        var oddRun = EngineClient.SplitCommandLine("\"a\\\\\\\"b\" x");
+        Check(oddRun.Count == 2 && oddRun[0] == "a\\\"b",
+              "odd backslash run before an inner quote keeps half the backslashes and the quote");
 
         // A failing file picker must report the error and return no answer.
         var reported = "";

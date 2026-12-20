@@ -411,8 +411,10 @@ def check_engine(key: str, eng: Path) -> None:
         raise SystemExit(f"engine for {key} is missing its bundled Python interpreter ({py.relative_to(eng)})")
     if key == "linux-x64":          # the only target this machine can run
         env = {"PATH": "/usr/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+        mods = sorted(p.stem for p in (eng / "gx80inst").glob("*.py") if p.stem not in ("__init__", "__main__"))
+        imports = ", ".join(f"gx80inst.{m}" for m in mods)
         r = subprocess.run([str(py), "-W", "ignore", "-c",
-                            "from gx80inst import card, flow, package, camera, engine; card._nova_card(); print('imports ok')"],
+                            f"import {imports}; import gx80inst.card; gx80inst.card._nova_card(); print('imports ok')"],
                            cwd=str(eng), capture_output=True, text=True, env=env)
         if r.returncode != 0 or "imports ok" not in r.stdout:
             raise SystemExit(f"the engine for {key} fails its import check:\n{r.stderr[-600:]}")

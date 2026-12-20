@@ -95,6 +95,7 @@ jobs:
           python test/host/test_firmware_fixes.py
           python test/host/test_core_fixes.py
           python test/host/test_hook_fixes.py
+          python test/host/test_port13_fixes.py
 
   apps:
     name: App tests
