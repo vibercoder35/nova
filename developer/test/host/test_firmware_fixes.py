@@ -308,7 +308,7 @@ def test_source_checks(tmp):
     boot_fn = feat[feat.find("void feat_boot_apply"):feat.find("void feat_init")]
     ok('#include "bounded.h"' in feat and 'join_boot_note(boot_note, (int)sizeof boot_note' in boot_fn and 's_cat(p' not in boot_fn,
        "feat.c boot_note uses the bounded join helper")
-    ok('gxl_sat_ok(sat)' in feat and 'lut_group_safe(rec[20], N_LUT_GROUPS)' in feat and 'if (v < 0) v = 0;' in feat,
+    ok('gxl_sat_ok(sat)' in feat and 'lut_group_safe(lut_rec[20], N_LUT_GROUPS)' in feat and 'if (v < 0) v = 0;' in feat,
        "feat.c validates LOOKnn.GXL saturation and LUT group")
     # scratch buffer ownership between the UI restore job and NOVA-task users
     ok('int g9cs_scratch_busy(void)' in g9 and 'return restore_busy;' in g9, "g9_camset.c exports scratch ownership")
