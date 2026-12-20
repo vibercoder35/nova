@@ -89,7 +89,7 @@ def _find_start_cb():
     e = bytearray(0x80); nb = name.encode(); e[:len(nb)] = nb; e[0x58] = attr
     mu.mem_write(FINDBUF, bytes(e))
     mu.reg_write(UC_ARM_REG_R0, FINDBUF); mu.reg_write(UC_ARM_REG_R1, FIND['user'])
-    mu.reg_write(UC_ARM_REG_LR, FINDRET | 1); mu.reg_write(UC_ARM_REG_PC, FIND['cb'] & ~1)
+    mu.reg_write(UC_ARM_REG_LR, FINDRET | 1); mu.reg_write(UC_ARM_REG_PC, (FIND['cb'] & ~1) | 1)   # keep the Thumb bit: Unicorn 2.1 clears T on an even PC write
 def _find_ret():
     FIND['ret'] = R(UC_ARM_REG_R0); FIND['idx'] += 1
     if FIND['ret'] != 0 and FIND['idx'] < len(FIND['entries']): return _find_start_cb()
