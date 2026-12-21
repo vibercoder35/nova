@@ -7,7 +7,7 @@ All low-level camera access goes through the project's existing scripts in the r
 import sys as _sys
 
 _sys.dont_write_bytecode = True   # never leave .pyc files next to the project scripts
-__version__ = "1.0.0"
+__version__ = "1.0.1-rc.1"
 
 EXIT_OK = 0
 EXIT_VERIFY = 1      # a hash, read-back or camera-state check failed
