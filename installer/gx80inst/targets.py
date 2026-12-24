@@ -377,13 +377,20 @@ def classify_state(profile: dict, facts: CameraFacts) -> str:
 
 
 def check_loader_status(profile: dict, facts: CameraFacts) -> Optional[bool]:
-    """True if the loader ran the project's test payload exactly as after the owner's third flash."""
+    """True if the loader ran the project's test payload exactly as after the owner's third flash, or if it has
+    already booted a real NOVA GXLD payload (standalone or dispatcher) and returned its task ID."""
     if facts.loader_status is None:
         return None
     e = profile["test_payload"]["expect"]
     open_rc, nread, ret, tries, cell = facts.loader_status
-    return (open_rc == e["open_rc"] and nread == e["bytes_read"] and ret == h(e["ret"])
-            and tries >= e["min_tries"] and cell == h(e["cell"]))
+    if open_rc != e["open_rc"] or tries < e["min_tries"]:
+        return False
+    if nread == e["bytes_read"] and ret == h(e["ret"]) and cell == h(e["cell"]):
+        return True
+    if (nread > e["bytes_read"] and 0 < ret <= 219
+            and isinstance(facts.payload_head, (bytes, bytearray)) and facts.payload_head[:4] == b"GXLD"):
+        return True
+    return False
 
 
 UNKNOWN_VERSION = ("This camera has firmware version word 0x{v:04x}, which the installer does not know. "

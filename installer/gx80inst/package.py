@@ -223,9 +223,9 @@ def find_official(prof: dict, explicit: Optional[str] = None) -> Path:
     zip_sha = o.get("zip_sha256")
     errors: list[InstallerError] = []
     for p in cands:
-        if not p.is_file():
-            continue
         try:
+            if not p.is_file():
+                continue
             if p.suffix.lower() == ".zip":
                 # The outer hash is known for Panasonic's canonical archive; other bodies ship the same image
                 # under their own archive name, so their inner file is checked by content hash instead.

@@ -307,7 +307,7 @@ class TestEngineWarning(unittest.TestCase):
         flow = flowmod.Flow(T, ui, object(), object())
         with mock.patch("gx80inst.package.find_official", side_effect=fake_find):
             got = flow._official_file(P13)
-        self.assertEqual(got, "/good/GX80_V13.bin")
+        self.assertEqual(got, str(Path("/good/GX80_V13.bin")))
         messages = [json.loads(line) for line in wire.lines]
         rejection = [m for m in messages if m.get("t") == "say" and "not Panasonic's official" in m.get("text", "")]
         self.assertEqual(len(rejection), 1)

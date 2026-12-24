@@ -61,8 +61,10 @@ class TestCardSafetyFixes(unittest.TestCase):
 
     def test_fuseblk_and_fuse_volumes_are_never_offered(self):
         a, b = make_card(self.work, "A"), make_card(self.work, "B")
-        mounts = (f"/dev/sda1 {a} fuseblk rw 0 0\n"
-                  f"/dev/sdb1 {b} fuse.sshfs rw 0 0\n")
+        a_esc = str(a).replace(" ", "\\040")
+        b_esc = str(b).replace(" ", "\\040")
+        mounts = (f"/dev/sda1 {a_esc} fuseblk rw 0 0\n"
+                  f"/dev/sdb1 {b_esc} fuse.sshfs rw 0 0\n")
         got = cardmod.candidate_cards(lambda: [a, b], system="Linux", mounts_text=mounts)
         self.assertEqual(got, [])
 
@@ -78,7 +80,8 @@ class TestCardSafetyFixes(unittest.TestCase):
 
     def test_linux_volume_removable_parses_lsblk_output(self):
         card = fresh("audit3_removable")
-        mounts = f"/dev/sda1 {card} vfat rw 0 0\n"
+        card_esc = str(card).replace(" ", "\\040")
+        mounts = f"/dev/sda1 {card_esc} vfat rw 0 0\n"
 
         class R:
             def __init__(self, out):
@@ -104,7 +107,8 @@ class TestCardSafetyFixes(unittest.TestCase):
 
     def test_lowercase_dcim_photos_are_counted(self):
         card = make_card(self.work, "LOWER", dcim="dcim")
-        info = cardmod.describe_card(card, system="Linux", mounts_text=f"/dev/sda1 {card} exfat rw 0 0\n")
+        card_esc = str(card).replace(" ", "\\040")
+        info = cardmod.describe_card(card, system="Linux", mounts_text=f"/dev/sda1 {card_esc} exfat rw 0 0\n")
         self.assertEqual(info["photos"], 1)
 
     def test_final_parks_root_and_nested_novatmp_leftovers(self):

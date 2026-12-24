@@ -320,6 +320,10 @@ def selftest(t, ui, quiet: bool = False, demo: bool = False) -> int:
                 probs.append("USB permission for the camera is missing. Fix: run install-linux.sh and answer 'y' when "
                              "it offers the USB rule.")
         if sysname == "Windows":
+            import struct
+            if struct.calcsize("P") != 8:
+                probs.append("64-bit Python is required on Windows to load libusb safely "
+                             "(32-bit Python was detected).")
             notes.append("Windows: the camera's USB driver (WinUSB via Zadig) can only be checked with the camera "
                          "connected; see the guide.")
     for s in paths.SCRIPTS:

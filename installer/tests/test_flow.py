@@ -333,7 +333,9 @@ class TestLock(unittest.TestCase):
             with self.assertRaises(InstallerError) as cm:
                 Lock().acquire()
             self.assertIn("already running", str(cm.exception))
-        Lock().acquire()
+        l = Lock()
+        l.acquire()
+        l.release()
 
     def test_stale_lock_from_closed_window_taken_over(self):
         isolate_state()
@@ -820,6 +822,9 @@ class TestUninstall(FlowBase):
         def a(prompt):
             if "Remove NOVA and go back" in prompt or "ask whether to update" in prompt or "Try again" in prompt:
                 return "y"
+            if "Type UPDATE" in prompt:
+                order.append("UPDATE")
+                return "UPDATE"
             if "what you see" in prompt.lower():         # after the bar: report the camera restarted
                 cam.simulate_flash("stock"); order.append("flash"); return "ok"
             return ""

@@ -186,20 +186,47 @@ def _is_disk_filesystem(fs: Optional[str]) -> bool:
     return name in DISK_FILESYSTEMS or name.startswith("fuse")
 
 
+def _windows_drive_root(path) -> Optional[str]:
+    """Normalized 'X:\\' root ONLY when `path` is a Windows drive root (never a subfolder, relative, or UNC path)."""
+    s = str(path).strip().rstrip("\\/")
+    if len(s) == 2 and s[0].isascii() and s[0].isalpha() and s[1] == ":":
+        return s[0].upper() + ":\\"
+    return None
+
+
+def _windows_volume_info(path) -> tuple[Optional[str], Optional[str]]:
+    """Return (volume_label, filesystem_lower) for a Windows drive root, or (None, None)."""
+    import platform
+    root = _windows_drive_root(path)
+    if root is None or platform.system() != "Windows":
+        return None, None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetVolumeInformationW.argtypes = (
+            wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+        )
+        k32.GetVolumeInformationW.restype = wintypes.BOOL
+        name = ctypes.create_unicode_buffer(64)
+        fs = ctypes.create_unicode_buffer(64)
+        ok = k32.GetVolumeInformationW(root, name, 64, None, None, None, fs, 64)
+        if not ok:
+            return None, None
+        return (name.value.strip() or None), (fs.value.strip().lower() or None)
+    except (AttributeError, OSError):
+        return None, None
+
+
 def filesystem_of(path, system: Optional[str] = None, mounts_text: Optional[str] = None) -> Optional[str]:
     """Best effort name of the file system the folder is the root of (lower case), or None when unknown."""
     import platform
     system = system or platform.system()
     p = str(path)
     if system == "Windows":
-        try:
-            import ctypes
-            name = ctypes.create_unicode_buffer(64)
-            fs = ctypes.create_unicode_buffer(64)
-            ok = ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(p), name, 64, None, None, None, fs, 64)
-            return fs.value.lower() if ok else None
-        except (AttributeError, OSError):
-            return None
+        return _windows_volume_info(p)[1]
     if system == "Linux":
         try:
             text = mounts_text if mounts_text is not None else Path("/proc/mounts").read_text()
@@ -245,8 +272,16 @@ def filesystem_of(path, system: Optional[str] = None, mounts_text: Optional[str]
 def describe_card(path, system: Optional[str] = None, mounts_text: Optional[str] = None,
                   photo_limit: int = 9999) -> dict:
     """What the user sees to recognise the card: name, size, free space, number of photos, where it is mounted."""
+    import platform
+    sysname = system or platform.system()
     p = Path(str(path))
-    info = {"path": str(p), "name": p.name or str(p), "fs": filesystem_of(p, system, mounts_text),
+    if sysname == "Windows":
+        vol_label, fs = _windows_volume_info(p)
+        display_name = vol_label or p.name or str(p)
+    else:
+        fs = filesystem_of(p, sysname, mounts_text)
+        display_name = p.name or str(p)
+    info = {"path": str(p), "name": display_name, "fs": fs,
             "total": None, "free": None, "photos": 0}
     try:
         u = shutil.disk_usage(p)
@@ -325,11 +360,75 @@ def linux_volume_removable(path, mounts_text: Optional[str] = None) -> Optional[
     return _removable_lsblk(0, r.stdout)
 
 
+def windows_volume_removable(path, mounts_text: Optional[str] = None) -> Optional[bool]:
+    """Windows: True/False when the drive root's removable/USB/SD/MMC state is known, None when unknown or not a
+    drive root."""
+    import platform
+    import struct
+    root = _windows_drive_root(path)
+    if root is None or platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetDriveTypeW.argtypes = (wintypes.LPCWSTR,)
+        k32.GetDriveTypeW.restype = wintypes.UINT
+        k32.CreateFileW.argtypes = (
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        )
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.DeviceIoControl.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+        )
+        k32.DeviceIoControl.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.CloseHandle.restype = wintypes.BOOL
+        dtype = k32.GetDriveTypeW(root)
+        if dtype == 2:                                      # DRIVE_REMOVABLE
+            return True
+        if dtype in (4, 5, 6):                              # REMOTE, CDROM, RAMDISK
+            return False
+        if dtype == 3:                                      # DRIVE_FIXED: allow USB / SD / MMC readers
+            invalid = ctypes.c_void_p(-1).value
+            hdev = k32.CreateFileW("\\\\.\\" + root[:2], 0, 3, None, 3, 0, None)
+            if hdev is None or hdev == invalid:
+                return False
+            try:
+                inp = struct.pack("<II4s", 0, 0, b"\0\0\0\0")
+                out = ctypes.create_string_buffer(256)
+                ret = wintypes.DWORD(0)
+                ok = k32.DeviceIoControl(hdev, 0x002D1400, inp, len(inp), out, len(out), ctypes.byref(ret), None)
+                if not ok or ret.value < 32:
+                    return False
+                removable_media = bool(out.raw[10])
+                bus_type = struct.unpack_from("<I", out.raw, 28)[0]
+                return removable_media or bus_type in (7, 12, 13)   # BusTypeUsb, BusTypeSd, BusTypeMmc
+            finally:
+                k32.CloseHandle(hdev)
+        return None
+    except (AttributeError, OSError):
+        return None
+
+
+def volume_removable(path, mounts_text: Optional[str] = None, system: Optional[str] = None) -> Optional[bool]:
+    """Cross-platform removable-volume check: Linux (lsblk) and Windows (GetDriveTypeW / DeviceIoControl)."""
+    import platform
+    sysname = system or platform.system()
+    if sysname == "Linux":
+        return linux_volume_removable(path, mounts_text)
+    if sysname == "Windows":
+        return windows_volume_removable(path, mounts_text)
+    return None
+
+
 def candidate_cards(finder=None, system: Optional[str] = None, mounts_text: Optional[str] = None,
                     removable_check=None) -> list[dict]:
     """The volumes to offer: every folder the finder returns (it has a DCIM folder), described, minus those on an
-    ordinary disk's file system. Never offers the system disk. On Linux the picker can also refuse a volume that
-    lsblk positively identifies as fixed (removable_check)."""
+    ordinary disk's file system. Never offers the system disk. On Linux and Windows the picker can also refuse a
+    volume that the OS positively identifies as fixed (removable_check)."""
     import platform
     system = system or platform.system()
     out = []
@@ -337,7 +436,7 @@ def candidate_cards(finder=None, system: Optional[str] = None, mounts_text: Opti
         info = describe_card(c, system, mounts_text)
         if _is_disk_filesystem(info["fs"]):
             continue
-        if (system == "Linux" and removable_check is not None
+        if (system in ("Linux", "Windows") and removable_check is not None
                 and removable_check(c, mounts_text) is False):
             continue
         out.append(info)
@@ -615,15 +714,32 @@ def settle_card(card, expected, ui, nova: bool = False, run=None, which=None, sy
         return "ejected" if out(["diskutil", "eject", dev])[0] == 0 else "synced"
     if system == "Windows":
         import time
-        drive = (str(card)[:2] if len(str(card)) >= 2 and str(card)[1] == ":" else "")
-        if drive:
-            out(["powershell", "-NoProfile", "-Command",
-                 f"(New-Object -comObject Shell.Application).Namespace(17).ParseName('{drive}').InvokeVerb('Eject')"],
-                timeout=30)
-            for _ in range(10):
-                if not os.path.isdir(drive + "\\"):
-                    break
-                time.sleep(0.5)
+        root = _windows_drive_root(card)
+        if root is None:
+            ui.warn("the card path is not a drive root; it was not ejected.")
+            return "synced"
+        fs = filesystem_of(root, "Windows")
+        if fs is not None and fs not in ("fat", "fat32", "exfat"):
+            ui.warn("the card volume is not FAT/exFAT; it was not ejected.")
+            return "synced"
+        if windows_volume_removable(root) is False:
+            ui.warn("the card volume is not marked as removable; it was not ejected.")
+            return "synced"
+        drive = root[:2]
+        letter = root[0]
+        ps_cmd = (f"try {{ Write-VolumeCache -DriveLetter '{letter}' -ErrorAction Stop }} catch {{}}; "
+                  f"$v = (New-Object -comObject Shell.Application).Namespace(17).ParseName('{drive}'); "
+                  "if ($v) { $v.InvokeVerb('Eject') }")
+        out(["powershell", "-NoProfile", "-Command", ps_cmd], timeout=30)
+        for _ in range(10):
+            if not os.path.isdir(root):
+                break
+            time.sleep(0.5)
+        if os.path.isdir(root):
+            ui.warn("Windows could not eject the card automatically (close any Explorer window open on it, "
+                    "then use Safely Remove Hardware / Eject before removing it).")
+        else:
+            ui.say("  Windows ejected the card (note: Windows cannot re-read an ejected card to double-check it).")
         return "synced"                       # not re-read after eject: never claim it was checked again
 
 

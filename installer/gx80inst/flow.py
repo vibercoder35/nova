@@ -208,6 +208,12 @@ class Flow:
                            ("Region", d.area_name), ("Battery", "full" if d.battery_ok else "not full")])
         return d
 
+    @staticmethod
+    def _same_camera_target(d: Decision, prof: dict) -> bool:
+        """True only when the reconnected camera still has the same firmware profile and model card name."""
+        return (d.profile is not None and d.profile["id"] == prof["id"]
+                and d.profile["card_name"] == prof["card_name"])
+
     def _connect_and_check(self, first: bool = False, screen: Optional[dict] = None) -> Decision:
         if self._modern() and screen:
             self.ui.screen(**screen)
@@ -449,8 +455,11 @@ class Flow:
                      "Take the battery out, wait 10 seconds, and put it back. It must be fully charged.",
                      "Switch the camera on (mode dial on P) and plug the USB cable in."],
             button="The camera is ready"))
-        if not d.supported or d.state not in ("installed", "keyed"):
-            self.ui.say(f"STOP: the camera is not in the expected state ({STATE_TEXT.get(d.state, d.state)}).")
+        if not d.supported or not self._same_camera_target(d, prof) or d.state not in ("installed", "keyed"):
+            if d.supported and not self._same_camera_target(d, prof):
+                self.ui.say("STOP: a different camera or firmware version is connected than at the start.")
+            else:
+                self.ui.say(f"STOP: the camera is not in the expected state ({STATE_TEXT.get(d.state, d.state)}).")
             return self._stop(EXIT_VERIFY, "the camera changed unexpectedly")
         if not d.battery_ok:
             self.ui.say("STOP: the battery is not full. The SD card was prepared, but the camera was not changed "
@@ -472,18 +481,44 @@ class Flow:
             return self._stop(EXIT_VERIFY, "the camera did not offer the update")
         if self._modern():
             r = self.ui.screen(
-                key="uninstall-confirm", icon="chip", style="warn", lock=True, headline="Put Panasonic's firmware back",
+                key="uninstall-confirm", icon="chip", style="danger", lock=False,
+                headline="Ready to remove NOVA",
                 text="The camera will now rewrite its firmware with Panasonic's. This takes a few minutes. If an "
                      "error appears or the bar stops early, the camera keeps its current firmware.",
-                actions=["On the camera, choose Yes and press MENU/SET.",
-                         "A progress bar fills up. It takes a few minutes.",
-                         "Wait until the camera restarts by itself."],
-                button="The camera restarted by itself", secondary="Something else happened",
+                button="Start the update", secondary="Cancel",
                 checkbox="I understand: until the camera has restarted by itself I will not switch it off, open the "
                          "battery or card door, or touch the cable.")
+            if r != "primary":
+                raise InstallerError("Stopped at your request. The SD card was prepared, but the camera was not "
+                                     "changed. Nothing was written to the camera.", EXIT_ABORTED)
+            r = self.ui.screen(
+                key="uninstall-update", icon="chip", style="warn", lock=True,
+                headline="Start the update on the camera",
+                text="Do not switch the camera off, open the battery or card door, or touch the cable until it has "
+                     "restarted by itself.",
+                actions=["Unplug the USB cable (this update does not need it).",
+                         "On the camera, choose Yes and press MENU/SET.",
+                         "A progress bar fills up. It takes a few minutes.",
+                         "Wait until the camera restarts by itself."],
+                button="The camera restarted by itself", secondary="Something else happened")
             seen = "" if r == "primary" else (self.ui.ask_text("What do you see on the camera?") or "something else")
         else:
-            self.ui.box(["Choose Yes on the camera. Do not touch anything until it has restarted by itself."])
+            self.ui.box(["REMOVE NOVA: PUT PANASONIC'S FIRMWARE BACK",
+                         "The camera rewrites its firmware once. This takes a few minutes.",
+                         "Until it has restarted by itself: do not switch it off, do not open the",
+                         "battery or card door, do not touch the cable."])
+            try:
+                self._confirm("UPDATE", "put Panasonic's firmware back",
+                              "if an error appears or the bar stops early, the camera keeps its current firmware: "
+                              "switch it off and on and run the installer again. If the camera does not start any "
+                              "more, do not keep trying; send the log file.")
+            except InstallerError as e:
+                if e.code != EXIT_ABORTED:
+                    raise
+                raise InstallerError("Stopped: the SD card was prepared, but the camera was not changed. Nothing "
+                                     "was written to the camera.", EXIT_ABORTED) from None
+            self.ui.say("Unplug the USB cable now (this update does not need it).")
+            self.ui.say("Now choose Yes on the camera and press MENU/SET.")
             seen = self.ui.ask_text("Type what you see when the bar is done, or OK:") if not self.dry_run else ""
         if seen and seen.strip().lower() not in ("ok", "done", "y", "yes"):
             return self._stop(EXIT_VERIFY, "the update did not finish normally")
@@ -498,9 +533,12 @@ class Flow:
             actions=["Plug the USB cable back in.",
                      "Do not press PLAYBACK."],
             button="The camera is on and connected"))
-        if not d.supported or d.state != "stock":
-            self.ui.say(f"STOP: after the update the camera is not back to Panasonic's firmware "
-                        f"({STATE_TEXT.get(d.state, d.state)}).")
+        if not d.supported or not self._same_camera_target(d, prof) or d.state != "stock":
+            if d.supported and not self._same_camera_target(d, prof):
+                self.ui.say("STOP: a different camera or firmware version is connected than at the start.")
+            else:
+                self.ui.say(f"STOP: after the update the camera is not back to Panasonic's firmware "
+                            f"({STATE_TEXT.get(d.state, d.state)}).")
             return self._stop(EXIT_VERIFY, "the camera is not stock after the update")
         self._step("clean up the card", phase=3)
         self.prepare_card(prof, "cleanup")
@@ -599,9 +637,12 @@ class Flow:
                 button="The camera is on and connected"))
         else:
             self.ui.say("The camera was checked at the start: the firmware is installed and the SD loader works.")
-        if not (d.supported and d.state == "installed" and d.loader_ok):
-            self.ui.say("STOP: after the cold start the camera is not as expected (see above). Keep the log; do "
-                        "not try to update the camera again.")
+        if not (d.supported and self._same_camera_target(d, prof) and d.state == "installed" and d.loader_ok):
+            if d.supported and not self._same_camera_target(d, prof):
+                self.ui.say("STOP: a different camera or firmware version is connected than at the start.")
+            else:
+                self.ui.say("STOP: after the cold start the camera is not as expected (see above). Keep the log; do "
+                            "not try to update the camera again.")
             return self._stop(EXIT_VERIFY, "the final check failed")
 
         self._step("clean up the card", phase=self._last_phase())
@@ -710,8 +751,25 @@ class Flow:
     @staticmethod
     def _discard_unusable_backup(out: Path) -> None:
         """Remove a sidecar, an odd-sized file, or a damaged full-size file before --resume runs. A valid partial
-        copy is kept so the slow word-by-word copy can continue where it stopped."""
+        copy with a matching partial sidecar is kept so the slow word-by-word copy can continue where it stopped."""
         meta = out.with_suffix(".bin.json")
+        if out.is_file() and meta.is_file():
+            try:
+                size = out.stat().st_size
+                if 0 < size < CALIBRATION_BYTES and size % 2 == 0:
+                    data = out.read_bytes()
+                    info = json.loads(meta.read_text(encoding="utf-8"))
+                    if (len(set(data)) >= 2
+                            and isinstance(info, dict)
+                            and info.get("partial") is True
+                            and info.get("area") == "0x20"
+                            and info.get("start_index") == "0x0000"
+                            and info.get("total_bytes") == CALIBRATION_BYTES
+                            and info.get("bytes") == size
+                            and info.get("sha256") == hashlib.sha256(data).hexdigest()):
+                        return
+            except (OSError, ValueError):
+                pass
         try:
             meta.unlink(missing_ok=True)
         except OSError:
@@ -852,7 +910,7 @@ class Flow:
             self._working("Looking for the card…")
             raw_cards = self.card_finder()
             cards = [Path(info["path"]) for info in cardmod.candidate_cards(
-                lambda: raw_cards, removable_check=cardmod.linux_volume_removable)]
+                lambda: raw_cards, removable_check=cardmod.volume_removable)]
             if raw_cards and not cards:
                 self.ui.warn("The volume(s) found have a DCIM folder, but they are on an ordinary or fixed disk, "
                              "not a removable camera card; they are not offered.")
@@ -892,7 +950,7 @@ class Flow:
         recognise it, so that a disk other than the camera's card can never be picked by mistake. None = nothing
         suitable to offer."""
         while True:
-            infos = cardmod.candidate_cards(lambda: cards, removable_check=cardmod.linux_volume_removable)
+            infos = cardmod.candidate_cards(lambda: cards, removable_check=cardmod.volume_removable)
             if not infos:
                 return None
             r = self.ui.select(key="card-pick", icon="card", headline="Which one is your camera's SD card?",
@@ -980,8 +1038,11 @@ class Flow:
                      "Take the battery out, wait 10 seconds, and put it back. It must be fully charged.",
                      "Switch the camera on (mode dial on P) and plug the USB cable in."],
             button="The camera is ready"))
-        if not d.supported or d.state != state:
-            self.ui.say(f"STOP: the camera is not in the expected state ({STATE_TEXT.get(d.state, d.state)}).")
+        if not d.supported or not self._same_camera_target(d, prof) or d.state != state:
+            if d.supported and not self._same_camera_target(d, prof):
+                self.ui.say("STOP: a different camera or firmware version is connected than at the start.")
+            else:
+                self.ui.say(f"STOP: the camera is not in the expected state ({STATE_TEXT.get(d.state, d.state)}).")
             return self._stop(EXIT_VERIFY, "the camera changed unexpectedly")
         if not d.battery_ok:
             self.ui.say("STOP: the battery is not full. The SD card was prepared, but the camera was not changed "
@@ -1086,7 +1147,9 @@ class Flow:
             actions=["Leave the USB cable plugged in." if need_key else "Plug the USB cable back in.",
                      "Do not press PLAYBACK: the camera would offer the update again (if it does, choose No)."],
             button="The camera is on and connected"))
-        if not d.supported or d.state != target:
+        if not d.supported or not self._same_camera_target(d, prof) or d.state != target:
+            if d.supported and not self._same_camera_target(d, prof):
+                self.ui.say("STOP: a different camera or firmware version is connected than at the start.")
             return self._stop(EXIT_VERIFY, "the camera is not as expected after the update")
         if target == "installed" and not d.loader_ok:
             self.ui.say("Note: the camera's SD loader test has not passed yet. The firmware is installed; the card "

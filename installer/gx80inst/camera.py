@@ -91,6 +91,9 @@ class RealCamera:
         if not usbshim.libusb_available():
             raise CameraSetupError("The USB library (libusb) was not found. The installer carries its own copy: "
                                    "download the installer again and keep its folder together.")
+        if os.name == "nt" and struct.calcsize("P") != 8:
+            raise CameraSetupError("64-bit Python is required on Windows to load libusb safely "
+                                   "(32-bit Python was detected).")
         self._import()
         vid, pid = self.t.usb
         buf = io.StringIO()

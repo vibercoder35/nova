@@ -368,7 +368,8 @@ class TestCardChoice(unittest.TestCase):
 
     def test_describe_counts_photos_and_names_the_volume(self):
         card = self.make_card("LUMIX", photos=3)
-        info = cardmod.describe_card(card, system="Linux", mounts_text=f"/dev/sda1 {card} exfat rw 0 0\n")
+        esc = str(card).replace(" ", "\\040")
+        info = cardmod.describe_card(card, system="Linux", mounts_text=f"/dev/sda1 {esc} exfat rw 0 0\n")
         self.assertEqual((info["name"], info["photos"], info["fs"]), ("LUMIX", 3, "exfat"))
         line = cardmod.card_label(info)
         for part in ("LUMIX", "3 photos", "exfat", str(card)):
@@ -378,7 +379,9 @@ class TestCardChoice(unittest.TestCase):
 
     def test_disks_with_ordinary_file_systems_are_never_offered(self):
         sd, disk = self.make_card("LUMIX"), self.make_card("DATA")
-        mounts = f"/dev/sda1 {sd} exfat rw 0 0\n/dev/nvme0n1p5 {disk} ntfs3 rw 0 0\n"
+        sd_esc = str(sd).replace(" ", "\\040")
+        disk_esc = str(disk).replace(" ", "\\040")
+        mounts = f"/dev/sda1 {sd_esc} exfat rw 0 0\n/dev/nvme0n1p5 {disk_esc} ntfs3 rw 0 0\n"
         got = cardmod.candidate_cards(lambda: [sd, disk], system="Linux", mounts_text=mounts)
         self.assertEqual([i["path"] for i in got], [str(sd)])
 
@@ -629,7 +632,9 @@ class TestSettleCard(unittest.TestCase):
         def run(cmd, **kw):
             calls.append(cmd)
             return self.R("", 0)
-        with mock.patch.object(cardmod.os.path, "isdir", return_value=False):
+        with mock.patch.object(cardmod, "filesystem_of", return_value="exfat"), \
+                mock.patch.object(cardmod, "windows_volume_removable", return_value=True), \
+                mock.patch.object(cardmod.os.path, "isdir", return_value=False):
             got = self.settle_sys(card, [("GX80LDR.BIN", "0" * 64)], run, "Windows")
         self.assertEqual(got, "synced")
         self.assertTrue(any(c[0] == "powershell" for c in calls))
