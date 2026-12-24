@@ -128,5 +128,60 @@ class TestChecksumMerge(unittest.TestCase):
             self.assertEqual(sums.read_text(), f"{'A' * 64}  GOOD.zip\n")
 
 
+class TestNovaVersionOverride(unittest.TestCase):
+    def test_main_passes_explicit_nova_version_and_keeps_installer_version(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            seen = []
+
+            def fake_package(key, ver, nova_ver=None):
+                seen.append((key, ver, nova_ver))
+                p = out / f"NOVA-Installer-{ver}-windows-x64.zip"
+                p.write_bytes(b"zip")
+                return p
+
+            engine_ver = bi.read_engine_version(bi.INSTALLER / "gx80inst" / "__init__.py")
+            with mock.patch.object(bi, "OUT", out), \
+                    mock.patch.object(bi, "package", side_effect=fake_package), \
+                    mock.patch.object(sys, "argv", ["build_installers.py", "--only", "win-x64",
+                                                    "--nova-version", "1.0.0"]):
+                self.assertEqual(bi.main(), 0)
+            self.assertEqual(seen, [("win-x64", engine_ver, "1.0.0")])
+
+    def test_main_rejects_invalid_nova_version(self):
+        from unittest import mock
+        with mock.patch.object(sys, "argv", ["build_installers.py", "--only", "win-x64", "--nova-version", "bad"]):
+            with self.assertRaises(SystemExit) as cm:
+                bi.main()
+        self.assertIn("not a semantic version", str(cm.exception))
+
+    def test_package_validates_bundled_nova_against_nova_ver(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            seen = []
+
+            def fake_build_engine(key, stage, ver=None):
+                seen.append((key, ver))
+                eng = stage / "engine"
+                eng.mkdir(parents=True, exist_ok=True)
+                (eng / "dummy").write_bytes(b"x")
+                return eng
+
+            def fake_publish(rid, out, ver=None):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "NOVA-Installer.exe").write_bytes(b"exe")
+
+            with mock.patch.object(bi, "WORK", tmp / "work"), \
+                    mock.patch.object(bi, "OUT", tmp / "out"), \
+                    mock.patch.object(bi, "dotnet_publish", side_effect=fake_publish), \
+                    mock.patch.object(bi, "build_engine", side_effect=fake_build_engine), \
+                    mock.patch.object(bi, "copy_docs", lambda d: d.mkdir(parents=True, exist_ok=True)):
+                dest = bi.package("win-x64", "1.0.1-rc.1", "1.0.0")
+            self.assertEqual(dest.name, "NOVA-Installer-1.0.1-rc.1-windows-x64.zip")
+            self.assertEqual(seen, [("win-x64", "1.0.0")])
+
+
 if __name__ == "__main__":
     unittest.main()

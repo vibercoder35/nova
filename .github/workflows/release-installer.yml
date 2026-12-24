@@ -1,0 +1,158 @@
+name: Release Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated targets: win-x64, linux-x64, osx-arm64, osx-x64"
+        required: true
+        default: "win-x64"
+        type: string
+      tag:
+        description: "GitHub release tag"
+        required: true
+        default: "v1.0.1-rc.1"
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: true
+        default: true
+        type: boolean
+      nova_release_repo:
+        description: "Repo hosting the NOVA firmware zip to bundle"
+        required: true
+        default: "frxncyyy/nova"
+        type: string
+      nova_release_tag:
+        description: "Release tag of the NOVA firmware zip"
+        required: true
+        default: "v1.0.0"
+        type: string
+      nova_version:
+        description: "Version inside the bundled NOVA zip"
+        required: true
+        default: "1.0.0"
+        type: string
+      nova_sha256:
+        description: "Expected SHA-256 of NOVA-<nova_version>.zip"
+        required: true
+        default: "844a89cff973cfb0728ef96784239b20aaf9ec9bffdf9740c5217d0f8461cc8c"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build and publish installer release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGETS: ${{ inputs.targets }}
+      TAG: ${{ inputs.tag }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      NOVA_RELEASE_REPO: ${{ inputs.nova_release_repo }}
+      NOVA_RELEASE_TAG: ${{ inputs.nova_release_tag }}
+      NOVA_VERSION: ${{ inputs.nova_version }}
+      NOVA_SHA256: ${{ inputs.nova_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run installer, release, and app tests
+        run: |
+          python -m unittest discover -s installer/tests -t installer/tests
+          python -m unittest discover -s tools/release -t tools/release
+          dotnet run --project app/tests/Gx80Installer.Tests.csproj -c Release
+
+      - name: Download and verify bundled NOVA release zip
+        run: |
+          mkdir -p installer/data/nova
+          BASE_URL="https://github.com/${NOVA_RELEASE_REPO}/releases/download/${NOVA_RELEASE_TAG}"
+          curl -fsSL "${BASE_URL}/NOVA-${NOVA_VERSION}.zip" -o "installer/data/nova/NOVA-${NOVA_VERSION}.zip"
+          curl -fsSL "${BASE_URL}/NOVA-${NOVA_VERSION}.zip.sha256" -o "installer/data/nova/NOVA-${NOVA_VERSION}.zip.sha256"
+          echo "${NOVA_SHA256}  installer/data/nova/NOVA-${NOVA_VERSION}.zip" | sha256sum -c -
+
+      - name: Build installer package(s)
+        run: |
+          python3 tools/release/build_installers.py --only "${TARGETS}" --nova-version "${NOVA_VERSION}"
+
+      - name: Verify checksums and Windows archive contents
+        run: |
+          (cd tools/release/out/installers && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import zipfile
+
+          nova_ver = os.environ["NOVA_VERSION"]
+          out_dir = pathlib.Path("tools/release/out/installers")
+          win_zips = sorted(out_dir.glob("NOVA-Installer-*-windows-x64.zip"))
+          for zpath in win_zips:
+              with zipfile.ZipFile(zpath) as zf:
+                  names = set(zf.namelist())
+              required = {
+                  "NOVA-Installer/NOVA-Installer.exe",
+                  "NOVA-Installer/engine/python/python.exe",
+                  "NOVA-Installer/engine/libusb/libusb-1.0.dll",
+                  "NOVA-Installer/engine/gx80inst/card.py",
+                  "NOVA-Installer/engine/nova_card.py",
+                  f"NOVA-Installer/engine/data/nova/NOVA-{nova_ver}.zip",
+              }
+              missing = sorted(required - names)
+              if missing:
+                  raise SystemExit(f"{zpath.name} is missing: {', '.join(missing)}")
+              print(f"verified contents of {zpath.name}")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          INSTALLER_VER="$(python3 -c "import pathlib, re; print(re.search(r'^__version__ = \"([^\"]+)\"', pathlib.Path('installer/gx80inst/__init__.py').read_text(encoding='utf-8'), re.M).group(1))")"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## NOVA Installer ${INSTALLER_VER}"
+            echo ""
+            echo "Built from commit \`${GITHUB_SHA}\`."
+            echo ""
+            echo "- **Installer version:** \`${INSTALLER_VER}\`"
+            echo "- **Bundled NOVA firmware archive:** \`NOVA-${NOVA_VERSION}.zip\` (from \`${NOVA_RELEASE_REPO}@${NOVA_RELEASE_TAG}\`, SHA-256 \`${NOVA_SHA256}\`)"
+            echo "- **Targets built:** \`${TARGETS}\`"
+            echo ""
+            echo "### Checksums (\`SHA256SUMS\`)"
+            echo '```text'
+            cat tools/release/out/installers/SHA256SUMS
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          ASSETS=(
+            tools/release/out/installers/NOVA-Installer-*
+            tools/release/out/installers/SHA256SUMS
+            "installer/data/nova/NOVA-${NOVA_VERSION}.zip"
+            "installer/data/nova/NOVA-${NOVA_VERSION}.zip.sha256"
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" --title "NOVA Installer ${INSTALLER_VER}" --notes-file "${NOTES_FILE}" --target "${GITHUB_SHA}"
+          else
+            EXTRA_FLAGS=()
+            if [ "${PRERELEASE}" = "true" ]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "NOVA Installer ${INSTALLER_VER}" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${GITHUB_SHA}" \
+              "${EXTRA_FLAGS[@]}"
+          fi

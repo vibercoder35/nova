@@ -557,8 +557,9 @@ def write_targz(root: Path, dest: Path, top: str, mode_fn=None) -> None:
     _atomic_archive(dest, write)
 
 
-def package(key: str, ver: str) -> Path:
+def package(key: str, ver: str, nova_ver: str | None = None) -> Path:
     rid, triple, _, _, label = TARGETS[key]
+    bundle_ver = nova_ver or ver
     stage = WORK / key
     if stage.exists():
         shutil.rmtree(stage)
@@ -574,7 +575,7 @@ def package(key: str, ver: str) -> Path:
         res.mkdir(parents=True, exist_ok=True)
         shutil.copy2(APP / "assets" / "icon.icns", res / "icon.icns")
         (app / "Contents" / "Info.plist").write_text(INFO_PLIST.format(ver=ver))
-        eng = build_engine(key, stage / "_engine", ver)
+        eng = build_engine(key, stage / "_engine", bundle_ver)
         shutil.move(str(eng), str(res / "engine"))
         shutil.rmtree(stage / "_engine")
         (stage / "README.txt").write_text(text)
@@ -590,7 +591,7 @@ def package(key: str, ver: str) -> Path:
     else:
         top = stage / "NOVA-Installer"
         dotnet_publish(rid, top, ver)
-        eng = build_engine(key, stage / "_engine", ver)
+        eng = build_engine(key, stage / "_engine", bundle_ver)
         shutil.move(str(eng), str(top / "engine"))
         shutil.rmtree(stage / "_engine")
         shutil.copy2(APP / "assets" / "icon.png", top / "icon.png")
@@ -612,6 +613,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help="comma list of: " + ", ".join(TARGETS))
     ap.add_argument("--version", default=None, help="default: the one in gx80inst/__init__.py")
+    ap.add_argument("--nova-version", default=None,
+                    help="expected version of the bundled NOVA release zip (default: same as --version)")
     ap.add_argument("--keep-stage", action="store_true", help="keep .build (unpacked apps, for testing)")
     a = ap.parse_args()
     source_ver = read_engine_version(INSTALLER / "gx80inst" / "__init__.py")
@@ -622,11 +625,12 @@ def main() -> int:
                              f"gx80inst/__init__.py; update the engine version first")
     else:
         ver = source_ver
+    nova_ver = validate_version(a.nova_version) if a.nova_version else ver
     keys = [k.strip() for k in a.only.split(",")] if a.only else list(TARGETS)
     bad = [k for k in keys if k not in TARGETS]
     if bad:
         raise SystemExit("unknown target(s): " + ", ".join(bad))
-    built = [package(k, ver) for k in keys]
+    built = [package(k, ver, nova_ver) if nova_ver != ver else package(k, ver) for k in keys]
     merge_checksums(OUT / "SHA256SUMS", built, match_prefix=f"NOVA-Installer-{ver}-")
     if not a.keep_stage:
         shutil.rmtree(WORK, ignore_errors=True)
